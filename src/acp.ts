@@ -1,0 +1,465 @@
+// Antigravity and Mistral Vibe as OpenCode models, through their official ACP modes.
+//
+// Both run unmodified, with their own sign-in, instructions, tools and approvals. OpenCode is only the interface: it
+// passes on the user's message, asks the user what the agent asks, and shows what the agent did. Neither vendor's
+// harness is turned into a bare model, which Google's terms don't allow.
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+
+import { Agent, initialize } from "./acp-client.ts";
+import { answerOf, blocksOf, callID, card, formOf, permissionsOf, resultOf } from "./cards.ts";
+import { toolless } from "./toolless.ts";
+
+type Json = any;
+
+interface Kind { id: string; name: string; program: string; args: string[]; env: NodeJS.ProcessEnv; meta?: (initialized: Json, instructions: string) => Json }
+
+// OpenCode picks a provider's logo by the first word of its id.
+export const AGY = "google-antigravity";
+/** The agent, beside Build and Plan, that lets Antigravity decide by itself. */
+export const AUTO = "auto";
+export const KINDS: Record<string, Kind> = {
+  [AGY]: {
+    id: AGY, name: "Antigravity", program: "agy", args: ["acp"], env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+    meta: (initialized, append) => (initialized?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append ? { antigravity: { systemPrompt: { append } } } : undefined),
+  },
+  "mistral-vibe": { id: "mistral-vibe", name: "Mistral Vibe", program: "vibe-acp", args: [], env: { VIBE_ENABLE_UPDATE_CHECKS: "false", VIBE_SESSION_LOGGING__GENERATE_TITLES: "false" } },
+};
+
+/** What the plugin lends the agents of one project folder. */
+export interface Host {
+  cwd: string;
+  instructions: string;
+  load(key: string): Promise<Json>;
+  save(key: string, value: Json): Promise<void>;
+  /** Resolves when OpenCode's rules or the user allow it; rejects otherwise. */
+  permit(sessionID: string, agent: string | undefined, request: { action: string; resources: string[]; metadata: Json }): Promise<void>;
+  ask(sessionID: string, title: string, fields: Json[]): Promise<Record<string, Json> | null>;
+  /** Closes the approvals and questions of a turn that was stopped. */
+  settle(sessionID: string): Promise<void>;
+  /** What the sessions a message mentions are about. OpenCode's own agents have a tool to read them; these have not. */
+  refer(text: string): Promise<string[]>;
+  /** Starts a step for work the agent began by itself. */
+  wake(sessionID: string, name: string): Promise<void>;
+}
+
+const NO_USAGE = { inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: undefined, text: undefined, reasoning: undefined } };
+const IDLE = 15 * 60_000;
+const QUIET = 6_000;
+
+const textOf = (content: Json): string =>
+  typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => (part.type === "text" ? part.text : part.type === "file" ? `[attached ${part.filename ?? "file"}]` : "")).filter(Boolean).join("\n") : "";
+const fingerprint = (texts: string[]) => createHash("sha256").update(JSON.stringify(texts)).digest("hex");
+
+/** What tells two messages apart. Attachments with the same name can hold different things. */
+const markOf = (entry: { text: string; part: Json }): string => {
+  if (entry.part?.type !== "file") return entry.text;
+  const data = entry.part.data;
+  return `${entry.text} ${createHash("sha256").update(data instanceof URL ? data.href : data ?? "").digest("hex")}`;
+};
+
+/** `answered`: the last message sent got its answer, so hearing nothing new means the user went back to an earlier point. */
+export interface Seen { count: number; hash: string; answered?: boolean }
+/** The conversation in order, one entry per part the user sent: OpenCode joins messages sent back to back into one. */
+const entriesOf = (prompt: Json[]): { role: "user" | "assistant"; text: string; part: Json }[] => prompt.flatMap((message): { role: "user" | "assistant"; text: string; part: Json }[] => {
+  if (message.role === "assistant") return [{ role: "assistant" as const, text: textOf(message.content), part: null }];
+  if (message.role !== "user") return [];
+  const parts: Json[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+  return parts.map((part) => ({ role: "user" as const, text: textOf([part]), part })).filter((entry) => entry.text !== "");
+});
+const seenOf = (prompt: Json[]): Seen => {
+  const texts = entriesOf(prompt).filter((entry) => entry.role === "user").map(markOf);
+  return { count: texts.length, hash: fingerprint(texts) };
+};
+/**
+ * What the agent hasn't been told yet. Null when OpenCode's history is no longer the one it knows (the user rewound the
+ * chat, or OpenCode compacted it), which takes a new agent session.
+ */
+export function unseen(prompt: Json[], seen: Seen): { before: string; parts: Json[] } | null {
+  const entries = entriesOf(prompt);
+  const users = entries.flatMap((entry, index) => (entry.role === "user" ? [{ index, text: markOf(entry) }] : []));
+  if (users.length < seen.count || fingerprint(users.slice(0, seen.count).map((user) => user.text)) !== seen.hash) return null;
+  const from = users[seen.count]?.index;
+  if (from === undefined) return { before: "", parts: [] };
+  const rest = entries.slice(seen.count === 0 ? 0 : from);
+  // What follows the last answer is the request. An answer among the news came from another model, so it is told as history.
+  const answered = rest.findLastIndex((entry) => entry.role === "assistant" && entry.text !== "");
+  return {
+    before: rest.slice(0, answered + 1).filter((entry) => entry.text !== "").map((entry) => `${entry.role}: ${entry.text}`).join("\n\n").slice(-60_000),
+    parts: rest.slice(answered + 1).filter((entry) => entry.role === "user").map((entry) => entry.part),
+  };
+}
+
+/** Turns ACP updates into the parts of one OpenCode step. */
+export class Turn {
+  private block: { id: string; type: "text" | "reasoning" } | null = null;
+  private tools = new Map<string, string | null>();
+  private parts = 0;
+  private readonly emit: (part: Json) => void;
+  constructor(emit: (part: Json) => void) { this.emit = emit; }
+
+  get busy(): boolean { return [...this.tools.values()].some((name) => name !== null); }
+
+  update(update: Json) {
+    const kind = update?.sessionUpdate;
+    if (kind === "agent_message_chunk" && update.content?.text) this.say("text", update.content.text);
+    else if (kind === "agent_thought_chunk" && update.content?.text) this.say("reasoning", update.content.text);
+    else if (kind === "tool_call" || kind === "tool_call_update") this.tool(update);
+  }
+  private say(type: "text" | "reasoning", delta: string) {
+    if (this.block?.type !== type) {
+      this.endBlock();
+      this.block = { id: `p${++this.parts}`, type };
+      this.emit({ type: `${type}-start`, id: this.block.id });
+    }
+    this.emit({ type: `${type}-delta`, id: this.block!.id, delta });
+  }
+  private tool(update: Json) {
+    const id = callID(update.toolCallId);
+    if (!this.tools.has(id)) {
+      const { name, input } = card(update);
+      this.endBlock();
+      this.tools.set(id, name);
+      this.emit({ type: "tool-call", toolCallId: id, toolName: name, input: JSON.stringify(input), providerExecuted: true });
+    }
+    const name = this.tools.get(id);
+    // `null` once the result is out: agents may repeat a finished call's last update.
+    if (name == null || (update.status !== "completed" && update.status !== "failed")) return;
+    this.tools.set(id, null);
+    this.emit({ type: "tool-result", toolCallId: id, toolName: name, result: resultOf(update), isError: update.status === "failed", providerExecuted: true });
+  }
+  private endBlock() { if (this.block !== null) this.emit({ type: `${this.block.type}-end`, id: this.block.id }); this.block = null; }
+  end(reason: string, usage: Json) {
+    this.endBlock();
+    for (const [id, name] of this.tools) if (name !== null) this.emit({ type: "tool-result", toolCallId: id, toolName: name, result: "The agent didn't say how this ended.", isError: true, providerExecuted: true });
+    this.emit({ type: "finish", finishReason: { unified: reason === "max_tokens" ? "length" : "stop", raw: reason }, usage });
+  }
+}
+
+/** One OpenCode session's agent. Its process may end and come back; the agent's own session is resumed. */
+class Chat {
+  private agent: Agent | null = null;
+  private session = "";
+  private settings = new Map<string, string>();
+  private seen: Seen = { count: 0, hash: fingerprint([]) };
+  private prompts = 0;
+  private stopReason = "end_turn";
+  private step: { turn: Turn; end: (reason: string) => void; fail: (error: unknown) => void; listening: boolean } | null = null;
+  /** Updates that came while no step was open to show them. */
+  private missed: Json[] = [];
+  private waking = false;
+  private wantsSplit = false;
+  private cancelled = false;
+  /** Stops the newest step, and when it began: news of an older stop can arrive late. */
+  private abort: () => void = () => {};
+  private began = 0;
+  /** For one request only, such as a summary: its process ends with it. */
+  private readonly single: boolean;
+  /** Messages reach the agent one at a time: starting it takes seconds, and the user may stop and send again meanwhile. */
+  private gate: Promise<void> = Promise.resolve();
+  /** The user messages the newest step was given. */
+  private told: string[] = [];
+  private used = 0;
+  private spent: Json = null;
+  private timer: NodeJS.Timeout | undefined;
+  private quiet: NodeJS.Timeout | undefined;
+  opencodeAgent: string | undefined;
+  readonly kind: Kind;
+  readonly sessionID: string;
+  host: Host;
+  constructor(kind: Kind, sessionID: string, host: Host, single = false) { this.single = single; this.kind = kind; this.sessionID = sessionID; this.host = host; }
+
+  private get key() { return `acp:${this.kind.id}:${this.sessionID}`; }
+
+  private usage(): Json {
+    if (this.used === 0) return NO_USAGE;
+    // The agent reports a turn's total over all its requests; the context meter needs what the last one held.
+    const output = this.spent?.outputTokens ?? 0;
+    return { inputTokens: { total: this.used, noCache: this.used, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: output, text: undefined, reasoning: this.spent?.thoughtTokens } };
+  }
+
+  private follow(update: Json) {
+    if (update?.sessionUpdate === "usage_update") { this.used = update.used ?? this.used; return; }
+    const shown = ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(update?.sessionUpdate);
+    if (!shown || this.cancelled) return;
+    if (this.step === null) {
+      this.missed.push(update);
+      if (this.prompts === 0 && !this.waking) { this.waking = true; void this.host.wake(this.sessionID, this.kind.name).catch(() => { this.waking = false; }); }
+      return;
+    }
+    this.step.turn.update(update);
+    this.settle();
+  }
+
+  /** Ends the step once the agent is done, or when a message the user sent meanwhile should reach it now. */
+  private settle() {
+    const step = this.step;
+    if (step === null) return;
+    clearTimeout(this.quiet);
+    if (this.wantsSplit && !step.turn.busy) { this.wantsSplit = false; step.end("steered"); return; }
+    if (this.prompts > 0) return;
+    if (!step.listening) { step.end(this.stopReason); return; }
+    // Work the agent began by itself has no answer that marks its end.
+    this.quiet = setTimeout(() => { if (this.step === step && !step.turn.busy) step.end("end_turn"); }, QUIET);
+  }
+
+  /** The user sent a message while the agent works. It can take it mid-turn, so the running step makes room. */
+  steer(text: string) {
+    // OpenCode's notice of a message can arrive after the step that already answers it has begun.
+    if (this.step === null || this.prompts === 0 || this.told.includes(text)) return;
+    this.wantsSplit = true;
+    this.settle();
+  }
+
+  /** The user pressed Stop. OpenCode only closes the step's stream, which a silent agent would never notice. */
+  interrupt(at: number) { if (this.began <= at) this.abort(); }
+
+  private async start(): Promise<void> {
+    const agent = new Agent(this.kind.program, this.kind.args, { cwd: this.host.cwd, env: this.kind.env });
+    agent.onUpdate = (update) => this.follow(update);
+    agent.onRequest = (method, params) => this.answer(method, params);
+    this.agent = agent;
+    this.settings.clear();
+    try {
+      const initialized = await agent.request("initialize", initialize, 20_000);
+      const shared = { cwd: this.host.cwd, mcpServers: [], _meta: this.kind.meta?.(initialized, this.host.instructions) };
+      const saved = this.session === "" ? await this.host.load(this.key) : { session: this.session, seen: this.seen };
+      if (saved?.session && initialized?.agentCapabilities?.sessionCapabilities?.resume) {
+        try {
+          await agent.request("session/resume", { sessionId: saved.session, ...shared }, 60_000);
+          this.session = saved.session;
+          this.seen = saved.seen;
+          return;
+        } catch { /* The agent no longer has it, so a new session is told the history. */ }
+      }
+      await this.renew(shared);
+    } catch (error) { this.stop(); throw error; }
+  }
+
+  private async renew(shared: Json = { cwd: this.host.cwd, mcpServers: [], _meta: this.kind.meta?.({ agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }, this.host.instructions) }) {
+    this.session = (await this.agent!.request("session/new", shared, 60_000)).sessionId;
+    this.settings.clear();
+    this.seen = { count: 0, hash: fingerprint([]) };
+  }
+
+  private async answer(method: string, params: Json): Promise<Json> {
+    if (method === "session/request_permission") {
+      const options: Json[] = params.options ?? [];
+      const pick = (kind: string) => options.find((option) => option.kind === kind);
+      try {
+        const asks = permissionsOf(params.toolCall, this.host.cwd);
+        // "Ask first" is a promise to the user, and OpenCode's own default is to allow everything.
+        if (this.settings.get("mode") === "default") asks.at(-1)!.metadata.askFirst = true;
+        for (const ask of asks) await this.host.permit(this.sessionID, this.opencodeAgent, ask);
+        if (this.cancelled) return { outcome: { outcome: "cancelled" } };
+        const allowed = pick("allow_once") ?? pick("allow_always");
+        return { outcome: allowed === undefined ? { outcome: "cancelled" } : { outcome: "selected", optionId: allowed.optionId } };
+      } catch {
+        if (this.cancelled) return { outcome: { outcome: "cancelled" } };
+        const denied = pick("reject_once") ?? pick("reject_always");
+        return { outcome: denied === undefined ? { outcome: "cancelled" } : { outcome: "selected", optionId: denied.optionId } };
+      }
+    }
+    if (method === "elicitation/create") {
+      const fields = formOf(params);
+      if (fields.length === 0) return { action: "decline" };
+      const answer = await this.host.ask(this.sessionID, `${this.kind.name} asks`, fields);
+      return answer === null ? { action: "cancel" } : { action: "accept", content: answerOf(params, answer) };
+    }
+    throw new Error("not supported");
+  }
+
+  async set(config: string, value: string | undefined) {
+    if (value === undefined || this.agent === null || this.session === "" || this.settings.get(config) === value) return;
+    await this.agent.request("session/set_config_option", { sessionId: this.session, configId: config, value }, 20_000);
+    this.settings.set(config, value);
+  }
+
+  run(options: Json, want: { model: string; effort?: string | undefined; mode?: string | undefined }): ReadableStream {
+    clearTimeout(this.timer);
+    this.began = Date.now();
+    return new ReadableStream({
+      cancel: () => this.abort(),
+      start: async (controller) => {
+        let over = false;
+        const close = () => {
+          if (over) return;
+          over = true;
+          options.abortSignal?.removeEventListener("abort", abort);
+          if (this.step === step) this.step = null;
+          clearTimeout(this.timer);
+          if (this.single) this.stop();
+          // The process is only kept warm; an idle one ends and the next message resumes its session.
+          this.timer = setTimeout(() => { if (this.prompts === 0 && this.step === null) this.stop(); }, IDLE);
+          this.timer.unref();
+          try { controller.close(); } catch {}
+        };
+        const turn = new Turn((part) => { if (!over) controller.enqueue(part); });
+        const step = {
+          turn, listening: false,
+          end: (reason: string) => { if (over) return; turn.end(reason, this.usage()); close(); },
+          fail: (error: unknown) => { if (!over) controller.enqueue({ type: "error", error }); close(); },
+        };
+        const abort = () => {
+          if (over) return;
+          if (this.prompts > 0) { this.cancelled = true; this.agent?.notify("session/cancel", { sessionId: this.session }); void this.host.settle(this.sessionID).catch(() => {}); }
+          close();
+        };
+        this.abort = abort;
+        options.abortSignal?.addEventListener("abort", abort, { once: true });
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        const before = this.gate;
+        let pass = () => {};
+        this.gate = new Promise((resolve) => { pass = resolve; });
+        await before;
+        try {
+          // A stopped turn has to be over first, or this message would join it.
+          if (this.cancelled) await this.settled();
+          if (this.agent === null || this.agent.closed) await this.start();
+          let news = unseen(options.prompt, this.seen);
+          // A message of the user's that came with the news of finished work still has to be sent.
+          const own = this.waking && news !== null && news.parts.every((part) => textOf([part]).startsWith(`[${this.kind.name} went on by itself`));
+          this.waking = false;
+          if (news?.parts.length === 0 && !own && this.prompts === 0 && this.seen.answered) news = null;
+          if (news === null) {
+            await this.cancel();
+            if (this.agent === null) await this.start();
+            await this.renew();
+            news = unseen(options.prompt, this.seen)!;
+          }
+          // Only what was really handed over counts as heard; a message that failed on the way is sent again.
+          const heard = () => this.remember({ ...seenOf(options.prompt), answered: false });
+          this.told = news.parts.map((part) => textOf([part]));
+          this.wantsSplit = false;
+          if (over) return;
+          this.step = step;
+          for (const update of this.missed.splice(0)) turn.update(update);
+          if (own || (news.parts.length === 0 && this.prompts > 0)) { heard(); step.listening = own; this.settle(); return; }
+          if (this.prompts === 0) {
+            await this.set("model", want.model === "default" ? undefined : want.model);
+            await this.set("thought_level", want.effort).catch(() => {});
+            await this.set("mode", want.mode).catch(() => {});
+          }
+          const blocks = await blocksOf(news.parts, (path) => readFile(path));
+          for (const text of await this.host.refer(news.parts.map((part) => textOf([part])).join("\n"))) blocks.push({ type: "text", text });
+          if (news.before !== "") blocks.unshift({ type: "text", text: `<conversation_so_far>\n${news.before}\n</conversation_so_far>` });
+          if (blocks.length === 0) blocks.push({ type: "text", text: "Continue." });
+          if (over) return;
+          heard();
+          this.prompts++;
+          const agent = this.agent!;
+          agent.request("session/prompt", { sessionId: this.session, prompt: blocks }).then((done) => {
+            if (this.agent !== agent) return;
+            this.prompts--;
+            this.stopReason = done?.stopReason ?? "end_turn";
+            this.spent = done?.usage ?? null;
+            this.remember({ ...this.seen, answered: true });
+            this.settle();
+          }, (error) => {
+            if (this.agent !== agent) return;
+            this.prompts--;
+            if (!this.cancelled) this.step?.fail(error);
+          });
+        } catch (error) { step.fail(error); } finally { pass(); }
+      },
+    });
+  }
+
+  private remember(seen: Seen) {
+    this.seen = seen;
+    void this.host.save(this.key, { session: this.session, seen }).catch(() => {});
+  }
+
+  private async cancel() {
+    if (this.prompts > 0) this.agent?.notify("session/cancel", { sessionId: this.session });
+    await this.settled();
+  }
+  private async settled() {
+    for (let waited = 0; this.prompts > 0 && waited < 5_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+    // An agent that won't stop is ended; its session is resumed in a new process.
+    if (this.prompts > 0) this.stop();
+    this.cancelled = false;
+    this.missed = [];
+  }
+
+  stop() { clearTimeout(this.timer); this.agent?.stop(); this.agent = null; this.prompts = 0; this.cancelled = false; }
+}
+
+// OpenCode loads the plugin once per project folder and again when its files change; the agents outlive both.
+const chats: Map<string, Chat> = ((globalThis as Json).__opopencode_chats3 ??= new Map());
+
+export function languageModel(kindID: string, model: string, host: Host): Json {
+  const kind = KINDS[kindID]!;
+  const doStream = async (options: Json) => {
+    const headers = options.headers ?? {};
+    const sessionID: string = headers["x-opopencode-session"] || randomUUID();
+    const want = { model, effort: headers["x-opopencode-effort"] || undefined, mode: headers["x-opopencode-agent"] === "plan" ? "plan" : kindID !== AGY ? undefined : headers["x-opopencode-agent"] === AUTO ? "auto" : "default" };
+    // Titles and summaries are requests of their own. In the chat's session they would become part of the conversation.
+    if (headers["x-opopencode-kind"] !== "primary") {
+      const quiet = kindID === AGY ? { ...kind, args: [...kind.args, "--gemini-dir", await toolless()] } : kind;
+      const once = new Chat(quiet, `once-${randomUUID()}`, { ...host, load: async () => undefined, save: async () => {}, wake: async () => {}, settle: async () => {}, refer: async () => [], permit: async () => { throw new Error("no tools"); }, ask: async () => null }, true);
+      return { stream: once.run(options, { ...want, mode: undefined }) };
+    }
+    const key = `${kindID}:${sessionID}`;
+    let chat = chats.get(key);
+    if (chat === undefined) { chat = new Chat(kind, sessionID, host); chats.set(key, chat); }
+    // A session moved to another folder needs an agent that works there; it resumes the same conversation.
+    if (chat.host.cwd !== host.cwd) chat.stop();
+    chat.host = host;
+    chat.opencodeAgent = headers["x-opopencode-agent"] || undefined;
+    return { stream: chat.run(options, want) };
+  };
+  return {
+    specificationVersion: "v3", provider: kindID, modelId: model, supportedUrls: {}, doStream,
+    async doGenerate(options: Json) {
+      let text = "";
+      let end: Json = { finishReason: { unified: "stop", raw: "stop" }, usage: NO_USAGE };
+      for await (const part of (await doStream(options)).stream as Json) {
+        if (part.type === "text-delta") text += part.delta;
+        else if (part.type === "finish") end = part;
+        else if (part.type === "error") throw part.error;
+      }
+      return { content: [{ type: "text", text }], finishReason: end.finishReason, usage: end.usage, warnings: [] };
+    },
+  };
+}
+
+const chatsOf = (sessionID: string) => [...chats].filter(([key]) => key.endsWith(`:${sessionID}`));
+export const steer = (sessionID: string, text: string) => { for (const [, chat] of chatsOf(sessionID)) chat.steer(text); };
+export const interrupt = (sessionID: string, at: number) => { for (const [, chat] of chatsOf(sessionID)) chat.interrupt(at); };
+export const endChat = (sessionID: string) => { for (const [key, chat] of chatsOf(sessionID)) { chat.stop(); chats.delete(key); } };
+
+export interface Offer { models: { id: string; name: string; efforts: string[]; context: number }[]; commands: { name: string; description: string }[]; version?: string; error?: string }
+const offers: Map<string, Promise<Offer>> = ((globalThis as Json).__opopencode_offers ??= new Map());
+
+/** What an installed agent offers: its models with their thinking levels, and its slash commands. Empty when it is missing or signed out. */
+export function offerOf(kindID: string, cwd: string, refresh = false): Promise<Offer> {
+  if (refresh) offers.delete(kindID);
+  const kind = KINDS[kindID]!;
+  const known = offers.get(kindID) ?? (async (): Promise<Offer> => {
+    const agent = new Agent(kind.program, kind.args, { cwd, env: kind.env });
+    let commands: Offer["commands"] = [];
+    let size = 0;
+    agent.onUpdate = (update) => {
+      if (update?.sessionUpdate === "available_commands_update") commands = update.availableCommands ?? [];
+      if (update?.sessionUpdate === "usage_update" && update.size > 0) size = update.size;
+    };
+    try {
+      const about = await agent.request("initialize", initialize, 20_000);
+      const created = await agent.request("session/new", { cwd, mcpServers: [] }, 30_000);
+      const option = (options: Json, id: string) => (options ?? []).find((each: Json) => each.id === id);
+      const values = (found: Json): Json[] => (found?.options ?? []).flatMap((each: Json) => each.options ?? [each]);
+      const models: Offer["models"] = [];
+      for (const each of values(option(created.configOptions, "model"))) {
+        // Each model has thinking levels of its own, which the agent lists once it is chosen.
+        const chosen = await agent.request("session/set_config_option", { sessionId: created.sessionId, configId: "model", value: each.value }, 10_000).catch(() => null);
+        // The model's context size follows in an update of its own.
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        models.push({ id: String(each.value), name: String(each.name), efforts: values(option(chosen?.configOptions, "thought_level")).map((level) => String(level.value)), context: size || 200_000 });
+      }
+      return { models: models.length > 0 ? models : [{ id: "default", name: `${kind.name} default`, efforts: [], context: size || 200_000 }], commands, version: about?.agentInfo?.version };
+    } catch (error) { offers.delete(kindID); return { models: [], commands: [], error: error instanceof Error ? error.message : String(error) }; } finally { agent.stop(); }
+  })();
+  offers.set(kindID, known);
+  return known;
+}

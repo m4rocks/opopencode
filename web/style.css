@@ -1,0 +1,107 @@
+/* The app's own colors replace these as `--name` on the root, when it sends them. */
+:root { --base: #1a1a1a; --surface: #2a2a2a; --text: #b8b8b8; --strong: #f0f0f0; --weak: #8c8c8c; --border: #3a3a3a; --success: #4cc38a; --danger: #ff6369; --warning: #e0a030; --link: #7ab0ff; --accent: var(--strong); --onAccent: var(--base); --focus: var(--link); --merged: #b794ff; color-scheme: dark; }
+:root[data-theme="light"] { --success: #18794e; --danger: #c62a2f; --warning: #8f5b00; --link: #0b62c4; --merged: #6e42c1; color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--base); color: var(--text); font: 13px/1.5 system-ui, sans-serif; overflow-wrap: anywhere; }
+main { padding: 12px; max-width: 900px; margin: 0 auto; }
+h1, h2, p { margin: 0; }
+h1 { font-size: 16px; line-height: 1.35; font-weight: 600; color: var(--strong); margin-bottom: 4px; }
+h2 { font-size: 13px; font-weight: 600; color: var(--strong); }
+button, input, textarea { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 3px 10px; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { color: var(--strong); background: color-mix(in srgb, var(--strong) 8%, var(--surface)); }
+button:disabled { opacity: .55; cursor: default; }
+button.main { background: var(--accent); color: var(--onAccent); border-color: transparent; }
+button.main:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 85%, var(--base)); color: var(--onAccent); }
+button.link, [data-url] { color: var(--link); cursor: pointer; text-decoration: none; }
+button.link { background: none; border: 0; padding: 0; text-align: left; border-radius: 3px; }
+button.link:hover:not(:disabled), [data-url]:hover { background: none; color: var(--link); text-decoration: underline; }
+input, textarea { width: 100%; display: block; }
+textarea { min-height: 76px; padding: 7px 10px; resize: vertical; }
+::placeholder { color: var(--weak); opacity: 1; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+h1:focus-visible { outline: none; }
+.row:focus-visible, .file-head:focus-visible { outline-offset: -2px; }
+.quiet { color: var(--weak); font-weight: 400; }
+.add { color: var(--success); }
+.del { color: var(--danger); }
+.path, .branches { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+main > .bar { margin-bottom: 10px; }
+.grow { flex: 1; }
+form.grow { min-width: 130px; }
+.choice { display: inline-flex; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; overflow: clip; }
+.choice button { border: 0; border-radius: 0; background: none; color: var(--weak); }
+.choice button[aria-pressed="true"] { background: color-mix(in srgb, var(--strong) 14%, var(--surface)); color: var(--strong); }
+.choice button:focus-visible { outline-offset: -2px; }
+
+.row { display: block; width: 100%; text-align: left; background: none; border: 0; border-top: 1px solid var(--border); border-radius: 0; padding: 8px 6px; }
+.row .title { display: block; color: var(--strong); }
+.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; color: var(--weak); font-size: 12px; }
+.state { color: var(--weak); }
+.state.open { color: var(--success); }
+.state.closed { color: var(--danger); }
+.state.merged { color: var(--merged); }
+.label { padding: 0 6px; border-radius: 9px; border: 1px solid color-mix(in srgb, var(--label) 50%, var(--weak)); background: color-mix(in srgb, var(--label) 16%, var(--base)); color: color-mix(in srgb, var(--label) 25%, var(--strong)); font-size: 11px; }
+.more { display: block; width: 100%; margin-top: 8px; }
+.empty, .loading { padding: 16px 6px; }
+.problem { display: flex; gap: 8px; align-items: flex-start; justify-content: space-between; color: var(--danger); border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--base)); border-radius: 6px; padding: 6px 10px; margin: 10px 0; white-space: pre-wrap; }
+.problem button { flex: none; color: var(--text); }
+
+.dock { border: 1px solid var(--border); border-radius: 6px; padding: 8px; margin: 10px 0; }
+.standing { flex: 1 1 180px; color: var(--strong); }
+.ask { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; display: grid; gap: 8px; }
+.dot { display: inline-block; width: 1.3em; font-weight: 700; flex: none; color: var(--weak); }
+.dot.passed { color: var(--success); } .dot.failed { color: var(--danger); } .dot.running { color: var(--warning); }
+.tabs { display: flex; gap: 14px; border-bottom: 1px solid var(--border); margin: 12px 0 8px; }
+.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 4px 0; color: var(--weak); white-space: nowrap; }
+.tabs button:hover:not(:disabled) { background: none; }
+.tabs button[aria-selected="true"] { color: var(--strong); border-color: var(--strong); }
+
+.said { border-top: 1px solid var(--border); padding: 10px 0; }
+.tabs + div > .said:first-child { border-top: 0; padding-top: 2px; }
+.who { margin-bottom: 2px; }
+.who b { color: var(--strong); font-weight: 600; }
+.thread { border: 1px solid var(--border); border-radius: 6px; margin-top: 8px; padding: 6px 10px; }
+.thread > div { margin-top: 8px; }
+summary { cursor: pointer; }
+.write { display: grid; gap: 6px; justify-items: start; border-top: 1px solid var(--border); padding-top: 10px; }
+
+.check { display: flex; gap: 6px; padding: 4px 0; align-items: baseline; }
+.check > :nth-child(2) { flex: 1; }
+.checks { margin-bottom: 14px; }
+.checks > .bar { justify-content: space-between; min-height: 28px; }
+
+.file { border: 1px solid var(--border); border-radius: 6px; margin-bottom: 8px; overflow: clip; }
+.file-head { display: flex; gap: 6px; width: 100%; text-align: left; border: 0; border-radius: 0; position: sticky; top: 0; z-index: 1; }
+.file-head .path { flex: 1; color: var(--strong); line-height: 20px; }
+.chevron { width: 10px; transition: rotate .12s; }
+[aria-expanded="true"] .chevron { rotate: 90deg; }
+.counts { white-space: nowrap; font-size: 12px; }
+.lines { font: 12px/1.5 ui-monospace, Consolas, monospace; }
+.line { display: flex; }
+.line.add { color: inherit; background: color-mix(in srgb, var(--success) 15%, var(--base)); }
+.line.del { color: inherit; background: color-mix(in srgb, var(--danger) 15%, var(--base)); }
+.line.note, .note { padding: 2px 10px; background: color-mix(in srgb, var(--surface) 50%, var(--base)); }
+.number { flex: none; width: 42px; padding-right: 8px; text-align: right; color: var(--weak); user-select: none; }
+.sign { flex: none; width: 14px; }
+.line.add .sign { color: var(--success); } .line.del .sign { color: var(--danger); }
+.code { white-space: pre-wrap; color: var(--strong); tab-size: 4; min-width: 0; }
+
+.md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+.md p, .md ul, .md ol, .md pre, .md blockquote, .md details, .md .scroll { margin: 8px 0; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { font-size: 13px; font-weight: 600; color: var(--strong); margin: 14px 0 6px; }
+.md h1 { font-size: 15px; } .md h2 { font-size: 14px; }
+.md ul, .md ol { padding-left: 20px; }
+.md li > ul, .md li > ol { margin: 2px 0; }
+.md code { font: 12px/1.45 ui-monospace, Consolas, monospace; background: var(--surface); border-radius: 4px; padding: 1px 4px; }
+.md pre { background: var(--surface); border-radius: 6px; padding: 8px 10px; overflow-x: auto; overflow-wrap: normal; }
+.md pre code { background: none; padding: 0; }
+.md blockquote { border-left: 2px solid var(--border); padding-left: 10px; margin-left: 0; margin-right: 0; color: var(--weak); }
+.md strong, .md b { color: var(--strong); font-weight: 600; }
+.md .scroll { overflow-x: auto; overflow-wrap: normal; }
+.md table { border-collapse: collapse; }
+.md th, .md td { border: 1px solid var(--border); padding: 3px 8px; text-align: left; vertical-align: top; }
+.md hr { border: 0; border-top: 1px solid var(--border); margin: 12px 0; }
+@media (prefers-reduced-motion: reduce) { .chevron { transition: none; } }
