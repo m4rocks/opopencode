@@ -494,10 +494,10 @@ export class Moves {
   }
 
   /** Whether the session that `receive` put here is still just that. */
-  private async untouched({ sessionID, marks }: Received): Promise<boolean> {
+  private async untouched({ sessionID, marks, archived }: Received): Promise<boolean> {
     for (const id of await this.ids(sessionID!)) for (const path of [`/api/session/${id}/inbox`, `/api/experimental/session/${id}/side`]) if ((await this.deps.own("GET", path)).data.length > 0) return false;
     // Last, as what is asked before it takes time in which a message can come.
-    return (await this.family(sessionID!)).every((each) => marks?.[each.info.id] === digestOf(each));
+    return (await this.family(sessionID!)).every((each) => marks?.[each.info.id] === digestOf(each) && (each.info.id !== sessionID || each.info.time?.archived === archived));
   }
 
   /**

@@ -181,11 +181,11 @@ test("another session with the same messages that took the id stays", async () =
   assert.deepEqual([open(a), open(b)], [[session], [session]]);
 });
 
-for (const change of ["message", "title"]) test(`a copy that gets a ${change} of its own while it is taken back stays`, async () => {
+for (const change of ["message", "title", "tab"]) test(`a copy that gets a ${change} of its own while it is taken back stays`, async () => {
   const { a, b, session } = await pair();
   let active = false;
   a.fail = (call) => { if (!active && call.startsWith("PATCH")) { active = true; a.sessions.get(session)!.messages.push(said("went on")); } };
-  b.fail = (call) => { if (active && call.endsWith(`/${session}/inbox`)) { const copy = b.sessions.get(session)!; if (change === "title") copy.info.title = "mine"; else copy.messages.push(said("said there")); } };
+  b.fail = (call) => { if (active && call.endsWith(`/${session}/inbox`)) { const copy = b.sessions.get(session)!; if (change === "title") copy.info.title = "mine"; else if (change === "tab") delete copy.info.time.archived; else copy.messages.push(said("said there")); } };
   await assert.rejects(a.moves.send(session, "there"), /changed meanwhile/);
   assert.deepEqual([open(a), b.sessions.has(session)], [[session], true]);
 });
