@@ -37,7 +37,9 @@ To link both ways, each computer must be able to reach the other. Run `opencode 
 
 ## Work on it
 
-Clone it, run `npm install` and `npm run build`, and put the folder's path in `plugins` instead of the package. Build again after changing `src/` or `web/`. `npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types.
+Clone it, run `npm install`, then `npm run dev`. A second OpenCode opens with your copy of the plugin, beside the one you work in, and reloads it when you save. It has its own settings, sign-ins and sessions in `.dev/`; delete that folder to start afresh. Connect a provider in it once to try the plugin with a model. `npm run dev -- --no-window` starts its server alone. If OpenCode is not in its usual place, set `OPOPENCODE_DEV_CLI` and `OPOPENCODE_DEV_DESKTOP` to its two programs.
+
+`npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types.
 
 To release, set the new version in `package.json`, `package-lock.json` and `gui/plugin.toml`, commit, and push a tag such as `v0.1.0`. GitHub builds it onto the `release` branch.
 
@@ -47,6 +49,7 @@ To release, set the new version in `package.json`, `package-lock.json` and `gui/
 | `src/agents.ts`, `gui/agents.js` | Antigravity and Vibe as providers, and their slash commands |
 | `src/acp.ts`, `src/cards.ts` | Antigravity and Vibe through their own ACP modes, unmodified |
 | `src/tools.ts` | Tools the agents get |
+| `src/more-tools.ts` | The `close_session` tool agents get |
 | `src/limits.ts`, `github.ts`, `computers.ts` | Plan limits, GitHub and linked computers (`gui/app.js` adds their sessions to the sidebar) |
 | `src/permissions.ts`, `src/write-block*.ts`, `gui/permissions.js` | The two switches of the shield, and what holds a session's writes to its project |
 | `src/open.ts`, `gui/tabs.js` | Keeps the same sessions open on linked computers |

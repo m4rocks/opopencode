@@ -3466,6 +3466,87 @@ var OpenSessions = class {
 var servesWindows = (args = process.argv) => args.includes("serve") && !args.includes("--stdio");
 var lock2 = globalThis.__opopencode_open ??= { last: Promise.resolve() };
 
+// src/admin.ts
+var windowsFolder = process.env.SystemRoot ?? "C:\\Windows";
+var powershell = `${windowsFolder}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+var REFUSED = "opopencode-refused:";
+var elevator = (encoded) => `[Console]::OutputEncoding = [Text.Encoding]::UTF8; try { $p = Start-Process -FilePath '${powershell.replaceAll("'", "''")}' -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList '-NoLogo -NoProfile -NonInteractive -EncodedCommand ${encoded}' -ErrorAction Stop; $p.WaitForExit() } catch { [Console]::Out.Write('${REFUSED}' + $_.Exception.Message) }`;
+var system = {
+  platform: process.platform,
+  // By its full path: an agent can put a `sudo` of its own in a folder on the PATH.
+  sudo: "/usr/bin/sudo",
+  elevate: (encoded, options) => run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", elevator(encoded)], options)
+};
+var LONGEST = 30 * 6e4;
+var PATIENCE = 5 * 6e4;
+var answers = globalThis.__opopencode_answers2 ??= /* @__PURE__ */ new Map();
+
+// src/more-tools.ts
+async function closeThere(computer, sessionID, closed) {
+  const path = `/api/session/${encodeURIComponent(sessionID)}`;
+  const session = (await ask(computer, "GET", path)).data;
+  if (closed) {
+    const jobs = async () => {
+      const { data } = await ask(computer, "GET", `/api/experimental/job?sessionID=${encodeURIComponent(sessionID)}&descendants=true&status=running`);
+      for (const job of data) await ask(computer, "POST", `/api/experimental/job/${encodeURIComponent(job.id)}/cancel?quiet=true`);
+    };
+    await jobs();
+    await ask(computer, "POST", `${path}/interrupt`);
+    await jobs();
+  }
+  await ask(computer, "PATCH", path, { archived: closed });
+  return session.title;
+}
+var sessionOf = (ctx) => async (sessionID) => {
+  const found2 = await ctx.session.get({ sessionID }).catch(() => {
+    throw new Error(`No session here has the id ${sessionID}. For one on a linked computer, name the computer`);
+  });
+  return found2?.data ?? found2;
+};
+var closing = globalThis.__opopencode_closing ??= /* @__PURE__ */ new Set();
+function closeSessionTool(ctx, computers) {
+  const session = sessionOf(ctx);
+  return {
+    name: "close_session",
+    description: "Close (archive) or reopen a session, here or on a linked computer. Closing stops what it is doing. Only when the user asked for it.",
+    input: object({ session: text("The session's id"), closed: { type: "boolean", description: "false reopens it (default true)" }, computer: text("The linked computer it is on, if not this one") }, ["session"]),
+    async execute(input, call) {
+      const closed = input.closed !== false;
+      const did = closed ? "Closed" : "Reopened";
+      if (input.computer) {
+        const computer = await computers.named(input.computer);
+        await assert(ctx, call, "opopencode_computer", [computer.name], { message: `${closed ? "Close" : "Reopen"} session ${input.session}` });
+        return { content: `${did} \u201C${await closeThere(computer, input.session, closed)}\u201D on ${computer.name}.` };
+      }
+      const { title } = await session(input.session);
+      if (closed) await assert(ctx, call, "opopencode_close_session", [input.session], { title });
+      else await assert(ctx, call, "opopencode_reopen_session", [input.session], { title });
+      if (closed) {
+        for (let id = call.sessionID; id; id = (await session(id)).parentID) if (id === input.session) {
+          closing.add(id);
+          void ctx.session.wait({ sessionID: id }).then(async () => {
+            if (!closing.delete(id)) return;
+            try {
+              await ctx.session.update({ sessionID: id, archived: true });
+            } catch (error) {
+              await ctx.session.synthetic({ sessionID: id, text: `[This session could not be closed: ${error instanceof Error ? error.message : String(error)}]`, description: "Could not close" }).catch(() => {
+              });
+            }
+          }).catch(() => {
+            closing.delete(id);
+          });
+          return { content: `\u201C${title}\u201D closes when its turn ends. End yours now: reply in one line and use no more tools.` };
+        }
+        const interrupt2 = (await ctx.tool.list()).find((each) => each.id === "opencode_session_interrupt");
+        if (interrupt2 === void 0) throw new Error("OpenCode's tool for interrupting sessions is off, so this one can't be closed safely");
+        await interrupt2.execute({ sessionID: input.session }, call);
+      } else closing.delete(input.session);
+      await ctx.session.update({ sessionID: input.session, archived: closed });
+      return { content: `${did} \u201C${title}\u201D.` };
+    }
+  };
+}
+
 // src/move.ts
 import { createHash as createHash4, randomBytes as randomBytes2, randomUUID as randomUUID4 } from "node:crypto";
 import { copyFile, lstat, mkdir as mkdir2, mkdtemp, readdir, readFile as readFile4, rm, rmdir, stat as stat2, utimes, writeFile as writeFile2 } from "node:fs/promises";
@@ -4935,12 +5016,12 @@ var Sync = class {
     const light = news.filter((key) => !heavy.includes(key) && !refused(key));
     const calls = [...light.length > 0 || !theirs.met.includes(now.id) ? [{ keys: light, full: false }] : [], ...batches(heavy, now.items).map((keys) => ({ keys, full: true }))];
     const unread = now.skipped.filter((each) => each.key === "config");
-    const answers2 = [];
+    const answers3 = [];
     for (const [at, { keys, full }] of calls.entries()) {
       const state = { ...now, skipped: unread, items: Object.fromEntries(keys.map((key) => [key, now.items[key]])) };
-      answers2.push(await this.ask(computer, "sync.receive", { state, contents: full ? await this.content(keys) : {}, more: at < calls.length - 1 }, 6e4));
+      answers3.push(await this.ask(computer, "sync.receive", { state, contents: full ? await this.content(keys) : {}, more: at < calls.length - 1 }, 6e4));
     }
-    const sent = answers2.reduce((all, each) => ({ changed: [...all.changed, ...each.changed], deleted: [...all.deleted, ...each.deleted], kept: [...all.kept, ...each.kept], skipped: [...all.skipped, ...each.skipped], missing: [.../* @__PURE__ */ new Set([...all.missing, ...each.missing])] }), NONE);
+    const sent = answers3.reduce((all, each) => ({ changed: [...all.changed, ...each.changed], deleted: [...all.deleted, ...each.deleted], kept: [...all.kept, ...each.kept], skipped: [...all.skipped, ...each.skipped], missing: [.../* @__PURE__ */ new Set([...all.missing, ...each.missing])] }), NONE);
     const stayed = /* @__PURE__ */ new Map();
     const note = (list3, where) => {
       for (const { key, why } of list3) if (!stayed.has(key)) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` });
@@ -7062,7 +7143,7 @@ var index_default = {
       return { auto, lock: lock3 };
     }, choose: (sessionID, choice2) => switches.set({ sessionID, ...choice2 }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {
     }) });
-    const tools = [...baseTools(ctx, computers, limits2, held2), ...moveTools(ctx, moves), ...lspTools(ctx)];
+    const tools = [...baseTools(ctx, computers, limits2, held2), closeSessionTool(ctx, computers), ...moveTools(ctx, moves), ...lspTools(ctx)];
     await addTools(ctx, tools);
     await addTodo(ctx);
     await ctx.session.hook("context", (event) => {
@@ -7098,7 +7179,7 @@ var index_default = {
     });
     const askUser = async (sessionID, title, fields) => {
       const form = await ctx.session.form.create({ sessionID, title, fields, metadata: { kind: "question", opopencode: true } });
-      return new Promise((resolve10) => answers.set(form.id ?? form.data?.id, resolve10));
+      return new Promise((resolve10) => answers2.set(form.id ?? form.data?.id, resolve10));
     };
     const own = commands({ ask: askUser, limits: limits2, switches, computers, moves });
     await ctx.command.transform((editor) => {
@@ -7209,7 +7290,8 @@ ${transcript(messages?.data ?? messages)}
       "sessions.open": ({ ids, opened }) => open.add(Array.isArray(ids) ? ids : [], Array.isArray(opened) ? opened : []),
       "sessions.close": ({ id }) => open.remove(id),
       "sessions.snoozed": ({ dir }) => savedTabs(String(dir)),
-      "window.install": ({ dir }) => installWindow(String(dir)),
+      // scripts/dev.mjs hands the window its half itself.
+      "window.install": async ({ dir }) => process.env.OPOPENCODE_DEV ? null : installWindow(String(dir)),
       ...moveMethods(moves),
       ...updateHandlers(ctx, computers),
       ...Object.fromEntries(SKILLS.map((name) => [`skills.${name}`, (input) => skills[name](input ?? {})])),
@@ -7284,8 +7366,8 @@ ${transcript(messages?.data ?? messages)}
         const id = event.data?.id;
         const answer = event.type === "form.replied" ? event.data.answer?.answer : null;
         if (event.type.startsWith("form.")) {
-          answers.get(id)?.(event.type === "form.replied" ? event.data.answer : null);
-          answers.delete(id);
+          answers2.get(id)?.(event.type === "form.replied" ? event.data.answer : null);
+          answers2.delete(id);
           const question = asked.get(id);
           asked.delete(id);
           if (question !== void 0 && answer !== null) await question.ctx.session.prompt({ sessionID: event.data.sessionID, text: `> ${question.question}
@@ -7310,7 +7392,7 @@ ${answer}`, delivery: "steer" }).catch(() => {
     };
   }
 };
-var answers = globalThis.__opopencode_answers2 ??= /* @__PURE__ */ new Map();
+var answers2 = globalThis.__opopencode_answers2 ??= /* @__PURE__ */ new Map();
 var steered = globalThis.__opopencode_steered ??= /* @__PURE__ */ new Set();
 export {
   Rpc,
