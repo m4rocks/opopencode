@@ -39,7 +39,7 @@ test("bad settings are refused and change nothing", async () => {
   const saved = store();
   const settings = new Settings(saved);
   await settings.set({ autoHideMissing: false });
-  for (const patch of [null, undefined, [], "x", { autoHideMissing: "no" }, { onLimit: "later" }, { limitNudge: 1 }, { cacheNotice: "off" }, { compactAt: 19 }, { compactAt: 10_001 }, { compactAt: 99.5 }, { compactAt: "400" }, { compactAt: undefined }, { noCredits: "yes" }, { checkDone: 1 }, { backup: "no-slash" }, { backup: 3 }]) {
+  for (const patch of [null, undefined, [], "x", { autoHideMissing: "no" }, { onLimit: "later" }, { limitNudge: 1 }, { cacheNotice: "off" }, { compactAt: 19 }, { compactAt: 10_001 }, { compactAt: 99.5 }, { compactAt: "400" }, { compactAt: undefined }, { noCredits: "yes" }, { checkDone: 1 }, { backup: "no-slash" }, { backup: 3 }, { backup: ["p/m"] }]) {
     assert.throws(() => settings.set(patch as Json), /Settings have to be an object|has to be|autoHideMissing/);
   }
   assert.deepEqual(await settings.read(), { autoHideMissing: false, onLimit: "wait", backup: null, limitNudge: true, cacheNotice: true, compactAt: 400, noCredits: false, checkDone: false });

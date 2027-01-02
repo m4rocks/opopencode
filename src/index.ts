@@ -65,7 +65,7 @@ const methods = [
   "secrets.waiting", "secrets.answer", "permissions.get", "permissions.set", "permissions.native",
   "sessions.open", "sessions.close", "sessions.snoozed", "window.install",
   "projects.list", "projects.archive", "projects.remove",
-  "settings.get", "settings.set", "settings.models",
+  "settings.get", "settings.set",
   "move.send", "move.places", "move.look", "move.receive", "move.finish", "move.discard", "move.holds",
   ...UPDATE_METHODS, ...SKILLS.map((name) => `skills.${name}`),
 ];
@@ -142,8 +142,7 @@ export default {
       event.messages.push({ text: warning, description: "Told the agent about your usage limit" });
     });
 
-    const models = async (): Promise<Json[]> => { const found = await ctx.model.list(); return found?.data ?? found; };
-    const askCheck = checkBeforeDone(ctx, async () => (await settings.read()).checkDone);
+    const askCheck = checkBeforeDone(ctx, api, async () => (await settings.read()).checkDone);
     await ctx.session.hook("experimental.idle", (event: Json) => askCheck(event).catch(() => {}));
 
     await ctx.session.hook("retry", async (event: Json) => {
@@ -154,14 +153,18 @@ export default {
       const { onLimit, backup } = await settings.read();
       if (onLimit === "stop" || !isLimitError(event.error.message)) return;
       const now = Date.now();
-      let reset = resetOf(limitsOf(event.model.providerID, await limits(true)), now, event.model.id);
+      const known = await limits(true);
+      let reset = resetOf(limitsOf(event.model.providerID, known), now, event.model.id);
       if (reset === null && event.model.providerID === "claude-agent" && typeof event.error.retryAfterMs === "number") reset = now + event.error.retryAfterMs;
-      // After the reading above, which also says whether the other model's plan is out.
-      const next = onLimit === "switch" ? backupFor(backup, event.model, await models()) : null;
-      if (next !== null) {
-        await ctx.session.switchModel({ sessionID: event.sessionID, model: next });
-        event.decision = { retry: true, delay: 0 };
-        return;
+      if (onLimit === "switch" && backup !== null) {
+        // A model may stand for another one, so the chosen one is looked at too. When this fails, the chat waits.
+        const switched = await (async () => {
+          const [session, models] = (await Promise.all([ctx.session.get({ sessionID: event.sessionID }), ctx.model.list()])).map((found: Json) => found?.data ?? found);
+          const next = backupFor(backup, [event.model, session.model], models, (id) => limitsOf(id, known));
+          if (next !== null) await ctx.session.switchModel({ sessionID: event.sessionID, model: next });
+          return next !== null;
+        })().catch(() => false);
+        if (switched) { event.decision = { retry: true, delay: 0 }; return; }
       }
       if (reset !== null) event.decision = { retry: true, delay: reset - Date.now() + 60_000 };
     });
@@ -272,7 +275,6 @@ export default {
       "projects.archive": ({ id, archived }) => projects.archive(id, archived !== false),
       "projects.remove": ({ id, onlyEmpty }) => projects.remove(id, { onlyEmpty: onlyEmpty === true }),
       "settings.get": () => settings.read(),
-      "settings.models": async () => (await models()).map((model) => ({ id: `${model.providerID}/${model.id}`, name: model.name ?? model.id, provider: model.providerID })),
       "settings.set": async (input) => {
         const next = await settings.set(input ?? {});
         if (input && typeof input === "object" && "autoHideMissing" in input) await projects.syncMissing().catch(() => {});

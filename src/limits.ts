@@ -30,9 +30,11 @@ const window = (label: string, used: unknown, resets: unknown, minutes: number |
   return [{ label, used: percent, resetsAt, minutes, ahead: aheadOf(percent, resetsAt, minutes) }];
 };
 
-/** Antigravity keeps the limits of its Gemini models and its Claude and GPT models apart. */
+/** Antigravity keeps the limits of its Gemini models and its Claude and GPT models apart, and Claude has some for one model. */
 export function windowsOf(found: Limits | undefined, model?: string | null): Window[] {
   const all = found?.windows ?? [];
+  const family = /opus|sonnet|haiku|fable/i.exec(model ?? "")?.[0].toLowerCase();
+  if (found?.id === "claude" && family) return all.filter((each) => !/^(opus|sonnet) /i.test(each.label) || each.label.toLowerCase().startsWith(family));
   if (found?.id !== "antigravity" || !model) return all;
   if (!all.some((each) => each.label.includes(", "))) return all;
   const wantsClaude = /^(?:claude|gpt)/i.test(model);

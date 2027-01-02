@@ -5,7 +5,7 @@
  * @param {any} shared What init.js shares with its parts.
  */
 function setup(ctx, shared) {
-	const { ui, callHome, attempt, task, changed, events, state, shown, groupOf, Dialog, Layout } = shared;
+	const { ui, callHome, attempt, task, changed, events, state, shown, groupOf, Dialog, Layout, Models } = shared;
 	const Menu = ctx.GetService("Menu");
 	const errorText = (error) => String((error && error.message) || error);
 	const PLANS = { claude: "Claude", codex: "OpenAI", antigravity: "Antigravity", vibe: "Mistral Vibe", go: "OpenCode Go" };
@@ -49,7 +49,6 @@ function setup(ctx, shared) {
 			do {
 				page.rerun = false;
 				await Promise.all([
-					callHome("settings.models").then((found) => { page.models = found; }, () => {}),
 					callHome("settings.get").then(
 						(value) => { page.settings = value; state.settings = value; page.settingsError = ""; },
 						(error) => { page.settingsError = errorText(error); },
@@ -155,6 +154,7 @@ function setup(ctx, shared) {
 		});
 	}
 
+	Models.Changed.Connect(() => changed.Fire());
 	for (const name of ["project.updated", "session.created", "session.deleted", "session.archived"]) {
 		events(name).Connect(() => { if (page.loadedOnce) task.spawn(() => load()); });
 	}
@@ -285,7 +285,7 @@ function setup(ctx, shared) {
 
 	function backupRow(view) {
 		const at = page.settings.backup;
-		const models = page.models || [];
+		const models = Models.List().map((each) => ({ id: `${each.providerId}/${each.modelId}`, label: `${each.name || each.modelId} · ${each.providerId}` }));
 		const known = at === null || models.some((model) => model.id === at);
 		return ui.settingsRow({
 			id: "opopencode-backup",
@@ -295,7 +295,7 @@ function setup(ctx, shared) {
 			key: "backup",
 			label: "Model to continue on",
 			value: at || "",
-			options: (at === null ? [{ value: "", label: "Choose a model" }] : known ? [] : [{ value: at, label: `${at} (not available)` }]).concat(models.map((model) => ({ value: model.id, label: `${model.name} · ${model.provider}` }))),
+			options: [{ value: "", label: at === null ? "Choose a model" : "None" }, ...(known ? [] : [{ value: at, label: `${at} (not available)` }]), ...models.map((model) => ({ value: model.id, label: model.label }))],
 			onChange: view.Handler(attempt(async (event) => saveSettings("backup", { backup: event.value || null }))),
 		}));
 	}

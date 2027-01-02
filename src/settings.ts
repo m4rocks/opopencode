@@ -62,7 +62,7 @@ export class Settings {
     if (patch === null || typeof patch !== "object" || Array.isArray(patch)) throw new Error("Settings have to be an object");
     if ("autoHideMissing" in patch && typeof patch.autoHideMissing !== "boolean") throw new Error("autoHideMissing has to be true or false");
     if ("onLimit" in patch && !ON_LIMIT.includes(patch.onLimit)) throw new Error("onLimit has to be wait, switch or stop");
-    if ("backup" in patch && patch.backup !== null && !/^[^/\s]+\/\S+$/.test(String(patch.backup))) throw new Error("backup has to be provider/model, or null");
+    if ("backup" in patch && patch.backup !== null && !(typeof patch.backup === "string" && /^[^/\s]+\/\S+$/.test(patch.backup))) throw new Error("backup has to be provider/model, or null");
     if ("limitNudge" in patch && typeof patch.limitNudge !== "boolean") throw new Error("limitNudge has to be true or false");
     if ("cacheNotice" in patch && typeof patch.cacheNotice !== "boolean") throw new Error("cacheNotice has to be true or false");
     if ("noCredits" in patch && typeof patch.noCredits !== "boolean") throw new Error("noCredits has to be true or false");
