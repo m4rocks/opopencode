@@ -5,7 +5,7 @@
  * @param {any} shared What init.js shares with its parts.
  */
 function setup(ctx, shared) {
-	const { ui, attempt, state, shown, loadLimits, left, weak, title } = shared;
+	const { ui, attempt, state, changed, shown, loadLimits, left, weak, title, here, home, computerOf, task, Tabs } = shared;
 	const SHORT = { antigravity: "Antigravity", vibe: "Mistral", go: "OpenCode" };
 	const toneOf = (used) => (used >= 90 ? "status-danger" : used >= 70 ? "status-warning" : "text-weak");
 
@@ -23,7 +23,7 @@ function setup(ctx, shared) {
 	}
 	function limitDetails(each) {
 		return ui.col({ w: 300, gap: 10, pad: 10 }, [
-			ui.row({ gap: 8, align: "center" }, [ui.icon(each.id, { size: 14 }), title(each.name)]),
+			ui.row({ gap: 8, align: "center" }, [ui.icon(each.id, { size: 14 }), title(each.name), each.where ? weak(`on ${each.where}`) : null].filter(Boolean)),
 		].concat(each.windows.map((one) =>
 			ui.col({ key: one.label, w: "full", gap: 4 }, [
 				ui.row({ w: "full", gap: 8 }, [ui.text(one.label, { size: 12 }), ui.spacer(), ui.text(`${one.used}% used`, { size: 12, tabular: true })]),
@@ -35,10 +35,17 @@ function setup(ctx, shared) {
 				].filter(Boolean)),
 			]))));
 	}
+	const ORDER = ["claude", "codex", "go", "antigravity", "vibe"];
+	/** This computer's plans, and those of the shown session's computer, which count where both have one. */
+	function plans() {
+		const away = state.away && state.away.server === here().server ? state.away.plans.filter((each) => each.windows.length > 0).map((each) => Object.assign({ where: computerOf(state.away.server) }, each)) : [];
+		const all = away.concat((state.limits || []).filter((each) => !away.some((other) => other.id === each.id)));
+		return all.sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id));
+	}
 	ctx.AddSlot({
 		id: "limits", at: "sidebar.footer",
 		render: (view) => {
-			const rows = (state.limits || []).filter((each) => shown.Get()[each.id] !== "off").map((each) => {
+			const rows = plans().filter((each) => shown.Get()[each.id] !== "off").map((each) => {
 				const group = shown.Get()[each.id];
 				const own = group ? each.windows.filter((one) => groupOf(one) === group) : [];
 				return own.length > 0 ? Object.assign({}, each, { windows: own }) : each;
@@ -61,6 +68,15 @@ function setup(ctx, shared) {
 				])]);
 			}));
 		},
+	});
+	let at = here().server;
+	Tabs.Changed.Connect(() => {
+		const { server } = here();
+		if (server === at) return;
+		at = server;
+		// Shown at once without the last computer's, and with this one's when it has answered.
+		changed.Fire();
+		if (server !== home().server) task.spawn(() => loadLimits().catch(() => {}));
 	});
 	return { groupOf };
 }

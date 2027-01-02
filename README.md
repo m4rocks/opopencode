@@ -10,12 +10,14 @@ You need OpenCode 2.7 or newer with its desktop app, and Git.
 
 1. Run `opencode plugin add github:m4rocks/opopencode#release`.
 2. Open the OpenCode desktop app and accept **Enable plugin "OPopencode"?**. OpenCode asks again when an update changes what the plugin shows.
+3. Restart the app once when it asks. OPopencode keeps a copy of its window part in the app's own plugin folder, so that it also works in sessions of linked computers.
 
-OpenCode updates it by itself when there is a new release. `opencode plugin remove github:m4rocks/opopencode#release` uninstalls it.
+OpenCode updates it by itself when there is a new release. `opencode plugin remove github:m4rocks/opopencode#release` uninstalls it; delete `plugins/opopencode` in the app's data folder too (`%APPDATA%\rune-opencode.stable` on Windows, `~/Library/Application Support/rune-opencode.stable` on macOS).
 
 ## What you get
 
-- **Plan limits** at the foot of the sidebar, for Claude, OpenAI, OpenCode Go, Antigravity and Mistral Vibe. Choose which ones to show in Settings, **Preferences**.
+- **Plan limits** at the foot of the sidebar, also those of a linked computer while one of its sessions is open, for Claude, OpenAI, OpenCode Go, Antigravity and Mistral Vibe. Choose which ones to show in Settings, **Preferences**.
+- **On your phone**, whose app shows no plugin windows: type `/limits`, `/permissions` or `/move` in a session. They answer with a form and use no model.
 - **GitHub** issues and pull requests in a pane: type `/github`. It needs the [GitHub CLI](https://cli.github.com), signed in.
 - **Antigravity and Mistral Vibe** as providers, through their own CLIs, which you install and sign in to yourself. Connect them in Settings, **Providers** (under "View all providers") or with `/connect`.
 - **Permissions** behind the shield beside the model, for each session: **Auto-accept permissions** and **Only write in this project**.

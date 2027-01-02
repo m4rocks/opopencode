@@ -1627,10 +1627,10 @@ function offerOf(kindID, cwd, refresh = false) {
   const kind = KINDS[kindID];
   const known = offers.get(kindID) ?? (async () => {
     const agent = new Agent(kind.program, kind.args, { cwd, env: kind.env });
-    let commands = [];
+    let commands2 = [];
     let size = 0;
     agent.onUpdate = (update) => {
-      if (update?.sessionUpdate === "available_commands_update") commands = update.availableCommands ?? [];
+      if (update?.sessionUpdate === "available_commands_update") commands2 = update.availableCommands ?? [];
       if (update?.sessionUpdate === "usage_update" && update.size > 0) size = update.size;
     };
     try {
@@ -1644,7 +1644,7 @@ function offerOf(kindID, cwd, refresh = false) {
         await new Promise((resolve10) => setTimeout(resolve10, 400));
         models.push({ id: String(each.value), name: String(each.name), efforts: values(option(chosen?.configOptions, "thought_level")).map((level) => String(level.value)), context: size || 2e5 });
       }
-      return { models: models.length > 0 ? models : [{ id: "default", name: `${kind.name} default`, efforts: [], context: size || 2e5 }], commands, version: about?.agentInfo?.version };
+      return { models: models.length > 0 ? models : [{ id: "default", name: `${kind.name} default`, efforts: [], context: size || 2e5 }], commands: commands2, version: about?.agentInfo?.version };
     } catch (error) {
       offers.delete(kindID);
       return { models: [], commands: [], error: error instanceof Error ? error.message : String(error) };
@@ -1786,348 +1786,6 @@ async function addAgents(ctx, cwd, read2 = offerOf, retryAfter = 3e4) {
     }
   };
 }
-
-// src/github.ts
-var DIFF_LIMIT = 5e5;
-var THREADS = `query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){
-  mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed viewerDefaultMergeMethod viewerPermission
-  isPrivate hasIssuesEnabled defaultBranchRef{name}
-  item:issueOrPullRequest(number:$number){
-    ... on Issue{id locked viewerCanUpdate viewerCanClose viewerCanReopen assignees(first:20){nodes{login}}}
-    ... on PullRequest{id locked viewerCanUpdate viewerCanClose viewerCanReopen viewerCanEnableAutoMerge viewerCanUpdateBranch assignees(first:20){nodes{login}}
-      reviewRequests(first:20){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}
-      reviewThreads(first:100){totalCount nodes{
-        id isResolved isOutdated viewerCanResolve viewerCanUnresolve viewerCanReply path line originalLine comments(first:50){totalCount nodes{id author{login} body createdAt pullRequestReview{id}}}}}}}}}`;
-var CHOICES = `query($owner:String!,$name:String!){viewer{login} repository(owner:$owner,name:$name){
-  id nameWithOwner url isPrivate hasIssuesEnabled viewerPermission defaultBranchRef{name}
-  labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color}}
-  assignableUsers(first:100){nodes{login}}
-  refs(refPrefix:"refs/heads/",first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}}
-}}`;
-function explain(raw) {
-  const trimmed = raw.trim();
-  let text2 = trimmed;
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      const errors = Array.isArray(parsed?.errors) ? parsed.errors.map((error) => error?.message).filter(Boolean).join("; ") : "";
-      if (errors) text2 = errors;
-      else if (typeof parsed?.message === "string" && parsed.message) text2 = parsed.message;
-    } catch {
-    }
-  }
-  const lower = text2.toLowerCase();
-  if (/gh auth login|not logged into any github hosts|bad credentials|http 401|requires authentication|authentication token|unauthorized/.test(lower)) {
-    return "GitHub CLI (gh) isn't signed in. Run `gh auth login` in a terminal, then try again.";
-  }
-  if (/not a git repository|none of the git remotes|no git remotes|not a github repository|no git remote/.test(lower)) {
-    return `This folder isn't a GitHub repository. ${text2}`;
-  }
-  if (/http 403|forbidden|resource not accessible|must have .* (?:access|rights|permission)|not have .* (?:access|rights|permission)|only .* access|permission|not authorized|insufficient|read-only|must be a collaborator/.test(lower)) {
-    return `GitHub refused: ${text2}. Your account doesn't have permission to do that here.`;
-  }
-  return text2 || "gh failed";
-}
-function github(cwd, runner = (args, options) => run("gh", args, options)) {
-  const env = { ...process.env, GH_PROMPT_DISABLED: "1", NO_COLOR: "1", GH_NO_UPDATE_NOTIFIER: "1" };
-  async function gh(args, options = {}) {
-    const ran = await runner(args, { cwd, env, input: options.input, timeout: options.writes ? 12e4 : 3e4 }).catch((error) => {
-      if (error?.code === "ENOENT") throw new Error("The GitHub CLI (gh) couldn't start. Check that it is installed and on PATH and that this folder still exists, then run `gh auth login`.");
-      throw error;
-    });
-    if (ran.timedOut) throw new Error(options.writes ? "GitHub didn't answer in time. Refresh to see whether it went through before you try again." : "GitHub didn't answer in time. Try again.");
-    if (ran.code !== 0) throw new Error(explain((ran.stderr || ran.stdout).trim() || `gh exited with ${ran.code}`));
-    return ran.stdout;
-  }
-  const parse3 = (text2) => {
-    try {
-      return JSON.parse(text2);
-    } catch {
-      throw new Error("GitHub's answer was too large or unreadable.");
-    }
-  };
-  const json = async (args) => parse3(await gh(args));
-  const view = (kind, number, fields) => json([kindOf(kind), "view", numberOf(number), "--json", fields]);
-  async function gql(host, query2, variables, writes = false) {
-    const text2 = await gh(["api", "graphql", "--hostname", host, "--input", "-"], { input: JSON.stringify({ query: query2, variables }), writes });
-    const answer = parse3(text2);
-    const errors = Array.isArray(answer?.errors) ? answer.errors.map((error) => error?.message).filter(Boolean).join("; ") : "";
-    if (errors) throw new Error(explain(errors));
-    return answer?.data ?? null;
-  }
-  async function rest(host, method, path, body) {
-    const writes = method !== "GET";
-    const args = ["api", "--hostname", host, ...method === "GET" ? [] : ["--method", method], path, ...body === void 0 ? [] : ["--input", "-"]];
-    const text2 = await gh(args, { ...body === void 0 ? {} : { input: JSON.stringify(body) }, writes });
-    return text2.trim() === "" ? null : parse3(text2);
-  }
-  const repoFor = async (kind, number) => repoOf((await view(kind, number, "url")).url);
-  const currentRepo = async () => {
-    const info = await json(["repo", "view", "--json", "nameWithOwner,url"]);
-    if (typeof info?.url !== "string") throw new Error("GitHub didn't say which repository this folder is.");
-    return repoOf(info.url);
-  };
-  return {
-    async list(kind, search = "", state = "open", limit = 40) {
-      kindOf(kind);
-      if (!["open", "closed", "merged", "all"].includes(state) || kind === "issue" && state === "merged") throw new Error("Unknown filter");
-      const fields = kind === "pr" ? "number,title,author,state,updatedAt,isDraft,reviewDecision,headRefName,labels,url" : "number,title,author,state,updatedAt,labels,url";
-      const query2 = [search.trim(), kind === "pr" && state === "closed" ? "is:unmerged" : ""].filter(Boolean).join(" ");
-      const ask2 = (wanted2) => json([kind, "list", "--state", /\b(is|state):(open|closed|merged|unmerged)\b/.test(search) ? "all" : state, "--limit", String(Math.min(200, Math.max(1, Math.trunc(limit) || 40))), "--json", wanted2, ...query2 === "" ? [] : [`--search=${query2}`]]);
-      const rows = await ask2(`${fields},comments${kind === "pr" ? ",statusCheckRollup" : ""}`).catch(() => ask2(fields));
-      return rows.map(({ comments, ...row }) => comments ? { ...row, commentCount: comments.length } : row);
-    },
-    async item(kind, number) {
-      const shared4 = "number,title,body,author,state,url,comments,labels,createdAt,updatedAt";
-      const item2 = await view(kind, number, kind === "pr" ? `${shared4},reviews,files,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,autoMergeRequest,isDraft,headRefName,baseRefName,headRefOid,commits` : shared4);
-      const { host, owner, name } = repoOf(item2.url);
-      const data = await gql(host, THREADS, { owner, name, number });
-      const more = data?.repository;
-      if (!more?.item) throw new Error("GitHub didn't say what #" + number + " is.");
-      const { item: viewed, ...repo } = more;
-      const { reviewThreads, reviewRequests, assignees, ...can } = viewed;
-      return {
-        ...item2,
-        kind,
-        viewer: data.viewer?.login ?? item2.viewer ?? "",
-        repo,
-        ...can,
-        assignees: (assignees?.nodes ?? []).map((user) => ({ login: user.login })),
-        requested: (reviewRequests?.nodes ?? []).map((node) => node.requestedReviewer?.login ?? node.requestedReviewer?.name).filter(Boolean),
-        threads: reviewThreads?.nodes ?? [],
-        threadCount: reviewThreads?.totalCount ?? 0
-      };
-    },
-    /** The labels, people and branches this repository offers, and what the viewer may do with them. */
-    async choices(kind) {
-      kindOf(kind);
-      const { host, owner, name } = await currentRepo();
-      const data = await gql(host, CHOICES, { owner, name });
-      const repo = data?.repository;
-      if (!repo) throw new Error("GitHub didn't return this repository's choices.");
-      return {
-        viewer: data.viewer?.login ?? "",
-        repo: {
-          host,
-          owner,
-          name,
-          id: repo.id,
-          url: repo.url,
-          isPrivate: repo.isPrivate === true,
-          hasIssuesEnabled: repo.hasIssuesEnabled !== false,
-          viewerPermission: repo.viewerPermission ?? "",
-          defaultBranch: repo.defaultBranchRef?.name ?? ""
-        },
-        labels: (repo.labels?.nodes ?? []).map((label) => ({ name: label.name, color: label.color })),
-        people: (repo.assignableUsers?.nodes ?? []).map((user) => ({ login: user.login })),
-        branches: (repo.refs?.nodes ?? []).map((ref) => ref.name)
-      };
-    },
-    /** The changes as one patch, cut between files when it is too long to show. */
-    async diff(number) {
-      const text2 = await gh(["pr", "diff", numberOf(number), "--color", "never"]);
-      if (text2.length <= DIFF_LIMIT) return { text: text2, cut: false };
-      const end = text2.lastIndexOf("\ndiff --git ", DIFF_LIMIT);
-      return { text: text2.slice(0, end > 0 ? end + 1 : DIFF_LIMIT), cut: true };
-    },
-    async comment(kind, number, body) {
-      if (body.trim() === "") throw new Error("Write a comment first");
-      await gh([kindOf(kind), "comment", numberOf(number), "--body-file", "-"], { input: body, writes: true });
-    },
-    /** Changes an issue or pull request. What it says back is for the user; empty when there is nothing to add. */
-    async act(kind, number, act2) {
-      kindOf(kind);
-      if (act2?.do === "create") return create(kind, act2);
-      const id = numberOf(number);
-      const write2 = (args, input) => gh(args, { writes: true, input });
-      if (act2.do === "close") await write2([kindOf(kind), "close", id, ...kind === "issue" ? ["--reason", act2.notPlanned ? "not planned" : "completed"] : []]);
-      else if (act2.do === "reopen") await write2([kindOf(kind), "reopen", id]);
-      else if (act2.do === "edit") {
-        const fields = {};
-        if (act2.title !== void 0) {
-          if (typeof act2.title !== "string" || act2.title.trim() === "") throw new Error("Write a title first");
-          fields.title = act2.title.trim();
-        }
-        if (act2.body !== void 0) {
-          if (typeof act2.body !== "string") throw new Error("The body must be text");
-          fields.body = act2.body;
-        }
-        if (Object.keys(fields).length === 0) throw new Error("Nothing to change");
-        const { host, owner, name } = await repoFor(kind, number);
-        await rest(host, "PATCH", `repos/${owner}/${name}/issues/${id}`, fields);
-      } else if (act2.do === "labels") {
-        const names = listOf(act2.names, "labels");
-        const { host, owner, name } = await repoFor(kind, number);
-        await rest(host, "PATCH", `repos/${owner}/${name}/issues/${id}`, { labels: names });
-      } else if (act2.do === "assignees") {
-        const logins = listOf(act2.logins, "assignees", 10);
-        const { host, owner, name } = await repoFor(kind, number);
-        await rest(host, "PATCH", `repos/${owner}/${name}/issues/${id}`, { assignees: logins });
-      } else if (act2.do === "reviewers") {
-        if (kind !== "pr") throw new Error("Only a pull request can do that");
-        const add = listOf(act2.add, "reviewers");
-        const remove = listOf(act2.remove, "reviewers");
-        if (add.length === 0 && remove.length === 0) throw new Error("Pick a reviewer first");
-        const { host, owner, name } = await repoFor("pr", number);
-        if (add.length > 0) await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/requested_reviewers`, { reviewers: add });
-        if (remove.length > 0) await rest(host, "DELETE", `repos/${owner}/${name}/pulls/${id}/requested_reviewers`, { reviewers: remove });
-      } else if (act2.do === "draft") {
-        if (kind !== "pr") throw new Error("Only a pull request can do that");
-        if (typeof act2.on !== "boolean") throw new Error("Say whether it should be a draft");
-        const prId = idOf(act2.id, "The pull request's id");
-        const { host } = await repoFor("pr", number);
-        const mutation = act2.on ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
-        await gql(host, `mutation($id:ID!){${mutation}(input:{pullRequestId:$id}){pullRequest{id}}}`, { id: prId }, true);
-        return act2.on ? "Converted to draft" : "Marked ready for review";
-      } else if (act2.do === "updateBranch") {
-        if (kind !== "pr") throw new Error("Only a pull request can do that");
-        const head = headOf(act2.head);
-        const { host, owner, name } = await repoFor("pr", number);
-        await rest(host, "PUT", `repos/${owner}/${name}/pulls/${id}/update-branch`, { expected_head_sha: head });
-        return "Updating the branch";
-      } else if (act2.do === "reply") {
-        if (kind !== "pr") throw new Error("Only a pull request can do that");
-        const thread = idOf(act2.thread, "The review thread");
-        const body = bodyOf(act2.body, "Write a reply first");
-        const { host } = await repoFor("pr", number);
-        await gql(host, "mutation($thread:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$thread,body:$body}){comment{id}}}", { thread, body }, true);
-      } else if (act2.do === "resolve") {
-        if (kind !== "pr") throw new Error("Only a pull request can do that");
-        const thread = idOf(act2.thread, "The review thread");
-        if (typeof act2.on !== "boolean") throw new Error("Say whether to resolve the thread");
-        const { host } = await repoFor("pr", number);
-        const mutation = act2.on ? "resolveReviewThread" : "unresolveReviewThread";
-        await gql(host, `mutation($thread:ID!){${mutation}(input:{threadId:$thread}){thread{id}}}`, { thread }, true);
-      } else if (act2.do === "line") {
-        if (kind !== "pr") throw new Error("Only a pull request can do that");
-        if (typeof act2.path !== "string" || act2.path.trim() === "" || /[\0\r\n]/.test(act2.path)) throw new Error("Which file is missing. Refresh and try again.");
-        const body = bodyOf(act2.body, "Write a comment first");
-        const head = headOf(act2.head);
-        const line = lineOf(act2.line);
-        const side = sideOf(act2.side, "RIGHT");
-        const range = {};
-        if (act2.startLine !== void 0) {
-          const startLine = lineOf(act2.startLine);
-          const startSide = sideOf(act2.startSide, side);
-          if (startLine > line) throw new Error("The range must start before it ends");
-          if (startLine < line) {
-            range.start_line = startLine;
-            range.start_side = startSide;
-          }
-        }
-        const { host, owner, name } = await repoFor("pr", number);
-        await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/comments`, { path: act2.path, line, side, body, commit_id: head, ...range });
-        return range.start_line ? `Commented on lines ${range.start_line}\u2013${line}` : `Commented on line ${line}`;
-      } else if (kind !== "pr") throw new Error("Only a pull request can do that");
-      else if (act2.do === "auto" && act2.method === null) await write2(["pr", "merge", id, "--disable-auto"]);
-      else {
-        if (act2.do === "merge" || act2.do === "auto") {
-          if (!["merge", "squash", "rebase"].includes(act2.method)) throw new Error("Unknown way to merge");
-          const head = headOf(act2.head);
-          await write2(["pr", "merge", id, `--${act2.method}`, "--match-head-commit", head, ...act2.do === "auto" ? ["--auto"] : []]);
-        } else if (act2.do === "review") {
-          if (!["approve", "changes"].includes(act2.verdict)) throw new Error("Unknown review");
-          if (typeof act2.body !== "string") throw new Error("The review body must be text");
-          if (act2.verdict === "changes" && act2.body.trim() === "") throw new Error("Say what should change first");
-          const head = headOf(act2.head);
-          const { host, owner, name } = await repoFor("pr", number);
-          await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/reviews`, { event: act2.verdict === "approve" ? "APPROVE" : "REQUEST_CHANGES", body: act2.body, commit_id: head });
-        } else if (act2.do === "rerun") return rerun(number, headOf(act2.head));
-        else throw new Error("Unknown action");
-      }
-      return "";
-    }
-  };
-  async function create(kind, act2) {
-    const title = typeof act2.title === "string" ? act2.title.trim() : "";
-    if (title === "") throw new Error(kind === "pr" ? "Write a pull request title first" : "Write an issue title first");
-    if (typeof act2.body !== "string") throw new Error("The body must be text");
-    const labels = act2.labels === void 0 ? [] : listOf(act2.labels, "labels");
-    const assignees = act2.assignees === void 0 ? [] : listOf(act2.assignees, "assignees", 10);
-    const head = typeof act2.head === "string" ? act2.head.trim() : "";
-    const base2 = typeof act2.base === "string" ? act2.base.trim() : "";
-    if (kind === "pr") {
-      if (head === "") throw new Error("Choose a branch to open the pull request from");
-      if (base2 === "") throw new Error("Choose the branch to merge into");
-      if (head === base2) throw new Error("Choose two different branches");
-    }
-    const { host, owner, name } = await currentRepo();
-    if (kind === "issue") {
-      const made2 = await rest(host, "POST", `repos/${owner}/${name}/issues`, { title, body: act2.body, ...labels.length > 0 ? { labels } : {}, ...assignees.length > 0 ? { assignees } : {} });
-      if (!Number.isSafeInteger(made2?.number)) throw new Error("GitHub didn't say which issue it opened.");
-      return `Opened issue #${made2.number}`;
-    }
-    const made = await rest(host, "POST", `repos/${owner}/${name}/pulls`, { title, body: act2.body, head, base: base2, draft: act2.draft === true });
-    if (!Number.isSafeInteger(made?.number)) throw new Error("GitHub didn't say which pull request it opened.");
-    return `Opened pull request #${made.number}`;
-  }
-  async function rerun(number, head) {
-    const { host, owner, name } = await repoFor("pr", number);
-    const repo = ["--repo", `${host}/${owner}/${name}`];
-    const runs = await json(["run", "list", ...repo, "--commit", head, "--limit", "100", "--json", "databaseId,conclusion"]);
-    const failed = runs.filter((each) => ["failure", "cancelled", "timed_out", "startup_failure"].includes(each.conclusion));
-    if (failed.length === 0) throw new Error("No failed GitHub Actions run to start again");
-    const errors = [];
-    for (const each of failed) await gh(["run", "rerun", String(each.databaseId), "--failed", ...repo], { writes: true }).catch((error) => errors.push(error.message));
-    if (errors.length === failed.length) throw new Error(errors[0]);
-    return errors.length > 0 ? `Started ${failed.length - errors.length} of ${failed.length} runs again. ${errors[0]}` : "Started the failed checks again";
-  }
-}
-function bodyOf(value, message2) {
-  if (typeof value !== "string" || value.trim() === "") throw new Error(message2);
-  return value;
-}
-function listOf(value, what, max = 100) {
-  if (!Array.isArray(value)) throw new Error(`${what} must be a list`);
-  const items = [...new Set(value.map((item2) => {
-    if (typeof item2 !== "string" || item2.trim() === "") throw new Error(`Each ${what} must be a name`);
-    return item2.trim();
-  }))];
-  if (items.length > max) throw new Error(`Pick at most ${max} ${what}`);
-  return items;
-}
-function headOf(head) {
-  if (typeof head !== "string" || !/^[0-9a-f]{40,64}$/.test(head)) throw new Error("The commit this is about is missing. Refresh and try again.");
-  return head;
-}
-function idOf(id, what) {
-  if (typeof id !== "string" || id.trim() === "" || /\s/.test(id)) throw new Error(`${what} is missing. Refresh and try again.`);
-  return id;
-}
-function sideOf(side, fallback) {
-  if (side === void 0) return fallback;
-  if (side !== "LEFT" && side !== "RIGHT") throw new Error("Unknown side of the diff");
-  return side;
-}
-function lineOf(line) {
-  if (!Number.isSafeInteger(line) || line < 1) throw new Error("The line number is missing. Refresh and try again.");
-  return line;
-}
-function kindOf(kind) {
-  if (kind !== "pr" && kind !== "issue") throw new Error("Unknown kind");
-  return kind;
-}
-function numberOf(number) {
-  if (!Number.isSafeInteger(number) || number < 1) throw new Error("Unknown number");
-  return String(number);
-}
-function repoOf(url) {
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw new Error(`Not a GitHub address: ${url}`);
-  }
-  const [, owner, name] = parsed.pathname.split("/");
-  if (!parsed.host || !owner || !name) throw new Error(`Not a GitHub address: ${url}`);
-  return { host: parsed.host, owner, name };
-}
-var list = (cwd, kind, search, state, limit) => github(cwd).list(kind, search, state, limit);
-var item = (cwd, kind, number) => github(cwd).item(kind, number);
-var choices2 = (cwd, kind) => github(cwd).choices(kind);
-var diff = (cwd, number) => github(cwd).diff(number);
-var comment = (cwd, kind, number, body) => github(cwd).comment(kind, number, body);
-var act = (cwd, kind, number, what) => github(cwd).act(kind, number, what);
 
 // src/limits.ts
 import { homedir as homedir7, tmpdir as tmpdir3 } from "node:os";
@@ -2510,6 +2168,397 @@ function resetOf(found2, now = Date.now(), model) {
   const full = windowsOf(found2, model).filter((window2) => window2.used >= 99 && window2.resetsAt !== null && window2.resetsAt > now);
   return full.length === 0 ? null : Math.max(...full.map((window2) => window2.resetsAt));
 }
+
+// src/commands.ts
+var said2 = (error) => error instanceof Error ? error.message : String(error);
+var choice = (key, title, description, options) => ({ key, type: "string", title, description, required: true, custom: false, options: options.map((value) => ({ value, label: value })) });
+var limitLines = (plans, now = Date.now()) => plans.map(({ name, windows: windows2, error }) => [
+  name,
+  ...windows2.length > 0 ? windows2.map((each) => `  ${each.label}: ${Math.round(each.used)}% used${each.resetsAt === null ? "" : `, resets ${clock(each.resetsAt, now)}`}`) : [`  ${error ?? "Nothing known yet"}`]
+].join("\n")).join("\n\n") || "No connected plan tells its limits.";
+function commands({ ask: ask2, limits: limits2, switches, computers, moves }) {
+  const tell = (sessionID, title, text2) => ask2(sessionID, title, [choice("answer", title, text2, ["OK"])]);
+  async function showLimits(sessionID) {
+    for (let refresh = false; ; refresh = true) {
+      const answer = await ask2(sessionID, "Plan limits", [choice("answer", "Plan limits", limitLines(await limits2(refresh)), ["Close", "Refresh"])]);
+      if (answer?.answer !== "Refresh") return;
+    }
+  }
+  async function changePermissions(sessionID) {
+    const now = await switches.get({ sessionID });
+    const answer = await ask2(sessionID, "Permissions of this session", [
+      { key: "auto", type: "boolean", title: "Auto-accept permissions", description: "Answers what the agent would ask you.", default: now.auto === true },
+      ...now.problem === null || now.lock ? [{ key: "lock", type: "boolean", title: "Only write in this project", description: "The agent and its commands can't change files anywhere else.", default: now.lock }] : []
+    ]);
+    if (answer === null) return;
+    const auto = typeof answer.auto === "boolean" && answer.auto !== (now.auto === true) ? { auto: answer.auto } : {};
+    const lock3 = typeof answer.lock === "boolean" && answer.lock !== now.lock ? { lock: answer.lock } : {};
+    if ("auto" in auto || "lock" in lock3) await switches.set({ sessionID, ...auto, ...lock3 });
+  }
+  async function move(sessionID, text2) {
+    const names = (await computers.list()).map((each) => each.name);
+    if (names.length === 0) return void await tell(sessionID, "Move this session", "No computer is linked yet. Link one in OpenCode on your computer: Settings, Server, Linked computers.");
+    const named = names.find((name) => name.toLowerCase() === text2.trim().toLowerCase());
+    const answer = named ?? (await ask2(sessionID, "Move this session", [choice("answer", "Move this session to", "Its conversation and uncommitted changes go along. Once it has arrived, the session is deleted here. The files stay.", [...names, "Cancel"])]))?.answer;
+    if (names.includes(answer)) await moves.send(sessionID, answer);
+  }
+  const all = [
+    ["limits", "Show how much of your plans is used", "Plan limits", showLimits],
+    ["permissions", "Auto-accept, or only write in this project", "Permissions of this session", changePermissions],
+    ["move", "Move this session to a linked computer", "Move this session", move]
+  ];
+  return all.map(([name, description, title, run2]) => ({
+    name,
+    description,
+    // Not waited for: the app's request would stay open until the form is answered.
+    async execute({ sessionID, prompt }) {
+      void run2(sessionID, prompt?.text ?? "").catch((error) => tell(sessionID, title, `That didn't work: ${said2(error)}`)).catch(() => {
+      });
+    }
+  }));
+}
+
+// src/github.ts
+var DIFF_LIMIT = 5e5;
+var THREADS = `query($owner:String!,$name:String!,$number:Int!){viewer{login} repository(owner:$owner,name:$name){
+  mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed viewerDefaultMergeMethod viewerPermission
+  isPrivate hasIssuesEnabled defaultBranchRef{name}
+  item:issueOrPullRequest(number:$number){
+    ... on Issue{id locked viewerCanUpdate viewerCanClose viewerCanReopen assignees(first:20){nodes{login}}}
+    ... on PullRequest{id locked viewerCanUpdate viewerCanClose viewerCanReopen viewerCanEnableAutoMerge viewerCanUpdateBranch assignees(first:20){nodes{login}}
+      reviewRequests(first:20){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}
+      reviewThreads(first:100){totalCount nodes{
+        id isResolved isOutdated viewerCanResolve viewerCanUnresolve viewerCanReply path line originalLine comments(first:50){totalCount nodes{id author{login} body createdAt pullRequestReview{id}}}}}}}}}`;
+var CHOICES = `query($owner:String!,$name:String!){viewer{login} repository(owner:$owner,name:$name){
+  id nameWithOwner url isPrivate hasIssuesEnabled viewerPermission defaultBranchRef{name}
+  labels(first:100,orderBy:{field:NAME,direction:ASC}){nodes{name color}}
+  assignableUsers(first:100){nodes{login}}
+  refs(refPrefix:"refs/heads/",first:100,orderBy:{field:ALPHABETICAL,direction:ASC}){nodes{name}}
+}}`;
+function explain(raw) {
+  const trimmed = raw.trim();
+  let text2 = trimmed;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      const errors = Array.isArray(parsed?.errors) ? parsed.errors.map((error) => error?.message).filter(Boolean).join("; ") : "";
+      if (errors) text2 = errors;
+      else if (typeof parsed?.message === "string" && parsed.message) text2 = parsed.message;
+    } catch {
+    }
+  }
+  const lower = text2.toLowerCase();
+  if (/gh auth login|not logged into any github hosts|bad credentials|http 401|requires authentication|authentication token|unauthorized/.test(lower)) {
+    return "GitHub CLI (gh) isn't signed in. Run `gh auth login` in a terminal, then try again.";
+  }
+  if (/not a git repository|none of the git remotes|no git remotes|not a github repository|no git remote/.test(lower)) {
+    return `This folder isn't a GitHub repository. ${text2}`;
+  }
+  if (/http 403|forbidden|resource not accessible|must have .* (?:access|rights|permission)|not have .* (?:access|rights|permission)|only .* access|permission|not authorized|insufficient|read-only|must be a collaborator/.test(lower)) {
+    return `GitHub refused: ${text2}. Your account doesn't have permission to do that here.`;
+  }
+  return text2 || "gh failed";
+}
+function github(cwd, runner = (args, options) => run("gh", args, options)) {
+  const env = { ...process.env, GH_PROMPT_DISABLED: "1", NO_COLOR: "1", GH_NO_UPDATE_NOTIFIER: "1" };
+  async function gh(args, options = {}) {
+    const ran = await runner(args, { cwd, env, input: options.input, timeout: options.writes ? 12e4 : 3e4 }).catch((error) => {
+      if (error?.code === "ENOENT") throw new Error("The GitHub CLI (gh) couldn't start. Check that it is installed and on PATH and that this folder still exists, then run `gh auth login`.");
+      throw error;
+    });
+    if (ran.timedOut) throw new Error(options.writes ? "GitHub didn't answer in time. Refresh to see whether it went through before you try again." : "GitHub didn't answer in time. Try again.");
+    if (ran.code !== 0) throw new Error(explain((ran.stderr || ran.stdout).trim() || `gh exited with ${ran.code}`));
+    return ran.stdout;
+  }
+  const parse3 = (text2) => {
+    try {
+      return JSON.parse(text2);
+    } catch {
+      throw new Error("GitHub's answer was too large or unreadable.");
+    }
+  };
+  const json = async (args) => parse3(await gh(args));
+  const view = (kind, number, fields) => json([kindOf(kind), "view", numberOf(number), "--json", fields]);
+  async function gql(host, query2, variables, writes = false) {
+    const text2 = await gh(["api", "graphql", "--hostname", host, "--input", "-"], { input: JSON.stringify({ query: query2, variables }), writes });
+    const answer = parse3(text2);
+    const errors = Array.isArray(answer?.errors) ? answer.errors.map((error) => error?.message).filter(Boolean).join("; ") : "";
+    if (errors) throw new Error(explain(errors));
+    return answer?.data ?? null;
+  }
+  async function rest(host, method, path, body) {
+    const writes = method !== "GET";
+    const args = ["api", "--hostname", host, ...method === "GET" ? [] : ["--method", method], path, ...body === void 0 ? [] : ["--input", "-"]];
+    const text2 = await gh(args, { ...body === void 0 ? {} : { input: JSON.stringify(body) }, writes });
+    return text2.trim() === "" ? null : parse3(text2);
+  }
+  const repoFor = async (kind, number) => repoOf((await view(kind, number, "url")).url);
+  const currentRepo = async () => {
+    const info = await json(["repo", "view", "--json", "nameWithOwner,url"]);
+    if (typeof info?.url !== "string") throw new Error("GitHub didn't say which repository this folder is.");
+    return repoOf(info.url);
+  };
+  return {
+    async list(kind, search = "", state = "open", limit = 40) {
+      kindOf(kind);
+      if (!["open", "closed", "merged", "all"].includes(state) || kind === "issue" && state === "merged") throw new Error("Unknown filter");
+      const fields = kind === "pr" ? "number,title,author,state,updatedAt,isDraft,reviewDecision,headRefName,labels,url" : "number,title,author,state,updatedAt,labels,url";
+      const query2 = [search.trim(), kind === "pr" && state === "closed" ? "is:unmerged" : ""].filter(Boolean).join(" ");
+      const ask2 = (wanted2) => json([kind, "list", "--state", /\b(is|state):(open|closed|merged|unmerged)\b/.test(search) ? "all" : state, "--limit", String(Math.min(200, Math.max(1, Math.trunc(limit) || 40))), "--json", wanted2, ...query2 === "" ? [] : [`--search=${query2}`]]);
+      const rows = await ask2(`${fields},comments${kind === "pr" ? ",statusCheckRollup" : ""}`).catch(() => ask2(fields));
+      return rows.map(({ comments, ...row }) => comments ? { ...row, commentCount: comments.length } : row);
+    },
+    async item(kind, number) {
+      const shared4 = "number,title,body,author,state,url,comments,labels,createdAt,updatedAt";
+      const item2 = await view(kind, number, kind === "pr" ? `${shared4},reviews,files,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,autoMergeRequest,isDraft,headRefName,baseRefName,headRefOid,commits` : shared4);
+      const { host, owner, name } = repoOf(item2.url);
+      const data = await gql(host, THREADS, { owner, name, number });
+      const more = data?.repository;
+      if (!more?.item) throw new Error("GitHub didn't say what #" + number + " is.");
+      const { item: viewed, ...repo } = more;
+      const { reviewThreads, reviewRequests, assignees, ...can } = viewed;
+      return {
+        ...item2,
+        kind,
+        viewer: data.viewer?.login ?? item2.viewer ?? "",
+        repo,
+        ...can,
+        assignees: (assignees?.nodes ?? []).map((user) => ({ login: user.login })),
+        requested: (reviewRequests?.nodes ?? []).map((node) => node.requestedReviewer?.login ?? node.requestedReviewer?.name).filter(Boolean),
+        threads: reviewThreads?.nodes ?? [],
+        threadCount: reviewThreads?.totalCount ?? 0
+      };
+    },
+    /** The labels, people and branches this repository offers, and what the viewer may do with them. */
+    async choices(kind) {
+      kindOf(kind);
+      const { host, owner, name } = await currentRepo();
+      const data = await gql(host, CHOICES, { owner, name });
+      const repo = data?.repository;
+      if (!repo) throw new Error("GitHub didn't return this repository's choices.");
+      return {
+        viewer: data.viewer?.login ?? "",
+        repo: {
+          host,
+          owner,
+          name,
+          id: repo.id,
+          url: repo.url,
+          isPrivate: repo.isPrivate === true,
+          hasIssuesEnabled: repo.hasIssuesEnabled !== false,
+          viewerPermission: repo.viewerPermission ?? "",
+          defaultBranch: repo.defaultBranchRef?.name ?? ""
+        },
+        labels: (repo.labels?.nodes ?? []).map((label) => ({ name: label.name, color: label.color })),
+        people: (repo.assignableUsers?.nodes ?? []).map((user) => ({ login: user.login })),
+        branches: (repo.refs?.nodes ?? []).map((ref) => ref.name)
+      };
+    },
+    /** The changes as one patch, cut between files when it is too long to show. */
+    async diff(number) {
+      const text2 = await gh(["pr", "diff", numberOf(number), "--color", "never"]);
+      if (text2.length <= DIFF_LIMIT) return { text: text2, cut: false };
+      const end = text2.lastIndexOf("\ndiff --git ", DIFF_LIMIT);
+      return { text: text2.slice(0, end > 0 ? end + 1 : DIFF_LIMIT), cut: true };
+    },
+    async comment(kind, number, body) {
+      if (body.trim() === "") throw new Error("Write a comment first");
+      await gh([kindOf(kind), "comment", numberOf(number), "--body-file", "-"], { input: body, writes: true });
+    },
+    /** Changes an issue or pull request. What it says back is for the user; empty when there is nothing to add. */
+    async act(kind, number, act2) {
+      kindOf(kind);
+      if (act2?.do === "create") return create(kind, act2);
+      const id = numberOf(number);
+      const write2 = (args, input) => gh(args, { writes: true, input });
+      if (act2.do === "close") await write2([kindOf(kind), "close", id, ...kind === "issue" ? ["--reason", act2.notPlanned ? "not planned" : "completed"] : []]);
+      else if (act2.do === "reopen") await write2([kindOf(kind), "reopen", id]);
+      else if (act2.do === "edit") {
+        const fields = {};
+        if (act2.title !== void 0) {
+          if (typeof act2.title !== "string" || act2.title.trim() === "") throw new Error("Write a title first");
+          fields.title = act2.title.trim();
+        }
+        if (act2.body !== void 0) {
+          if (typeof act2.body !== "string") throw new Error("The body must be text");
+          fields.body = act2.body;
+        }
+        if (Object.keys(fields).length === 0) throw new Error("Nothing to change");
+        const { host, owner, name } = await repoFor(kind, number);
+        await rest(host, "PATCH", `repos/${owner}/${name}/issues/${id}`, fields);
+      } else if (act2.do === "labels") {
+        const names = listOf(act2.names, "labels");
+        const { host, owner, name } = await repoFor(kind, number);
+        await rest(host, "PATCH", `repos/${owner}/${name}/issues/${id}`, { labels: names });
+      } else if (act2.do === "assignees") {
+        const logins = listOf(act2.logins, "assignees", 10);
+        const { host, owner, name } = await repoFor(kind, number);
+        await rest(host, "PATCH", `repos/${owner}/${name}/issues/${id}`, { assignees: logins });
+      } else if (act2.do === "reviewers") {
+        if (kind !== "pr") throw new Error("Only a pull request can do that");
+        const add = listOf(act2.add, "reviewers");
+        const remove = listOf(act2.remove, "reviewers");
+        if (add.length === 0 && remove.length === 0) throw new Error("Pick a reviewer first");
+        const { host, owner, name } = await repoFor("pr", number);
+        if (add.length > 0) await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/requested_reviewers`, { reviewers: add });
+        if (remove.length > 0) await rest(host, "DELETE", `repos/${owner}/${name}/pulls/${id}/requested_reviewers`, { reviewers: remove });
+      } else if (act2.do === "draft") {
+        if (kind !== "pr") throw new Error("Only a pull request can do that");
+        if (typeof act2.on !== "boolean") throw new Error("Say whether it should be a draft");
+        const prId = idOf(act2.id, "The pull request's id");
+        const { host } = await repoFor("pr", number);
+        const mutation = act2.on ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
+        await gql(host, `mutation($id:ID!){${mutation}(input:{pullRequestId:$id}){pullRequest{id}}}`, { id: prId }, true);
+        return act2.on ? "Converted to draft" : "Marked ready for review";
+      } else if (act2.do === "updateBranch") {
+        if (kind !== "pr") throw new Error("Only a pull request can do that");
+        const head = headOf(act2.head);
+        const { host, owner, name } = await repoFor("pr", number);
+        await rest(host, "PUT", `repos/${owner}/${name}/pulls/${id}/update-branch`, { expected_head_sha: head });
+        return "Updating the branch";
+      } else if (act2.do === "reply") {
+        if (kind !== "pr") throw new Error("Only a pull request can do that");
+        const thread = idOf(act2.thread, "The review thread");
+        const body = bodyOf(act2.body, "Write a reply first");
+        const { host } = await repoFor("pr", number);
+        await gql(host, "mutation($thread:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$thread,body:$body}){comment{id}}}", { thread, body }, true);
+      } else if (act2.do === "resolve") {
+        if (kind !== "pr") throw new Error("Only a pull request can do that");
+        const thread = idOf(act2.thread, "The review thread");
+        if (typeof act2.on !== "boolean") throw new Error("Say whether to resolve the thread");
+        const { host } = await repoFor("pr", number);
+        const mutation = act2.on ? "resolveReviewThread" : "unresolveReviewThread";
+        await gql(host, `mutation($thread:ID!){${mutation}(input:{threadId:$thread}){thread{id}}}`, { thread }, true);
+      } else if (act2.do === "line") {
+        if (kind !== "pr") throw new Error("Only a pull request can do that");
+        if (typeof act2.path !== "string" || act2.path.trim() === "" || /[\0\r\n]/.test(act2.path)) throw new Error("Which file is missing. Refresh and try again.");
+        const body = bodyOf(act2.body, "Write a comment first");
+        const head = headOf(act2.head);
+        const line = lineOf(act2.line);
+        const side = sideOf(act2.side, "RIGHT");
+        const range = {};
+        if (act2.startLine !== void 0) {
+          const startLine = lineOf(act2.startLine);
+          const startSide = sideOf(act2.startSide, side);
+          if (startLine > line) throw new Error("The range must start before it ends");
+          if (startLine < line) {
+            range.start_line = startLine;
+            range.start_side = startSide;
+          }
+        }
+        const { host, owner, name } = await repoFor("pr", number);
+        await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/comments`, { path: act2.path, line, side, body, commit_id: head, ...range });
+        return range.start_line ? `Commented on lines ${range.start_line}\u2013${line}` : `Commented on line ${line}`;
+      } else if (kind !== "pr") throw new Error("Only a pull request can do that");
+      else if (act2.do === "auto" && act2.method === null) await write2(["pr", "merge", id, "--disable-auto"]);
+      else {
+        if (act2.do === "merge" || act2.do === "auto") {
+          if (!["merge", "squash", "rebase"].includes(act2.method)) throw new Error("Unknown way to merge");
+          const head = headOf(act2.head);
+          await write2(["pr", "merge", id, `--${act2.method}`, "--match-head-commit", head, ...act2.do === "auto" ? ["--auto"] : []]);
+        } else if (act2.do === "review") {
+          if (!["approve", "changes"].includes(act2.verdict)) throw new Error("Unknown review");
+          if (typeof act2.body !== "string") throw new Error("The review body must be text");
+          if (act2.verdict === "changes" && act2.body.trim() === "") throw new Error("Say what should change first");
+          const head = headOf(act2.head);
+          const { host, owner, name } = await repoFor("pr", number);
+          await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/reviews`, { event: act2.verdict === "approve" ? "APPROVE" : "REQUEST_CHANGES", body: act2.body, commit_id: head });
+        } else if (act2.do === "rerun") return rerun(number, headOf(act2.head));
+        else throw new Error("Unknown action");
+      }
+      return "";
+    }
+  };
+  async function create(kind, act2) {
+    const title = typeof act2.title === "string" ? act2.title.trim() : "";
+    if (title === "") throw new Error(kind === "pr" ? "Write a pull request title first" : "Write an issue title first");
+    if (typeof act2.body !== "string") throw new Error("The body must be text");
+    const labels = act2.labels === void 0 ? [] : listOf(act2.labels, "labels");
+    const assignees = act2.assignees === void 0 ? [] : listOf(act2.assignees, "assignees", 10);
+    const head = typeof act2.head === "string" ? act2.head.trim() : "";
+    const base2 = typeof act2.base === "string" ? act2.base.trim() : "";
+    if (kind === "pr") {
+      if (head === "") throw new Error("Choose a branch to open the pull request from");
+      if (base2 === "") throw new Error("Choose the branch to merge into");
+      if (head === base2) throw new Error("Choose two different branches");
+    }
+    const { host, owner, name } = await currentRepo();
+    if (kind === "issue") {
+      const made2 = await rest(host, "POST", `repos/${owner}/${name}/issues`, { title, body: act2.body, ...labels.length > 0 ? { labels } : {}, ...assignees.length > 0 ? { assignees } : {} });
+      if (!Number.isSafeInteger(made2?.number)) throw new Error("GitHub didn't say which issue it opened.");
+      return `Opened issue #${made2.number}`;
+    }
+    const made = await rest(host, "POST", `repos/${owner}/${name}/pulls`, { title, body: act2.body, head, base: base2, draft: act2.draft === true });
+    if (!Number.isSafeInteger(made?.number)) throw new Error("GitHub didn't say which pull request it opened.");
+    return `Opened pull request #${made.number}`;
+  }
+  async function rerun(number, head) {
+    const { host, owner, name } = await repoFor("pr", number);
+    const repo = ["--repo", `${host}/${owner}/${name}`];
+    const runs = await json(["run", "list", ...repo, "--commit", head, "--limit", "100", "--json", "databaseId,conclusion"]);
+    const failed = runs.filter((each) => ["failure", "cancelled", "timed_out", "startup_failure"].includes(each.conclusion));
+    if (failed.length === 0) throw new Error("No failed GitHub Actions run to start again");
+    const errors = [];
+    for (const each of failed) await gh(["run", "rerun", String(each.databaseId), "--failed", ...repo], { writes: true }).catch((error) => errors.push(error.message));
+    if (errors.length === failed.length) throw new Error(errors[0]);
+    return errors.length > 0 ? `Started ${failed.length - errors.length} of ${failed.length} runs again. ${errors[0]}` : "Started the failed checks again";
+  }
+}
+function bodyOf(value, message2) {
+  if (typeof value !== "string" || value.trim() === "") throw new Error(message2);
+  return value;
+}
+function listOf(value, what, max = 100) {
+  if (!Array.isArray(value)) throw new Error(`${what} must be a list`);
+  const items = [...new Set(value.map((item2) => {
+    if (typeof item2 !== "string" || item2.trim() === "") throw new Error(`Each ${what} must be a name`);
+    return item2.trim();
+  }))];
+  if (items.length > max) throw new Error(`Pick at most ${max} ${what}`);
+  return items;
+}
+function headOf(head) {
+  if (typeof head !== "string" || !/^[0-9a-f]{40,64}$/.test(head)) throw new Error("The commit this is about is missing. Refresh and try again.");
+  return head;
+}
+function idOf(id, what) {
+  if (typeof id !== "string" || id.trim() === "" || /\s/.test(id)) throw new Error(`${what} is missing. Refresh and try again.`);
+  return id;
+}
+function sideOf(side, fallback) {
+  if (side === void 0) return fallback;
+  if (side !== "LEFT" && side !== "RIGHT") throw new Error("Unknown side of the diff");
+  return side;
+}
+function lineOf(line) {
+  if (!Number.isSafeInteger(line) || line < 1) throw new Error("The line number is missing. Refresh and try again.");
+  return line;
+}
+function kindOf(kind) {
+  if (kind !== "pr" && kind !== "issue") throw new Error("Unknown kind");
+  return kind;
+}
+function numberOf(number) {
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error("Unknown number");
+  return String(number);
+}
+function repoOf(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`Not a GitHub address: ${url}`);
+  }
+  const [, owner, name] = parsed.pathname.split("/");
+  if (!parsed.host || !owner || !name) throw new Error(`Not a GitHub address: ${url}`);
+  return { host: parsed.host, owner, name };
+}
+var list = (cwd, kind, search, state, limit) => github(cwd).list(kind, search, state, limit);
+var item = (cwd, kind, number) => github(cwd).item(kind, number);
+var choices2 = (cwd, kind) => github(cwd).choices(kind);
+var diff = (cwd, number) => github(cwd).diff(number);
+var comment = (cwd, kind, number, body) => github(cwd).comment(kind, number, body);
+var act = (cwd, kind, number, what) => github(cwd).act(kind, number, what);
 
 // src/lsp-tools.ts
 import { readFileSync as readFileSync5, realpathSync as realpathSync4, statSync as statSync2 } from "node:fs";
@@ -3440,7 +3489,7 @@ var Moves = class {
       await this.clear(sessionID, moved).catch(() => {
       });
       if (!prompt) return moved;
-      const problem2 = await ask(await this.deps.computers.named(moved.computer), "POST", `/api/session/${moved.sessionID}/prompt`, { text: prompt }).then(() => "", (error) => `The follow-up message didn't get there: ${said2(error)}`);
+      const problem2 = await ask(await this.deps.computers.named(moved.computer), "POST", `/api/session/${moved.sessionID}/prompt`, { text: prompt }).then(() => "", (error) => `The follow-up message didn't get there: ${said3(error)}`);
       return { ...moved, note: [moved.note, problem2].filter(Boolean).join(" ") };
     } finally {
       moving.sessions.delete(sessionID);
@@ -3454,10 +3503,10 @@ var Moves = class {
     const { target, known } = await this.place(computer, source, directory);
     const id = randomUUID4();
     const packed = source.git === null ? null : await pack(source.git, known, id);
-    const choice = await this.deps.choice?.(sessionID) ?? null;
-    const mark = markOf2(sessions2, choice);
+    const choice2 = await this.deps.choice?.(sessionID) ?? null;
+    const mark = markOf2(sessions2, choice2);
     const parcel = {
-      choice,
+      choice: choice2,
       id,
       sessions: sessions2,
       directory: target,
@@ -3474,7 +3523,7 @@ var Moves = class {
       throw error;
     };
     const { locked, ...arrived } = await far(computer, "move.receive", parcel, SLOW).catch(cancel);
-    if (choice?.lock && !locked) await cancel(new Error(`OPopencode on ${computer.name} is too old to keep \u201COnly write in this project\u201D on. Update it there`));
+    if (choice2?.lock && !locked) await cancel(new Error(`OPopencode on ${computer.name} is too old to keep \u201COnly write in this project\u201D on. Update it there`));
     const moved = { computer: computer.name, ...arrived };
     await this.sent(sessionID, { ...sent, stage: "finishing", moved });
     await this.archive(sessionID, true).catch(async (error) => {
@@ -3528,7 +3577,7 @@ var Moves = class {
         await this.sent(sessionID, null);
         return null;
       } catch (error) {
-        if (tries === 3) throw new Error(`Everything arrived on ${computer.name}, but it stopped answering before it opened the session. Move it again to finish. Until then it is in the archive here. (${said2(error)})`);
+        if (tries === 3) throw new Error(`Everything arrived on ${computer.name}, but it stopped answering before it opened the session. Move it again to finish. Until then it is in the archive here. (${said3(error)})`);
         await new Promise((done) => setTimeout(done, 1e3 * tries));
       }
     }
@@ -3614,7 +3663,7 @@ var Moves = class {
   async find(sessionID) {
     if (!/^ses_\w+$/.test(sessionID)) throw new Error("That isn't a session id");
     return this.deps.own("GET", `/api/session/${sessionID}`).then((found2) => found2.data, (error) => {
-      if (/answered 404/.test(said2(error))) return null;
+      if (/answered 404/.test(said3(error))) return null;
       throw error;
     });
   }
@@ -3687,7 +3736,7 @@ var Moves = class {
         await keep();
         const { auto, lock: lock3 } = parcel.choice ?? {};
         await this.deps.choose?.(entry.sessionID, { auto: typeof auto === "boolean" ? auto : null, lock: lock3 === true }).catch((error) => {
-          throw new Error(`\u201COnly write in this project\u201D is on, and ${said2(error)}. Turn it off to move the session`);
+          throw new Error(`\u201COnly write in this project\u201D is on, and ${said3(error)}. Turn it off to move the session`);
         });
         notes.push(...await this.missing(sessions2[0].info, folder));
         return { directory: folder, sessionID: entry.sessionID, note: notes.join(" "), locked: lock3 === true && this.deps.choose !== void 0 };
@@ -3911,7 +3960,7 @@ function moveTools(ctx, moves) {
           await moves.ended(session);
           await moves.send(session, to.computer, input.directory, input.prompt);
         } catch (error) {
-          await ctx.session.synthetic({ sessionID: session, text: `[This session could not be moved to ${to.computer}: ${said2(error)}. Tell the user.]`, description: `Not moved to ${to.computer}` }).catch(() => {
+          await ctx.session.synthetic({ sessionID: session, text: `[This session could not be moved to ${to.computer}: ${said3(error)}. Tell the user.]`, description: `Not moved to ${to.computer}` }).catch(() => {
           });
         } finally {
           leaving.delete(session);
@@ -3960,13 +4009,13 @@ function alone(work) {
 }
 var Busy = class extends Error {
 };
-var said2 = (error) => error instanceof Error ? error.message : String(error);
+var said3 = (error) => error instanceof Error ? error.message : String(error);
 var far = (computer, method, input, timeout) => plugin(computer, method, input, timeout).catch((error) => {
-  throw said2(error).includes("rpc.method_not_found") ? new Error(`OPopencode on ${computer.name} is too old to take sessions. Update it there`) : error;
+  throw said3(error).includes("rpc.method_not_found") ? new Error(`OPopencode on ${computer.name} is too old to take sessions. Update it there`) : error;
 });
 var plain = (value) => Array.isArray(value) ? value.map(plain) : value !== null && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().flatMap((key) => value[key] === void 0 ? [] : [[key, plain(value[key])]])) : value;
 var same = (one, other) => JSON.stringify(plain(one)) === JSON.stringify(plain(other));
-var markOf2 = (sessions2, choice) => createHash4("sha256").update(JSON.stringify(plain([sessions2.map((each) => [each.info.id, each.messages, each.news]), choice && { auto: choice.auto, lock: choice.lock }]))).digest("hex");
+var markOf2 = (sessions2, choice2) => createHash4("sha256").update(JSON.stringify(plain([sessions2.map((each) => [each.info.id, each.messages, each.news]), choice2 && { auto: choice2.auto, lock: choice2.lock }]))).digest("hex");
 function renamed(sessions2) {
   const ids = new Map(sessions2.flatMap(({ info, messages }) => [info.id, ...messages.map((each) => each.id)]).map((id) => {
     const [kind, rest] = [id.slice(0, 4), id.slice(4)];
@@ -4015,7 +4064,7 @@ async function temporary(work) {
 }
 async function rootOf(directory) {
   return git(directory, ["rev-parse", "--show-toplevel"]).then(resolve7, (error) => {
-    if (/not a git repository|must be run in a work tree/.test(said2(error))) return null;
+    if (/not a git repository|must be run in a work tree/.test(said3(error))) return null;
     throw error;
   });
 }
@@ -4454,17 +4503,50 @@ async function query(path, sql) {
   }
 }
 
+// src/window.ts
+import { lstat as lstat2, mkdir as mkdir3, readdir as readdir2, readFile as readFile6, rm as rm3, stat as stat4, writeFile as writeFile4 } from "node:fs/promises";
+import { basename as basename7, dirname as dirname8, join as join11 } from "node:path";
+import { fileURLToPath as fileURLToPath4 } from "node:url";
+var ID = "opopencode";
+var exists = (path) => stat4(path).then(() => true, () => false);
+async function filesOf(folder) {
+  const entries = await readdir2(folder, { recursive: true, withFileTypes: true }).catch(() => []);
+  return new Map(await Promise.all(entries.filter((each) => each.isFile()).map(async (each) => {
+    const path = join11(each.parentPath, each.name);
+    return [path.slice(folder.length + 1).replaceAll("\\", "/"), await readFile6(path)];
+  })));
+}
+async function installWindow(dir, from = fileURLToPath4(new URL("../gui", import.meta.url))) {
+  if (basename7(dir) !== ID || basename7(dirname8(dir)) !== "plugin-data") return null;
+  const data = dirname8(dirname8(dir));
+  if (!await exists(join11(data, "opencode.sqlite"))) return null;
+  const to = join11(data, "plugins", ID);
+  const before = await lstat2(to).catch(() => null);
+  if (before?.isSymbolicLink()) return "same";
+  const [wanted2, there] = [await filesOf(from), await filesOf(to)];
+  if (!wanted2.has("plugin.toml")) return null;
+  const changed = [...wanted2].filter(([name, bytes]) => !there.get(name)?.equals(bytes));
+  const extra = [...there.keys()].filter((name) => !wanted2.has(name));
+  if (changed.length + extra.length === 0) return "same";
+  for (const [name, bytes] of changed.sort(([a], [b]) => Number(a === "plugin.toml") - Number(b === "plugin.toml"))) {
+    await mkdir3(dirname8(join11(to, name)), { recursive: true });
+    await writeFile4(join11(to, name), bytes);
+  }
+  for (const name of extra) await rm3(join11(to, name), { force: true });
+  return before === null ? "new" : "changed";
+}
+
 // src/skills.ts
 import { createHash as createHash6, randomUUID as randomUUID6 } from "node:crypto";
-import { lstat as lstat3, mkdir as mkdir4, readFile as readFile7, readdir as readdir3, rename as rename3, rm as rm4, stat as stat5, writeFile as writeFile5 } from "node:fs/promises";
+import { lstat as lstat4, mkdir as mkdir5, readFile as readFile8, readdir as readdir4, rename as rename3, rm as rm5, stat as stat6, writeFile as writeFile6 } from "node:fs/promises";
 import { homedir as homedir12 } from "node:os";
-import { basename as basename8, dirname as dirname9, isAbsolute as isAbsolute3, join as join12, relative as relative6, resolve as resolve9, sep as sep3 } from "node:path";
+import { basename as basename9, dirname as dirname10, isAbsolute as isAbsolute3, join as join13, relative as relative6, resolve as resolve9, sep as sep3 } from "node:path";
 
 // src/sync.ts
 import { createHash as createHash5, randomUUID as randomUUID5 } from "node:crypto";
-import { chmod as chmod2, copyFile as copyFile2, lstat as lstat2, mkdir as mkdir3, readdir as readdir2, readFile as readFile6, rename as rename2, rm as rm3, rmdir as rmdir2, stat as stat4, writeFile as writeFile4 } from "node:fs/promises";
+import { chmod as chmod2, copyFile as copyFile2, lstat as lstat3, mkdir as mkdir4, readdir as readdir3, readFile as readFile7, rename as rename2, rm as rm4, rmdir as rmdir2, stat as stat5, writeFile as writeFile5 } from "node:fs/promises";
 import { homedir as homedir11 } from "node:os";
-import { basename as basename7, dirname as dirname8, join as join11 } from "node:path";
+import { basename as basename8, dirname as dirname9, join as join12 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 var MAX_FILE2 = 1024 * 1024;
 var MAX_ITEM = 4 * MAX_FILE2;
@@ -4650,16 +4732,16 @@ function validKey(key) {
 async function guard(root, path) {
   let at = root;
   for (const name of path.split("/")) {
-    at = join11(at, name);
-    if ((await lstat2(at).catch(ifMissing(null)))?.isSymbolicLink()) throw new Error(`${path} goes through a link`);
+    at = join12(at, name);
+    if ((await lstat3(at).catch(ifMissing(null)))?.isSymbolicLink()) throw new Error(`${path} goes through a link`);
   }
 }
 async function writeAtomic(path, content, mode) {
-  await mkdir3(dirname8(path), { recursive: true });
-  const temporary2 = join11(dirname8(path), `.opopencode-${randomUUID5()}.tmp`);
+  await mkdir4(dirname9(path), { recursive: true });
+  const temporary2 = join12(dirname9(path), `.opopencode-${randomUUID5()}.tmp`);
   try {
-    const old = (await stat4(path).catch(ifMissing(null)))?.mode;
-    await writeFile4(temporary2, content, { mode: mode ?? 420 });
+    const old = (await stat5(path).catch(ifMissing(null)))?.mode;
+    await writeFile5(temporary2, content, { mode: mode ?? 420 });
     if (old !== void 0) await chmod2(temporary2, old);
     for (let tries = 0; ; tries++) {
       try {
@@ -4671,7 +4753,7 @@ async function writeAtomic(path, content, mode) {
       }
     }
   } finally {
-    await rm3(temporary2, { force: true });
+    await rm4(temporary2, { force: true });
   }
 }
 var running = globalThis.__opopencode_sync ??= { locks: /* @__PURE__ */ new Map(), owners: /* @__PURE__ */ new Set(), syncs: /* @__PURE__ */ new Map(), last: /* @__PURE__ */ new Map() };
@@ -4680,7 +4762,7 @@ var Sync = class {
   data;
   ask;
   /** `config` is OpenCode's config folder and `data` is the plugin's own, for its records and backups. */
-  constructor(config = configFolder(), data = join11(process.env.XDG_DATA_HOME || join11(homedir11(), ".local", "share"), "opencode", "opopencode"), ask2 = plugin) {
+  constructor(config = configFolder(), data = join12(process.env.XDG_DATA_HOME || join12(homedir11(), ".local", "share"), "opencode", "opopencode"), ask2 = plugin) {
     this.config = config;
     this.data = data;
     this.ask = ask2;
@@ -4711,7 +4793,7 @@ var Sync = class {
       await this.record(saved, scan2);
       const first2 = !saved.met.includes(theirs.id);
       const report = { changed: [], deleted: [], kept: [], skipped: [], missing: [] };
-      const backup = join11(this.data, "backups", `${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}-${randomUUID5().slice(0, 4)}`);
+      const backup = join12(this.data, "backups", `${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}-${randomUUID5().slice(0, 4)}`);
       let partial = more || scan2.config === null || theirs.skipped.some((each) => each.key === "config");
       const edits = /* @__PURE__ */ new Map();
       for (const [key, { left = [], ...item2 }] of Object.entries(theirs.items)) {
@@ -4877,7 +4959,7 @@ var Sync = class {
     return next;
   }
   async load() {
-    const text2 = await readFile6(join11(this.data, "sync.json"), "utf8").catch(ifMissing(null));
+    const text2 = await readFile7(join12(this.data, "sync.json"), "utf8").catch(ifMissing(null));
     try {
       if (text2 !== null) return JSON.parse(text2);
     } catch {
@@ -4885,7 +4967,7 @@ var Sync = class {
     return { id: randomUUID5(), met: [], items: {}, pending: [] };
   }
   save(saved) {
-    return writeAtomic(join11(this.data, "sync.json"), JSON.stringify(saved), 384);
+    return writeAtomic(join12(this.data, "sync.json"), JSON.stringify(saved), 384);
   }
   /** Backs an item up and rewrites it, unless the user changed it since the round looked. */
   async replace(saved, key, seen, backup, files) {
@@ -4932,19 +5014,19 @@ var Sync = class {
     await this.addFile(scan2, "AGENTS.md");
     for (const folder of ["agent", "agents", "command", "commands"]) {
       const walk = async (path) => {
-        const info = await lstat2(join11(this.config, path)).catch(ifMissing(null));
+        const info = await lstat3(join12(this.config, path)).catch(ifMissing(null));
         if (info?.isSymbolicLink()) {
           for (const key of [`file/${path}`, ...Object.keys(saved.items).filter((each) => each.startsWith(`file/${path}/`))]) scan2.skipped.set(key, "its folder is a link");
           return;
         }
         if (!info?.isDirectory()) return this.addFile(scan2, path);
-        for (const entry of await readdir2(join11(this.config, path))) await walk(`${path}/${entry}`);
+        for (const entry of await readdir3(join12(this.config, path))) await walk(`${path}/${entry}`);
       };
       await walk(folder);
     }
-    const skills = join11(this.config, "skills");
-    if ((await lstat2(skills).catch(ifMissing(null)))?.isSymbolicLink()) for (const key of ["skill/*", ...Object.keys(saved.items).filter((each) => /^(skill|file\/skills)\//.test(each))]) scan2.skipped.set(key, "the skills folder is a link");
-    else for (const entry of await readdir2(skills, { withFileTypes: true }).catch(ifMissing([]))) {
+    const skills = join12(this.config, "skills");
+    if ((await lstat3(skills).catch(ifMissing(null)))?.isSymbolicLink()) for (const key of ["skill/*", ...Object.keys(saved.items).filter((each) => /^(skill|file\/skills)\//.test(each))]) scan2.skipped.set(key, "the skills folder is a link");
+    else for (const entry of await readdir3(skills, { withFileTypes: true }).catch(ifMissing([]))) {
       const key = `skill/${entry.name}`;
       if (entry.isFile()) {
         await this.addFile(scan2, `skills/${entry.name}`);
@@ -4961,36 +5043,36 @@ var Sync = class {
     return scan2;
   }
   async blank() {
-    return { found: /* @__PURE__ */ new Map(), skipped: /* @__PURE__ */ new Map(), hollow: /* @__PURE__ */ new Set(), config: null, gone: await stat4(this.config).catch(ifMissing(null)) === null };
+    return { found: /* @__PURE__ */ new Map(), skipped: /* @__PURE__ */ new Map(), hollow: /* @__PURE__ */ new Set(), config: null, gone: await stat5(this.config).catch(ifMissing(null)) === null };
   }
   /** One file or skill, looked at again. */
   async look(saved, key) {
     const scan2 = await this.blank();
     if (key.startsWith("file/")) await this.addFile(scan2, key.slice(5));
-    else if ((await lstat2(join11(this.config, "skills", key.slice(6))).catch(ifMissing(null)))?.isDirectory()) await this.addSkill(scan2, key.slice(6));
+    else if ((await lstat3(join12(this.config, "skills", key.slice(6))).catch(ifMissing(null)))?.isDirectory()) await this.addSkill(scan2, key.slice(6));
     return scan2;
   }
   async addFile(scan2, path) {
     const key = `file/${path}`;
     if (!validKey(key)) return;
-    const info = await lstat2(join11(this.config, path)).catch(ifMissing(null));
+    const info = await lstat3(join12(this.config, path)).catch(ifMissing(null));
     if (info === null) return;
     if (info.isSymbolicLink()) return void scan2.skipped.set(key, "it is a link");
     if (!info.isFile()) return;
     if (info.size > MAX_FILE2) return void scan2.skipped.set(key, "it is too large");
-    const bytes = await readFile6(join11(this.config, path));
+    const bytes = await readFile7(join12(this.config, path));
     if (leaks(bytes.toString("utf8"))) return void scan2.skipped.set(key, "it holds what looks like a key");
     scan2.found.set(key, { hash: hashFiles({ "": bytes }), mtime: info.mtimeMs, size: bytes.length, content: () => bytes.toString("base64") });
   }
   async addSkill(scan2, folder) {
     const key = `skill/${folder}`;
-    const skills = join11(this.config, "skills");
+    const skills = join12(this.config, "skills");
     const files = {};
     let size = 0;
     let mtime = 0;
     const walk = async (path) => {
-      mtime = Math.max(mtime, (await lstat2(join11(skills, folder, path))).mtimeMs);
-      for (const inside of await readdir2(join11(skills, folder, path), { withFileTypes: true })) {
+      mtime = Math.max(mtime, (await lstat3(join12(skills, folder, path))).mtimeMs);
+      for (const inside of await readdir3(join12(skills, folder, path), { withFileTypes: true })) {
         const name = path === "" ? inside.name : `${path}/${inside.name}`;
         if (inside.isDirectory() ? PRIVATE_FOLDER.test(inside.name) : isPrivate2(name)) continue;
         if (!safePath(name)) return `${name} has a name other systems refuse`;
@@ -5001,11 +5083,11 @@ var Sync = class {
           continue;
         }
         if (!inside.isFile()) continue;
-        const info = await lstat2(join11(skills, folder, name));
+        const info = await lstat3(join12(skills, folder, name));
         size += info.size;
         mtime = Math.max(mtime, info.mtimeMs);
         if (info.size > MAX_FILE2 || size > MAX_ITEM || Object.keys(files).length >= MAX_ENTRIES) return "it is too large";
-        files[name] = await readFile6(join11(skills, folder, name));
+        files[name] = await readFile7(join12(skills, folder, name));
         if (leaks(files[name].toString("utf8"))) return `${name} holds what looks like a key`;
       }
     };
@@ -5017,12 +5099,12 @@ var Sync = class {
     const files = [];
     try {
       for (const name of ["opencode.json", "opencode.jsonc"]) {
-        const path = join11(this.config, name);
-        const info = await lstat2(path).catch(ifMissing(null));
+        const path = join12(this.config, name);
+        const info = await lstat3(path).catch(ifMissing(null));
         if (info === null) continue;
         if (info.isSymbolicLink()) throw new Error("it is a link");
         if (info.size > MAX_FILE2) throw new Error("it is too large");
-        const text2 = await readFile6(path, "utf8");
+        const text2 = await readFile7(path, "utf8");
         const values = parseJsonc(text2);
         files.push({ path, text: text2, original: text2, values });
         for (const [key, value] of Object.entries(values)) {
@@ -5048,7 +5130,7 @@ var Sync = class {
   }
   /** Changes one key in the texts to be written, and says what this computer then shares of it. */
   editConfig(files, key, shared4, left) {
-    if (files.length === 0) files.push({ path: join11(this.config, "opencode.jsonc"), text: "{}\n", original: "", values: {} });
+    if (files.length === 0) files.push({ path: join12(this.config, "opencode.jsonc"), text: "{}\n", original: "", values: {} });
     const file = files.findLast((each) => Object.hasOwn(each.values, key)) ?? files.at(-1);
     const held2 = Object.hasOwn(file.values, key) ? share(key, file.values[key]).held : [];
     const theirs = left.map((each) => ({ ...each, value: find(file.values, each.path) })).filter(({ path, value: value2 }) => value2 !== void 0 && !held2.some((each) => isDeepStrictEqual(each.path, path)));
@@ -5063,11 +5145,11 @@ var Sync = class {
   }
   /** False, with nothing written, when a file is no longer what was read. */
   async writeConfig(files, backup) {
-    for (const file of files) if (await readFile6(file.path, "utf8").catch(ifMissing("")) !== file.original) return false;
+    for (const file of files) if (await readFile7(file.path, "utf8").catch(ifMissing("")) !== file.original) return false;
     for (const file of files) {
       if (file.original !== "") {
-        await mkdir3(backup, { recursive: true });
-        await copyFile2(file.path, join11(backup, basename7(file.path)));
+        await mkdir4(backup, { recursive: true });
+        await copyFile2(file.path, join12(backup, basename8(file.path)));
       }
       await writeAtomic(file.path, file.text);
     }
@@ -5079,16 +5161,16 @@ var Sync = class {
   async keep(backup, key) {
     const place = this.place(key);
     for (const path of await this.files(place)) {
-      await mkdir3(dirname8(join11(backup, path)), { recursive: true });
-      await copyFile2(join11(this.config, path), join11(backup, path));
+      await mkdir4(dirname9(join12(backup, path)), { recursive: true });
+      await copyFile2(join12(this.config, path), join12(backup, path));
     }
   }
   /** Every file at a place, private ones too. */
   async files(place) {
-    const info = await lstat2(join11(this.config, place)).catch(ifMissing(null));
+    const info = await lstat3(join12(this.config, place)).catch(ifMissing(null));
     if (info?.isFile()) return [place];
     if (!info?.isDirectory()) return [];
-    return (await Promise.all((await readdir2(join11(this.config, place))).filter((name) => !PRIVATE_FOLDER.test(name)).map((name) => this.files(`${place}/${name}`)))).flat();
+    return (await Promise.all((await readdir3(join12(this.config, place))).filter((name) => !PRIVATE_FOLDER.test(name)).map((name) => this.files(`${place}/${name}`)))).flat();
   }
   /** Makes an item hold exactly these files, apart from the private ones, which are this computer's own. */
   async writeFiles(key, files) {
@@ -5099,10 +5181,10 @@ var Sync = class {
     await guard(this.config, place);
     for (const path of await this.files(place)) {
       if (wanted2.has(path) || isPrivate2(path.slice(place.length + 1) || path)) continue;
-      await rm3(join11(this.config, path));
-      for (let folder = dirname8(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname8(folder)) if (!await rmdir2(join11(this.config, folder)).then(() => true, () => false)) break;
+      await rm4(join12(this.config, path));
+      for (let folder = dirname9(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname9(folder)) if (!await rmdir2(join12(this.config, folder)).then(() => true, () => false)) break;
     }
-    for (const [name, bytes] of Object.entries(files)) await writeAtomic(join11(this.config, at(name)), bytes);
+    for (const [name, bytes] of Object.entries(files)) await writeAtomic(join12(this.config, at(name)), bytes);
   }
 };
 function checked(input) {
@@ -5534,14 +5616,14 @@ var ruled = (global, project) => [...[...project].reverse(), ...[...global].reve
 async function configDocs(folder, names, strict) {
   const docs = [];
   for (const rel of names) {
-    const path = join12(folder, ...rel.split("/"));
-    const info = await lstat3(path).catch(() => null);
+    const path = join13(folder, ...rel.split("/"));
+    const info = await lstat4(path).catch(() => null);
     if (info === null) continue;
     try {
       if (info.isSymbolicLink()) throw new Error(`${rel} is a link; edit it yourself.`);
       if (!info.isFile()) continue;
       if (info.size > MAX_BYTES_PER_FILE) throw new Error(`${rel} is too large to read.`);
-      const text2 = await readFile7(path, "utf8");
+      const text2 = await readFile8(path, "utf8");
       let document;
       try {
         document = parseJsonc(text2);
@@ -5561,16 +5643,16 @@ async function scan(root) {
   const queue2 = [{ dir: root, depth: 0, link: false }];
   for (const item2 of queue2) {
     const children = [];
-    for (const name of (await readdir3(item2.dir).catch(() => [])).sort(compareLex)) {
+    for (const name of (await readdir4(item2.dir).catch(() => [])).sort(compareLex)) {
       if (name.startsWith(".") || FOLDERS.test(name)) continue;
-      const path = join12(item2.dir, name);
-      const own = await lstat3(path).catch(() => null);
-      const info = own?.isSymbolicLink() ? await stat5(path).catch(() => null) : own;
+      const path = join13(item2.dir, name);
+      const own = await lstat4(path).catch(() => null);
+      const info = own?.isSymbolicLink() ? await stat6(path).catch(() => null) : own;
       if (info) children.push({ name, path, folder: info.isDirectory(), link: item2.link || own.isSymbolicLink() });
     }
     const skill = children.find((child2) => !child2.folder && child2.name === "SKILL.md");
     if (skill) {
-      found2.push({ id: basename8(item2.dir), file: skill.path, link: skill.link });
+      found2.push({ id: basename9(item2.dir), file: skill.path, link: skill.link });
       continue;
     }
     for (const child2 of children) {
@@ -5583,9 +5665,9 @@ async function scan(root) {
 }
 async function upward(folder, home2) {
   const out = [];
-  for (let at = folder; at !== home2 && dirname9(at) !== at; at = dirname9(at)) {
+  for (let at = folder; at !== home2 && dirname10(at) !== at; at = dirname10(at)) {
     out.push(at);
-    if (await lstat3(join12(at, ".git")).catch(() => null) !== null) break;
+    if (await lstat4(join13(at, ".git")).catch(() => null) !== null) break;
   }
   return out.reverse();
 }
@@ -5599,12 +5681,12 @@ function parseEntry(value) {
   return entry;
 }
 async function readTextFile(path, limit) {
-  const info = await lstat3(path).catch(() => null);
+  const info = await lstat4(path).catch(() => null);
   if (info === null || info.isSymbolicLink() || !info.isFile() || info.size > limit) return null;
-  return readFile7(path, "utf8").catch(() => null);
+  return readFile8(path, "utf8").catch(() => null);
 }
 async function readMeta(dir) {
-  const text2 = await readTextFile(join12(dir, META), 64 * 1024);
+  const text2 = await readTextFile(join13(dir, META), 64 * 1024);
   if (text2 === null) return null;
   let value;
   try {
@@ -5626,11 +5708,11 @@ async function readMeta(dir) {
 async function matchesInstalled(dir, expected) {
   const actual = {};
   const walk = async (rel) => {
-    const full = rel === "" ? dir : join12(dir, ...rel.split("/"));
-    const info = await lstat3(full).catch(() => null);
+    const full = rel === "" ? dir : join13(dir, ...rel.split("/"));
+    const info = await lstat4(full).catch(() => null);
     if (info === null || info.isSymbolicLink()) return false;
     if (info.isDirectory()) {
-      const names = await readdir3(full).catch(() => null);
+      const names = await readdir4(full).catch(() => null);
       if (names === null) return false;
       for (const child2 of names) {
         if (child2 === META || child2.startsWith(".opopencode-") || FOLDERS.test(child2)) continue;
@@ -5639,7 +5721,7 @@ async function matchesInstalled(dir, expected) {
       return true;
     }
     if (!info.isFile() || info.size > MAX_BYTES_PER_FILE) return false;
-    const bytes = await readFile7(full).catch(() => null);
+    const bytes = await readFile8(full).catch(() => null);
     if (bytes === null) return false;
     if (rel === "" || rel in actual) return false;
     actual[rel] = sha256(bytes);
@@ -5651,10 +5733,10 @@ async function matchesInstalled(dir, expected) {
   return wanted2.length === got.length && wanted2.every((key, at) => key === got[at] && expected[key] === actual[key]);
 }
 async function writeAtomic2(path, text2) {
-  await mkdir4(dirname9(path), { recursive: true });
-  const temporary2 = join12(dirname9(path), `.opopencode-${randomUUID6()}.tmp`);
+  await mkdir5(dirname10(path), { recursive: true });
+  const temporary2 = join13(dirname10(path), `.opopencode-${randomUUID6()}.tmp`);
   try {
-    await writeFile5(temporary2, text2);
+    await writeFile6(temporary2, text2);
     for (let tries = 0; ; tries++) {
       try {
         await rename3(temporary2, path);
@@ -5665,7 +5747,7 @@ async function writeAtomic2(path, text2) {
       }
     }
   } finally {
-    await rm4(temporary2, { force: true }).catch(() => {
+    await rm5(temporary2, { force: true }).catch(() => {
     });
   }
 }
@@ -5759,10 +5841,10 @@ var Skills = class {
     if (scope === null) throw new Error("Choose whether to install the skill for everyone or for this project.");
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
     const root = await this.installRoot(scope, project);
-    await mkdir4(root, { recursive: true }).catch((error) => {
+    await mkdir5(root, { recursive: true }).catch((error) => {
       throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`);
     });
-    if (await lstat3(join12(root, name)).catch(() => null) !== null) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
+    if (await lstat4(join13(root, name)).catch(() => null) !== null) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
     const commit = await this.resolveRevision(entry.source, entry.ref);
     const entries = await this.tree(entry.source, commit);
     const located = locateSkillFiles(entry.source, entries, entry.skillId);
@@ -5779,7 +5861,7 @@ var Skills = class {
     if (scope === null) throw new Error("Choose whether to install the skills for everyone or for this project.");
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
     const root = await this.installRoot(scope, project);
-    await mkdir4(root, { recursive: true }).catch((error) => {
+    await mkdir5(root, { recursive: true }).catch((error) => {
       throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`);
     });
     const discovered = await this.repoSkills(parsed.source, parsed.ref, parsed.path);
@@ -5796,8 +5878,8 @@ var Skills = class {
       const key = asciiLower(name);
       if (names.has(key)) throw new Error(`Several packages in ${parsed.source} would install to ${name}.`);
       names.add(key);
-      const final = join12(root, name);
-      const existing = await lstat3(final).catch(() => null);
+      const final = join13(root, name);
+      const existing = await lstat4(final).catch(() => null);
       if (existing !== null) {
         const meta = existing.isDirectory() && !existing.isSymbolicLink() ? await readMeta(final) : null;
         if (meta !== null && eqIgnoreAsciiCase(meta.source, parsed.source) && meta.skillId === found2.entry.skillId) {
@@ -5833,7 +5915,7 @@ var Skills = class {
           files: item2.files,
           installedAt: Date.now()
         };
-        await writeFile5(join12(item2.staging, META), JSON.stringify(meta, null, 2));
+        await writeFile6(join13(item2.staging, META), JSON.stringify(meta, null, 2));
       }
       const done = [];
       try {
@@ -5842,7 +5924,7 @@ var Skills = class {
           done.push(item2.target.name);
         }
       } catch (error) {
-        for (const name of done) await rm4(join12(root, name), { recursive: true, force: true }).catch(() => {
+        for (const name of done) await rm5(join13(root, name), { recursive: true, force: true }).catch(() => {
         });
         throw error;
       }
@@ -5859,7 +5941,7 @@ var Skills = class {
         from: ""
       }));
     } finally {
-      for (const item2 of prepared) await rm4(item2.staging, { recursive: true, force: true }).catch(() => {
+      for (const item2 of prepared) await rm5(item2.staging, { recursive: true, force: true }).catch(() => {
       });
     }
   }
@@ -5875,7 +5957,7 @@ var Skills = class {
     for (const [name, at] of skills) {
       const off = isSkillOff(rules2, name);
       if (!at.listed && !off) continue;
-      const meta = at.own && basename8(at.file) === "SKILL.md" ? await readMeta(dirname9(at.file)) : null;
+      const meta = at.own && basename9(at.file) === "SKILL.md" ? await readMeta(dirname10(at.file)) : null;
       out.set(name, {
         name,
         description: at.description ?? parseFrontmatter(await readTextFile(at.file, MAX_BYTES_PER_FILE) ?? "")[1] ?? "",
@@ -5899,7 +5981,7 @@ var Skills = class {
     if (at === void 0) throw new Error("That skill's text isn't available.");
     const markdown = at.content ?? await readTextFile(at.file, MAX_BYTES_PER_FILE);
     if (markdown === null) throw new Error("That skill's text can't be read.");
-    return { markdown, folder: at.file.startsWith("skill://") ? "" : this.short(dirname9(at.file)) };
+    return { markdown, folder: at.file.startsWith("skill://") ? "" : this.short(dirname10(at.file)) };
   }
   short(path) {
     return (path === this.home || path.startsWith(this.home + sep3) ? `~${path.slice(this.home.length)}` : path).replaceAll("\\", "/");
@@ -5911,12 +5993,12 @@ var Skills = class {
       ...this.ownRoots("global", null).map((root) => ({ root, scope: "global" })),
       ...project === null ? [] : this.ownRoots("project", project).map((root) => ({ root, scope: "project" }))
     ];
-    const compat = [".claude", ".agents"].flatMap((folder) => [this.home, ...above].map((base2, index) => ({ root: join12(base2, folder, "skills"), scope: index === 0 ? "global" : "project" })));
+    const compat = [".claude", ".agents"].flatMap((folder) => [this.home, ...above].map((base2, index) => ({ root: join13(base2, folder, "skills"), scope: index === 0 ? "global" : "project" })));
     const parents = above.filter((folder) => folder !== project).flatMap((folder) => this.ownRoots("project", folder).map((root) => ({ root, scope: "project" })));
     const out = /* @__PURE__ */ new Map();
     for (const [list3, mine] of [[compat, false], [parents, false], [own, true]]) {
       for (const { root, scope } of list3) {
-        const linked = (await lstat3(root).catch(() => null))?.isSymbolicLink() === true;
+        const linked = (await lstat4(root).catch(() => null))?.isSymbolicLink() === true;
         for (const { id, file, link } of await scan(root)) {
           const removable = mine && !link && !linked;
           out.set(id, { file, scope, own: removable, from: removable ? "" : this.short(root), listed: this.discover === void 0 || mine });
@@ -5925,7 +6007,7 @@ var Skills = class {
     }
     for (const skill of await this.discover?.(project) ?? []) {
       const virtual = skill.path.startsWith("skill://");
-      if (!virtual && await stat5(skill.path).catch(() => null) === null) continue;
+      if (!virtual && await stat6(skill.path).catch(() => null) === null) continue;
       const known = out.get(skill.id);
       const same2 = known !== void 0 && resolve9(known.file) === resolve9(skill.path);
       out.set(skill.id, {
@@ -5935,7 +6017,7 @@ var Skills = class {
         content: skill.content,
         scope: same2 ? known.scope : project !== null && skill.path.startsWith(project + sep3) ? "project" : "global",
         own: same2 && known.own,
-        from: same2 ? known.from : virtual ? "OpenCode" : this.short(dirname9(dirname9(skill.path)))
+        from: same2 ? known.from : virtual ? "OpenCode" : this.short(dirname10(dirname10(skill.path)))
       });
     }
     return out;
@@ -5970,10 +6052,10 @@ var Skills = class {
     for (const scope of await this.scopesFor(input.scope, input.project)) {
       const project = scope === "project" ? await this.findProject(input.project, true) : null;
       for (const root of this.ownRoots(scope, project)) {
-        if ((await lstat3(root).catch(() => null))?.isSymbolicLink()) continue;
+        if ((await lstat4(root).catch(() => null))?.isSymbolicLink()) continue;
         for (const { id, file, link } of await scan(root)) {
-          const dir = dirname9(file);
-          if (!link) out.push({ name: id, scope, dir, meta: basename8(file) === "SKILL.md" ? await readMeta(dir) : null });
+          const dir = dirname10(file);
+          if (!link) out.push({ name: id, scope, dir, meta: basename9(file) === "SKILL.md" ? await readMeta(dir) : null });
         }
       }
     }
@@ -6003,7 +6085,7 @@ var Skills = class {
     const heads = /* @__PURE__ */ new Map();
     for (const target of targets) {
       const { name, dir, meta } = target;
-      const root = dirname9(dir);
+      const root = dirname10(dir);
       try {
         const key = `${meta.source}\0${meta.ref ?? ""}`;
         let pending = heads.get(key);
@@ -6026,12 +6108,12 @@ var Skills = class {
             result.conflicts.push(name);
             continue;
           }
-          await writeFile5(join12(staged.staging, META), JSON.stringify({ source: meta.source, skillId: meta.skillId, name, commit, ...meta.ref === void 0 ? {} : { ref: meta.ref }, files: staged.files, installedAt: Date.now() }, null, 2));
+          await writeFile6(join13(staged.staging, META), JSON.stringify({ source: meta.source, skillId: meta.skillId, name, commit, ...meta.ref === void 0 ? {} : { ref: meta.ref }, files: staged.files, installedAt: Date.now() }, null, 2));
           await this.place(root, name, staged.staging, true);
           keep = true;
           result.updated.push(name);
         } finally {
-          if (!keep) await rm4(staged.staging, { recursive: true, force: true }).catch(() => {
+          if (!keep) await rm5(staged.staging, { recursive: true, force: true }).catch(() => {
           });
         }
       } catch (error) {
@@ -6048,13 +6130,13 @@ var Skills = class {
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
     let removed = false;
     for (const root of this.ownRoots(scope, project)) {
-      const linked = (await lstat3(root).catch(() => null))?.isSymbolicLink() === true;
+      const linked = (await lstat4(root).catch(() => null))?.isSymbolicLink() === true;
       for (const { id, file, link } of await scan(root)) {
         if (id !== name) continue;
         if (link || linked) throw new Error(`\u201C${name}\u201D is a link; remove it yourself.`);
-        const target = basename8(file) === "SKILL.md" ? dirname9(file) : file;
+        const target = basename9(file) === "SKILL.md" ? dirname10(file) : file;
         if (!within2(root, target)) continue;
-        await rm4(target, { recursive: true, force: true });
+        await rm5(target, { recursive: true, force: true });
         removed = true;
       }
     }
@@ -6079,7 +6161,7 @@ var Skills = class {
     const project = await this.findProject(input.project, input.scope === "project");
     const global = await configDocs(this.config, GLOBAL_CONFIGS, true);
     const local = project === null ? [] : await configDocs(project, PROJECT_CONFIGS, true);
-    const fresh = (folder) => ({ path: join12(folder, "opencode.json"), text: "{}\n", policies: [] });
+    const fresh = (folder) => ({ path: join13(folder, "opencode.json"), text: "{}\n", policies: [] });
     if (global.length === 0) global.push(fresh(this.config));
     if (project !== null && local.length === 0) local.push(fresh(project));
     const docs = [...global, ...local];
@@ -6099,13 +6181,13 @@ var Skills = class {
   }
   /** The two folder names OpenCode reads. */
   ownRoots(scope, project) {
-    const base2 = scope === "global" ? this.config : join12(project, ".opencode");
-    return [join12(base2, "skills"), join12(base2, "skill")];
+    const base2 = scope === "global" ? this.config : join13(project, ".opencode");
+    return [join13(base2, "skills"), join13(base2, "skill")];
   }
   /** Never into a linked folder: the files would land in whatever it points at, such as `~/.agents`. */
   async installRoot(scope, project) {
-    const linked = async (path) => (await lstat3(path).catch(() => null))?.isSymbolicLink() === true;
-    for (const root of this.ownRoots(scope, project)) if (!await linked(root) && !(scope === "project" && await linked(dirname9(root)))) return root;
+    const linked = async (path) => (await lstat4(path).catch(() => null))?.isSymbolicLink() === true;
+    for (const root of this.ownRoots(scope, project)) if (!await linked(root) && !(scope === "project" && await linked(dirname10(root)))) return root;
     throw new Error("OpenCode's skills folder is a link, so nothing is installed into it.");
   }
   async findProject(value, required) {
@@ -6116,7 +6198,7 @@ var Skills = class {
     }
     if (typeof given !== "string" || !isAbsolute3(given)) throw new Error("Project folder must be an absolute path.");
     const folder = resolve9(given);
-    const info = await stat5(folder).catch(() => null);
+    const info = await stat6(folder).catch(() => null);
     if (info?.isDirectory() !== true) {
       if (required) throw new Error("That project folder doesn't exist.");
       return null;
@@ -6159,12 +6241,12 @@ var Skills = class {
         files: staged.files,
         installedAt: Date.now()
       };
-      await writeFile5(join12(staged.staging, META), JSON.stringify(meta, null, 2));
+      await writeFile6(join13(staged.staging, META), JSON.stringify(meta, null, 2));
       await this.place(root, name, staged.staging, false);
       const off = isSkillOff(await this.rules(project), name);
       return { name, description, scope, source: entry.source, commit, managed: true, off, own: true, from: "" };
     } finally {
-      await rm4(staged.staging, { recursive: true, force: true }).catch(() => {
+      await rm5(staged.staging, { recursive: true, force: true }).catch(() => {
       });
     }
   }
@@ -6209,11 +6291,11 @@ var Skills = class {
   }
   /** Downloads every file into a hidden temporary folder next to its final place. */
   async stage(source, commit, name, skillId, located, root) {
-    await mkdir4(root, { recursive: true }).catch((error) => {
+    await mkdir5(root, { recursive: true }).catch((error) => {
       throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`);
     });
-    const staging = join12(root, `.opopencode-staging-${randomUUID6()}`);
-    await mkdir4(staging, { recursive: true });
+    const staging = join13(root, `.opopencode-staging-${randomUUID6()}`);
+    await mkdir5(staging, { recursive: true });
     try {
       const files = {};
       let total = 0;
@@ -6225,26 +6307,26 @@ var Skills = class {
         if (total > MAX_BYTES_PER_SKILL) throw new Error(`Skill \u201C${name}\u201D is larger than ${MAX_BYTES_PER_SKILL / (1024 * 1024)} MiB.`);
         const dst = resolve9(staging, ...rel.split("/"));
         if (!within2(staging, dst) || !isSafeRelPath(rel)) throw new Error(`Refusing unsafe file path \u201C${rel}\u201D.`);
-        await mkdir4(dirname9(dst), { recursive: true });
-        await writeFile5(dst, body);
+        await mkdir5(dirname10(dst), { recursive: true });
+        await writeFile6(dst, body);
         files[rel] = sha256(body);
       }
-      const markdown = await readFile7(join12(staging, "SKILL.md")).catch(() => null);
+      const markdown = await readFile8(join13(staging, "SKILL.md")).catch(() => null);
       if (markdown === null) throw new Error(`The download for \u201C${skillId}\u201D has no SKILL.md.`);
       return { staging, files, skillMd: markdown.toString("utf8") };
     } catch (error) {
-      await rm4(staging, { recursive: true, force: true }).catch(() => {
+      await rm5(staging, { recursive: true, force: true }).catch(() => {
       });
       throw error;
     }
   }
   async place(root, name, staging, replace) {
-    const final = join12(root, name);
-    const existing = await lstat3(final).catch(() => null);
+    const final = join13(root, name);
+    const existing = await lstat4(final).catch(() => null);
     if (existing !== null && !replace) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
     if (existing?.isSymbolicLink()) throw new Error(`\u201C${name}\u201D is a link; remove it yourself.`);
     if (existing !== null && !existing.isDirectory()) throw new Error(`A file named \u201C${name}\u201D is in the way.`);
-    const backup = join12(root, `.opopencode-old-${randomUUID6()}`);
+    const backup = join13(root, `.opopencode-old-${randomUUID6()}`);
     let moved = false;
     try {
       if (existing !== null) {
@@ -6258,7 +6340,7 @@ var Skills = class {
         });
         throw error;
       }
-      if (moved) await rm4(backup, { recursive: true, force: true }).catch(() => {
+      if (moved) await rm5(backup, { recursive: true, force: true }).catch(() => {
       });
     } catch (error) {
       throw new Error(`Couldn't place \u201C${name}\u201D: ${messageOf(error)}`);
@@ -6347,12 +6429,12 @@ ${lines.join("\n")}`;
 async function modelOutput(skill) {
   const head = [`<skill_content name="${skill.id}">`, `# Skill: ${skill.id}`, "", skill.content.trim()];
   if (skill.path.startsWith("skill://")) return [...head, "</skill_content>"].join("\n");
-  const folder = dirname9(skill.path);
+  const folder = dirname10(skill.path);
   const files = [];
-  if (basename8(skill.path) === "SKILL.md") {
-    const entries = await readdir3(folder, { recursive: true, withFileTypes: true }).catch(() => []);
+  if (basename9(skill.path) === "SKILL.md") {
+    const entries = await readdir4(folder, { recursive: true, withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      const path = join12(entry.parentPath, entry.name);
+      const path = join13(entry.parentPath, entry.name);
       if (entry.isFile() && entry.name !== "SKILL.md" && entry.name !== META && !relative6(folder, path).split(sep3).some((part) => FOLDERS.test(part))) files.push(path);
     }
   }
@@ -6372,9 +6454,9 @@ async function modelOutput(skill) {
 
 // src/updates.ts
 import { spawn as spawn4 } from "node:child_process";
-import { readFile as readFile8 } from "node:fs/promises";
-import { basename as basename9, join as join13 } from "node:path";
-import { fileURLToPath as fileURLToPath4 } from "node:url";
+import { readFile as readFile9 } from "node:fs/promises";
+import { basename as basename10, join as join14 } from "node:path";
+import { fileURLToPath as fileURLToPath5 } from "node:url";
 var UPDATE_METHODS = ["updates.list", "updates.start", "updates.startAll", "updates.status", "updates.state", "updates.opencode", "updates.plugin"];
 var shared3 = globalThis.__opopencode_updates ??= { jobs: /* @__PURE__ */ new Map(), remotes: /* @__PURE__ */ new Map(), pulling: /* @__PURE__ */ new Map() };
 var LAST_KEY = "updates.last";
@@ -6408,12 +6490,12 @@ async function defaultLatest(version, channel) {
   return typeof data?.version === "string" ? data.version : null;
 }
 function opencodeCommand() {
-  const name = basename9(process.execPath).toLowerCase();
+  const name = basename10(process.execPath).toLowerCase();
   return /^opencode(?:-server)?(?:\.exe)?$/.test(name) ? process.execPath : "opencode";
 }
 function updateHandlers(ctx, computers, options = {}) {
   const app = ctx.app ?? {};
-  const pluginDir = options.pluginDir ?? fileURLToPath4(new URL("..", import.meta.url));
+  const pluginDir = options.pluginDir ?? fileURLToPath5(new URL("..", import.meta.url));
   const prefix = `${pluginDir}|`;
   const askFn = options.ask ?? ask;
   const pluginFn = options.plugin ?? plugin;
@@ -6470,7 +6552,7 @@ function updateHandlers(ctx, computers, options = {}) {
   }
   async function readPluginVersion() {
     try {
-      const parsed = JSON.parse(await readFile8(join13(pluginDir, "package.json"), "utf8"));
+      const parsed = JSON.parse(await readFile9(join14(pluginDir, "package.json"), "utf8"));
       return typeof parsed?.version === "string" ? parsed.version : "unknown";
     } catch {
       return "unknown";
@@ -6654,21 +6736,21 @@ ${line}`;
     job.finishedAt = now();
     job.text = ok ? "Done" : "Failed";
   }
-  function startJob(computer, choice) {
+  function startJob(computer, choice2) {
     const key = jobKey(computer.name);
     const existing = shared3.jobs.get(key);
     if (existing !== void 0 && existing.finishedAt === null) return existing;
     const job = { name: computer.name, phase: "starting", text: "Starting\u2026", result: "", ok: null, startedAt: now(), finishedAt: null };
     shared3.jobs.set(key, job);
-    void runJob(job, computer, choice).catch((error) => {
+    void runJob(job, computer, choice2).catch((error) => {
       addLine(job, `Update failed: ${message(error)}`);
       finish(job, false);
     });
     return job;
   }
-  async function runJob(job, computer, choice) {
+  async function runJob(job, computer, choice2) {
     let ok = true;
-    if (choice === "all" || choice === "plugin") {
+    if (choice2 === "all" || choice2 === "plugin") {
       job.phase = "plugin";
       job.text = `Updating OPopencode on ${computer.name}\u2026`;
       try {
@@ -6686,7 +6768,7 @@ ${line}`;
         addLine(job, `Couldn't update OPopencode on ${computer.name}: ${explain2(error, computer.name)}`);
       }
     }
-    if (choice === "all" || choice === "opencode") {
+    if (choice2 === "all" || choice2 === "opencode") {
       job.phase = "opencode-upgrade";
       job.text = `Updating OpenCode on ${computer.name}\u2026`;
       const result = await updateOpenCode(job, computer);
@@ -6829,18 +6911,18 @@ ${line}`;
   }
   async function start3(input) {
     const computer = await computers.named(typeof input?.name === "string" ? input.name : "");
-    const choice = choiceOf(input?.choice);
+    const choice2 = choiceOf(input?.choice);
     const confirm = await needsConfirm([computer]);
     if (confirm.length > 0 && input?.confirmed !== true) return { started: false, needsConfirm: confirm };
-    const job = startJob(computer, choice);
+    const job = startJob(computer, choice2);
     return { started: true, job: { ...job } };
   }
   async function startAll(input) {
-    const choice = choiceOf(input?.choice);
+    const choice2 = choiceOf(input?.choice);
     const all = await computers.list();
     const confirm = await needsConfirm(all);
     if (confirm.length > 0 && input?.confirmed !== true) return { started: [], needsConfirm: confirm };
-    for (const computer of all) startJob(computer, choice);
+    for (const computer of all) startJob(computer, choice2);
     return { started: all.map((computer) => computer.name), needsConfirm: [] };
   }
   function status() {
@@ -6927,6 +7009,7 @@ var methods = [
   "sessions.open",
   "sessions.close",
   "sessions.snoozed",
+  "window.install",
   "move.send",
   "move.places",
   "move.look",
@@ -6977,7 +7060,7 @@ var index_default = {
     const moves = new Moves({ computers, store: ctx.storage, own: ownServer(), choice: async (sessionID) => {
       const { auto, lock: lock3 } = await switches.get({ sessionID });
       return { auto, lock: lock3 };
-    }, choose: (sessionID, choice) => switches.set({ sessionID, ...choice }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {
+    }, choose: (sessionID, choice2) => switches.set({ sessionID, ...choice2 }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {
     }) });
     const tools = [...baseTools(ctx, computers, limits2, held2), ...moveTools(ctx, moves), ...lspTools(ctx)];
     await addTools(ctx, tools);
@@ -7013,6 +7096,14 @@ var index_default = {
       if (reset === null && event.model.providerID === "claude-agent" && typeof event.error.retryAfterMs === "number") reset = now + event.error.retryAfterMs;
       if (reset !== null) event.decision = { retry: true, delay: reset - Date.now() + 6e4 };
     });
+    const askUser = async (sessionID, title, fields) => {
+      const form = await ctx.session.form.create({ sessionID, title, fields, metadata: { kind: "question", opopencode: true } });
+      return new Promise((resolve10) => answers.set(form.id ?? form.data?.id, resolve10));
+    };
+    const own = commands({ ask: askUser, limits: limits2, switches, computers, moves });
+    await ctx.command.transform((editor) => {
+      for (const each of own) editor.add(each);
+    });
     await ctx.permission.hook("evaluate", (event) => switches.evaluate(event, riskOf));
     const lent = [...tools, skillTool(ctx)];
     const host = {
@@ -7029,10 +7120,7 @@ var index_default = {
       load: (key) => ctx.storage.get(key),
       save: (key, value) => ctx.storage.set(key, value),
       permit: (sessionID, agent, request) => ctx.permission.assert({ sessionID, ...agent ? { agent } : {}, ...request, metadata: { ...request.metadata, opopencode: true } }),
-      ask: async (sessionID, title, fields) => {
-        const form = await ctx.session.form.create({ sessionID, title, fields, metadata: { kind: "question", opopencode: true } });
-        return new Promise((resolve10) => answers.set(form.id ?? form.data?.id, resolve10));
-      },
+      ask: askUser,
       settle: async (sessionID) => {
         const [asks, forms] = await Promise.all([ctx.permission.list({ sessionID }), ctx.session.form.list({ sessionID })]);
         for (const ask2 of asks?.data ?? asks) if (ask2.metadata?.opopencode) await ctx.permission.reply({ sessionID, requestID: ask2.id, decision: "reject" }).catch(() => {
@@ -7080,8 +7168,8 @@ ${transcript(messages?.data ?? messages)}
       await ctx.session.hook("title", (event) => {
         const first2 = event.messages.find((message2) => message2.role === "user")?.content;
         const text2 = (typeof first2 === "string" ? first2 : (first2 ?? []).map((part) => part.text ?? "").join(" ")).trim();
-        const said3 = (/<message>\s*([\s\S]*?)\s*<\/message>/.exec(text2)?.[1] ?? text2).trim();
-        if (said3) event.result = said3.replace(/\s+/g, " ").slice(0, 60);
+        const said4 = (/<message>\s*([\s\S]*?)\s*<\/message>/.exec(text2)?.[1] ?? text2).trim();
+        if (said4) event.result = said4.replace(/\s+/g, " ").slice(0, 60);
       }, { providerID: kind.id });
     }
     for (const name of ["context", "compaction", "generate", "title"]) await ctx.session.hook(name, (event) => {
@@ -7121,6 +7209,7 @@ ${transcript(messages?.data ?? messages)}
       "sessions.open": ({ ids, opened }) => open.add(Array.isArray(ids) ? ids : [], Array.isArray(opened) ? opened : []),
       "sessions.close": ({ id }) => open.remove(id),
       "sessions.snoozed": ({ dir }) => savedTabs(String(dir)),
+      "window.install": ({ dir }) => installWindow(String(dir)),
       ...moveMethods(moves),
       ...updateHandlers(ctx, computers),
       ...Object.fromEntries(SKILLS.map((name) => [`skills.${name}`, (input) => skills[name](input ?? {})])),
