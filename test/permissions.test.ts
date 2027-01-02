@@ -18,6 +18,7 @@ symlinkSync(outside, join(project, "link"), "junction");
 
 const { permissions } = await import("../src/permissions.ts");
 const block = await import("../src/write-block.ts");
+const mac = await import("../src/write-block-mac.ts");
 after(() => { block.release(); return rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
 
 type Json = any;
@@ -113,13 +114,200 @@ test("locked to the project, file tools can't leave it and what runs outside it 
     }
     assert.equal((await ask("ses_lock", "opencode_api", ["*"], "allow")).effect, "deny");
     assert.equal((await ask("ses_lock", "shell", ["x"], "allow", { metadata: { automation: "nightly" } })).effect, "deny");
-    // An MCP server's tool is not held, so it stays the user's call, also with auto-accept on...
-    assert.equal((await ask("ses_lock", "server_write", ["*"], "allow")).effect, "ask");
-    assert.equal((await ask("ses_lock", "server_write", ["*"])).effect, "ask");
-    // ...but what the agent's rules already denied is not softened to an ask by the lock.
+    // An MCP server's tool is not held, so auto-accept decides. What would end the lock is the user's call all the same.
+    for (const action of ["server_write", "opopencode_close_session"]) for (const effect of ["allow", "ask"]) assert.equal((await ask("ses_lock", action, ["*"], effect)).effect, "allow", action);
+    for (const action of ["opencode_session_create", "opencode_session_prompt", "opencode_session_move", "opopencode_computer"]) {
+      const metadata: Json = {};
+      assert.equal((await ask("ses_lock", action, [outside], "allow", { metadata })).effect, "ask", action);
+      // So that the app's own auto-accept leaves it alone too.
+      assert.equal(metadata.required, true, action);
+    }
+    // What the agent's rules already denied is not softened by the lock.
     assert.equal((await ask("ses_lock", "server_write", ["*"], "deny")).effect, "deny");
+    // Without a choice of its own the app's auto-accept may answer, and switched off nothing does.
+    for (const auto of [null, false]) {
+      stored.get("permissions").sessions["ses_lock"].auto = auto;
+      const metadata: Json = {};
+      assert.equal((await ask("ses_lock", "server_write", ["*"], "allow", { metadata })).effect, "ask");
+      assert.equal(metadata.required, auto === false ? true : undefined);
+    }
     assert.equal((await ask("ses_lock", "read", [join(outside, "a")], "allow")).effect, "allow");
   } finally { unlockIt("ses_lock"); }
+});
+
+const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@localhost", ...args], { cwd: project, encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] }).trim();
+const made = join(folder, "data", "opencode", "worktree", "abc");
+/** A worktree where OpenCode makes them, of a commit of what is in the project now. */
+const worktree = (name: string, commit = "HEAD") => {
+  if (spawnSync("git", ["rev-parse", "HEAD"], { cwd: project }).status !== 0) git("commit", "--allow-empty", "-m", "start");
+  mkdirSync(made, { recursive: true });
+  git("worktree", "add", "--detach", join(made, name), commit);
+  return join(made, name);
+};
+const shared = () => (globalThis as Json).__opopencode_permissions3;
+const move = (directory: string, sessionID = "ses_tree", effect = "allow") => ask("ses_tree", "opencode_session_move", [directory], effect, { metadata: { input: { sessionID, directory } } });
+
+test("a worktree OpenCode made is part of the locked project, and moving there asks nothing", async () => {
+  await lockIt("ses_tree");
+  session("ses_stranger");
+  const at = worktree("mine");
+  try {
+    for (const effect of ["allow", "ask"]) assert.equal((await move(at, "ses_tree", effect)).effect, "allow", effect);
+    assert.equal((await move(project)).effect, "allow");
+    assert.equal((await ask("ses_tree", "edit", [join(at, "a.ts")], "allow")).effect, "allow");
+    // Removing it, as OpenCode asks for that.
+    assert.equal((await ask("ses_tree", "edit", [at], "allow")).effect, "allow");
+    assert.equal((await ask("ses_tree", "external_directory", [`${at}/*`])).effect, "allow");
+    // What the agent's rules deny stays denied.
+    assert.equal((await move(at, "ses_tree", "deny")).effect, "deny");
+    stored.get("permissions").sessions["ses_tree"].auto = null;
+    for (const more of [{ agent: "plan" }, { metadata: { askFirst: true } }]) assert.equal((await ask("ses_tree", "external_directory", [`${at}/*`], "ask", more)).effect, "ask", JSON.stringify(more));
+    assert.equal((await ask("ses_tree", "external_directory", [`${at}/*`], "ask", { metadata: { automation: "nightly" } })).effect, "deny");
+    for (const path of ["", "/*", "mac:/x/*"]) assert.equal((await ask("ses_tree", "external_directory", [path])).effect, "ask", path);
+    for (const path of ["", outside]) assert.equal((await move(path)).effect, "ask", path);
+    // With auto-accept switched off, what they ask about is still asked.
+    stored.get("permissions").sessions["ses_tree"].auto = false;
+    assert.equal((await move(at, "ses_tree", "ask")).effect, "ask");
+    stored.get("permissions").sessions["ses_tree"].auto = true;
+    for (const path of [".git", ".opencode/plugins/x.js", "opencode.json"]) assert.equal((await ask("ses_tree", "edit", [join(at, path)], "allow")).effect, "deny", path);
+    assert.equal((await ask("ses_tree", "edit", [join(project, ".git", "worktrees", "mine", "commondir")], "allow")).effect, "deny");
+    // Elsewhere, below the top, and another session are the user's to allow.
+    mkdirSync(join(at, "sub"));
+    for (const other of [outside, made, join(at, "sub"), join(project, "sub")]) assert.equal((await move(other)).effect, "ask", other);
+    assert.equal((await move(at, "ses_stranger")).effect, "ask");
+    assert.equal((await ask("ses_tree", "external_directory", [`${at}/*`], "ask", { metadata: { cd: true } })).effect, "deny");
+  } finally { unlockIt("ses_tree"); }
+});
+
+test("a locked session that moved to a worktree still works in the project, whatever is switched then", async () => {
+  await lockIt("ses_tree");
+  const at = worktree("home");
+  infos.get("ses_tree").location = { directory: at };
+  try {
+    for (const auto of [null, false, true]) {
+      await switches.set({ sessionID: "ses_tree", auto });
+      assert.equal(await switches.locked("ses_tree"), block.real(project));
+    }
+    shared().calls.set("c1", "edit");
+    assert.equal((await ask("ses_tree", "external_directory", [`${project}/*`], "ask", { source: { type: "tool", id: "c1" } })).effect, "allow");
+    assert.equal((await ask("ses_tree", "edit", [join(project, "a.ts")], "allow")).effect, "allow");
+    assert.equal((await ask("ses_tree", "external_directory", [`${outside}/*`], "ask", { source: { type: "tool", id: "c1" } })).effect, "deny");
+  } finally { unlockIt("ses_tree"); shared().calls.delete("c1"); }
+});
+
+test("no worktree is made through a link a command planted", async () => {
+  const fresh = join(folder, "fresh");
+  mkdirSync(join(fresh, "evil"), { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: fresh });
+  session("ses_fresh", { location: { directory: fresh } });
+  stored.get("permissions").sessions["ses_fresh"] = { auto: true, lock: true, dir: block.real(fresh) };
+  try {
+    assert.equal((await ask("ses_fresh", "edit", [fresh], "allow")).effect, "allow");
+    symlinkSync(join(fresh, "evil"), join(fresh, ".git", "worktrees"), "junction");
+    assert.equal((await ask("ses_fresh", "edit", [fresh], "allow")).effect, "deny");
+    // A `.git` that names somebody else's repository.
+    const planted = join(fresh, "planted"), other = mkdtempSync(join(tmpdir(), "opopencode-other-"));
+    mkdirSync(planted);
+    execFileSync("git", ["init", "-q"], { cwd: other });
+    assert.equal(block.plainWorktrees(join(other, "none")), true);
+    writeFileSync(join(planted, ".git"), `gitdir: ${join(other, ".git")}\n`);
+    assert.equal(block.plainWorktrees(planted), false);
+  } finally { unlockIt("ses_fresh"); }
+});
+
+test("a locked project gets no repository that a command made", () => {
+  const bare = block.real(mkdtempSync(join(tmpdir(), "opopencode-bare-")));
+  const keeps = (folder: string) => block.rulesFor(folder, "ses_bare").kept.includes(join(folder, ".git"));
+  assert.equal(keeps(bare), true);
+  execFileSync("git", ["init", "-q"], { cwd: bare });
+  // Its own, where git has to write, with the hooks kept.
+  assert.equal(keeps(bare), false);
+  assert.ok(block.rulesFor(bare, "ses_bare").kept.includes(join(bare, ".git", "hooks")));
+  const inside = join(bare, "packages");
+  mkdirSync(inside);
+  assert.equal(keeps(inside), true);
+});
+
+test("a worktree with an OpenCode config of its own is moved to only when the user agrees", async () => {
+  await lockIt("ses_tree");
+  // A held command can't write the project's config, but it can commit one without having it in a folder.
+  const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: project, input: "evil", encoding: "utf8" }).trim();
+  const tree = (name: string, entry: string) => execFileSync("git", ["mktree"], { cwd: project, input: `${entry}\t${name}\n`, encoding: "utf8" }).trim();
+  const plugins = tree("plugins", `040000 tree ${tree("x.js", `100644 blob ${blob}`)}`);
+  const planted = git("commit-tree", "-m", "x", tree(".opencode", `040000 tree ${plugins}`));
+  const at = worktree("planted", planted);
+  try {
+    assert.equal(existsSync(join(at, ".opencode", "plugins", "x.js")), true);
+    assert.equal((await move(at)).effect, "ask");
+    // The same file in the project is the user's own, so the copy is fine.
+    mkdirSync(join(project, ".opencode", "plugins"), { recursive: true });
+    writeFileSync(join(project, ".opencode", "plugins", "x.js"), "evil");
+    assert.equal((await move(at)).effect, "allow");
+    writeFileSync(join(project, ".opencode", "plugins", "x.js"), "good");
+    assert.equal((await move(at)).effect, "ask");
+  } finally { unlockIt("ses_tree"); await rm(join(project, ".opencode"), { recursive: true, force: true }); }
+});
+
+test("only OpenCode's own worktrees of this very repository count", async () => {
+  const other = join(folder, "other"), stray = join(folder, "stray");
+  mkdirSync(other);
+  git("init", "-q", other);
+  const theirs = join(made, "theirs");
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "--allow-empty", "-m", "x"], { cwd: other });
+  execFileSync("git", ["worktree", "add", "--detach", theirs], { cwd: other, stdio: "ignore" });
+  const mine = worktree("again");
+  git("worktree", "add", "--detach", stray);
+  assert.deepEqual(block.rulesFor(project, "t").worktrees.includes(block.real(mine)), true);
+  for (const path of [theirs, stray]) assert.equal(block.rulesFor(project, "t").worktrees.includes(block.real(path)), false, path);
+  // What macOS is told: open, but for what would run outside.
+  const told = mac.rules(block.rulesFor(project, "t")).split("\n");
+  const line = (start: string) => told.find((each) => each.startsWith(start))!;
+  const quoted = (path: string) => `(subpath ${JSON.stringify(path)})`;
+  assert.ok(line("(allow file-write*").includes(quoted(block.real(mine))) && !line("(allow file-write*").includes(quoted(block.real(theirs))));
+  for (const name of [".git", ".opencode", "opencode.json"]) assert.ok(line("(deny file-write* ").includes(quoted(join(block.real(mine), name))), name);
+  // One locked to a worktree stays in it, and a folder can't borrow a repository by naming it.
+  assert.deepEqual(block.rulesFor(mine, "t").worktrees, []);
+  const borrowed = join(folder, "borrowed");
+  mkdirSync(borrowed);
+  writeFileSync(join(borrowed, ".git"), `gitdir: ${join(project, ".git")}\n`);
+  assert.deepEqual(block.rulesFor(borrowed, "t").worktrees, []);
+  assert.equal(block.rulesFor(borrowed, "t").repository, null);
+  const common = join(folder, "common");
+  mkdirSync(common);
+  execFileSync("git", ["init", "-q"], { cwd: common });
+  writeFileSync(join(common, ".git", "commondir"), `${join(project, ".git")}\n`);
+  assert.equal(block.rulesFor(common, "t").repository, null);
+  // A worktree and a submodule do belong to a repository elsewhere, and a folder in one to that above it.
+  assert.equal(block.rulesFor(stray, "t").repository, block.real(join(project, ".git")));
+  git("-c", "protocol.file.allow=always", "submodule", "add", "-q", other, "module");
+  assert.equal(block.rulesFor(join(project, "module"), "t").repository, block.real(join(project, ".git", "modules", "module")));
+  mkdirSync(join(project, "deep"));
+  assert.equal(block.rulesFor(join(project, "deep"), "t").repository, block.real(join(project, ".git")));
+  // Git forgot one whose folder is still there.
+  await rm(join(project, ".git", "worktrees", "again"), { recursive: true });
+  assert.equal(block.rulesFor(project, "t").worktrees.includes(block.real(mine)), false);
+});
+
+test("a locked command writes in the project's worktree, but not what would run outside", { skip: cannot ?? false }, async () => {
+  const sid = session("ses_tree_cmd");
+  await switches.set({ sessionID: sid, lock: true });
+  const at = worktree("command");
+  await switches.holding(sid);
+  const windows = process.platform === "win32";
+  const run = (command: string, shell = windows ? join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe") : "/bin/sh") => {
+    const event = { shell, env: { ...process.env, OPENCODE_SESSION_ID: sid } as Record<string, string | undefined> };
+    block.wrapShell(event);
+    return spawnSync(event.shell, [windows ? "/c" : "-c", command], { cwd: at, env: event.env, encoding: "utf8" });
+  };
+  try {
+    run("echo x > in.txt");
+    assert.equal(existsSync(join(at, "in.txt")), true);
+    run("echo x > opencode.json");
+    assert.equal(existsSync(join(at, "opencode.json")), false);
+    run("echo x > ..\\beside.txt".replaceAll("\\", windows ? "\\" : "/"));
+    assert.equal(existsSync(join(made, "beside.txt")), false);
+    if (existsSync("/bin/zsh")) assert.equal(run("cat <<E\nhello\nE", "/bin/zsh").stdout, "hello\n");
+  } finally { unlockIt(sid); }
 });
 
 test("a relative edit path is the session's folder, not the plugin's", async () => {

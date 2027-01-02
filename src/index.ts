@@ -2,6 +2,7 @@ import { endChat, type Host, interrupt, KINDS, languageModel, relock, remode, st
 import { addAgents } from "./agents.ts";
 import { plainHistory } from "./cards.ts";
 import { commands } from "./commands.ts";
+import { limitModels, relimit } from "./compact.ts";
 import { Computers } from "./computers.ts";
 import * as remote from "./computers.ts";
 import * as github from "./github.ts";
@@ -18,6 +19,7 @@ import { Settings } from "./settings.ts";
 import { installWindow } from "./window.ts";
 import { Skills, skillTool } from "./skills.ts";
 import { wrap } from "./write-block.ts";
+import { subagentTool } from "./subagent.ts";
 import { Sync } from "./sync.ts";
 import { UPDATE_METHODS, updateHandlers } from "./updates.ts";
 import { addTodo } from "./todo.ts";
@@ -98,6 +100,7 @@ export default {
     };
     const api = ownServer();
     const settings = new Settings(ctx.storage, ctx.options ?? {});
+    const stopLimit = await limitModels(ctx, async () => (await settings.read()).compactAt, () => api("GET", `/api/config?location[directory]=${encodeURIComponent(cwd)}`));
     const moves = new Moves({ computers, store: ctx.storage, own: api, choice: async (sessionID) => { const { auto, lock } = await switches.get({ sessionID }); return { auto, lock }; }, choose: (sessionID, choice) => switches.set({ sessionID, ...choice }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {}) });
     const projects = new Projects({
       own: api, store: ctx.storage, dbPath: () => databasePath(process.env, ctx.app?.channel ?? "prod"),
@@ -150,8 +153,8 @@ export default {
 
     await ctx.permission.hook("evaluate", (event: Json) => switches.evaluate(event, riskOf));
 
-    // Their own agent loops have no `skill` tool; OpenCode's models and Claude Agent already have one.
-    const lent = [...tools, skillTool(ctx)];
+    // Their own agent loops have neither of these; OpenCode's models and Claude Agent already do.
+    const lent = [...tools, skillTool(ctx), subagentTool(ctx)];
 
     const host: Host = {
       cwd, instructions: GUIDANCE,
@@ -212,7 +215,8 @@ export default {
         if (said) event.result = said.replace(/\s+/g, " ").slice(0, 60);
       }, { providerID: kind.id });
     }
-    for (const name of ["context", "compaction", "generate", "title"]) await ctx.session.hook(name, (event: Json) => { if (!(event.model.providerID in KINDS)) plainHistory(event.messages); });
+    // An agent's own session knows what its tools did. One that writes a summary doesn't, so it is told as well.
+    for (const name of ["context", "compaction", "generate", "title"]) await ctx.session.hook(name, (event: Json) => { if (name === "compaction" || !(event.model.providerID in KINDS)) plainHistory(event.messages); });
 
     const open = new OpenSessions(ctx.storage, (sessionID) => ctx.session.get({ sessionID }), (state) => void registration.events.emit("open", state).catch(() => {}));
     const handlers: Record<string, (input: Json) => Promise<Json>> = {
@@ -245,6 +249,7 @@ export default {
       "settings.set": async (input) => {
         const next = await settings.set(input ?? {});
         if (input && typeof input === "object" && "autoHideMissing" in input) await projects.syncMissing().catch(() => {});
+        if (input && typeof input === "object" && "compactAt" in input) await relimit();
         return next;
       },
       // scripts/dev.mjs hands the window its half itself.
@@ -322,7 +327,7 @@ export default {
         } else { endChat(event.data?.sessionID); await switches.forget(event.data?.sessionID).catch(() => {}); }
       }
     })().catch(() => {});
-    return () => { if (syncTimer) clearInterval(syncTimer); stopSync(); void stopLsp(cwd); live = false; stopRelock(); announcers.delete(announce); agents.stop(); };
+    return () => { if (syncTimer) clearInterval(syncTimer); stopSync(); void stopLsp(cwd); live = false; stopRelock(); stopLimit(); announcers.delete(announce); agents.stop(); };
   },
 };
 

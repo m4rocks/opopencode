@@ -36,8 +36,10 @@ const KEY = "permissions";
 const OFF: Choice = { auto: null, lock: false };
 /** Decisions that are the user's alone, whatever is switched on. */
 const ASKED = new Set(["question", "artifact_publish", "handoff"]);
-/** What the lock understands. Anything else (an MCP server's tool, another session) runs outside it, so it asks. */
+/** What the lock understands. Anything else, such as an MCP server's tool, runs outside it, so it asks unless auto-accept is on. */
 const KNOWN = new Set(["read", "glob", "grep", "list", "edit", "shell", "external_directory", "webfetch", "websearch", "subagent", "skill", "todowrite", "question", "execute", "lsp"]);
+/** With these an agent could go on without the lock: in another session, on another computer, or in a folder whose plugins OpenCode then runs. Auto-accept doesn't answer them. */
+const ESCAPES = new Set(["opencode_session_create", "opencode_session_prompt", "opencode_session_move", "opopencode_computer"]);
 const WRITERS = new Set(["edit", "write", "patch", "apply_patch"]);
 
 /** Called when a switch changed, so a running agent process can be restarted under it. */
@@ -119,8 +121,33 @@ export function permissions(ctx: Json) {
       // The Plan agent's own folder for its plans. A relative path is the session's folder now, which may have moved since.
       const why = block.outsideRules(rules, resolve(at, resource), [join(homedir(), ".opencode", "plan")]);
       if (why !== null) return no(why);
+      // Asked about the project's own folder before OpenCode makes a worktree of it.
+      if (block.real(resolve(at, resource)) === rules.project && !block.plainWorktrees(dir)) return no("The project's .git leads out of it, so a worktree would be made in another repository");
+      // Asked before OpenCode removes a worktree, which Windows refuses while a file in git's folder for it is held.
+      block.letGo(rules, resolve(at, resource));
     }
     return null;
+  }
+
+  /**
+   * Whether a request only reaches into the locked project or a worktree OpenCode made of it: a path there, which is
+   * outside for a session that moved, or moving this same session there. The lock holds in all of them, so it is no
+   * reason to ask or refuse.
+   */
+  async function inWorktree(event: Json, held: Held & { root: string; at: string }): Promise<boolean> {
+    const moves = event.action === "opencode_session_move";
+    // After a `cd`, file tools take paths from a folder this can't see.
+    if ((!moves && event.action !== "external_directory") || event.metadata?.cd || event.metadata?.automation || event.resources.length === 0) return false;
+    try {
+      const rules = block.rulesFor(held.dir, event.sessionID);
+      const paths: string[] = event.resources.map((each: string) => each.replace(/[\\/]\*+$/, ""));
+      // One on a paired machine is not here.
+      if (paths.some((each) => each === "" || /^[\w.-]{2,}:/.test(each))) return false;
+      const full = paths.map((each) => block.real(resolve(held.at, each)));
+      if (!moves) return full.every((at) => [rules.project, ...rules.worktrees].some((root) => block.within(at, root)));
+      const moved = event.metadata?.input?.sessionID;
+      return full.every((each) => block.movable(rules, each)) && typeof moved === "string" && (await of(moved)).root === held.root;
+    } catch { return false; }
   }
 
   /** Calls that were asked about here and allowed: OpenCode may look at the same one more than once. */
@@ -162,18 +189,21 @@ export function permissions(ctx: Json) {
   async function evaluate(event: Json, risk: (resource: string) => string | undefined) {
     if (event.metadata?.askFirst && event.effect === "allow") event.effect = "ask";
     const held = await of(event.sessionID);
-    let outside = false;
+    let escapes = false;
     let must = held.auto === false;
-    if (held.lock) {
+    if (held.lock && await inWorktree(event, held)) {
+      // Plan's own rules and "Ask first" are no matter of the lock.
+      if (event.effect === "ask" && !must && event.agent !== "plan" && !event.metadata?.askFirst) event.effect = "allow";
+    } else if (held.lock) {
       const why = refusal(event, held.dir, held.at);
       if (why !== null) { event.effect = "deny"; event.message = why; return; }
-      outside = !KNOWN.has(event.action);
-      // What runs outside the lock still asks, but a deny the agent's rules already gave stays a deny.
-      if (outside && event.effect !== "deny") { event.effect = "ask"; event.message = "Runs outside this project's write lock."; must = true; }
+      escapes = ESCAPES.has(event.action);
+      // What runs outside the lock asks even where the rules allow it. A deny they gave stays a deny.
+      if (!KNOWN.has(event.action) && event.effect !== "deny") { event.effect = "ask"; event.message = "Runs outside this project's write lock."; must ||= escapes; }
     }
     if (event.effect !== "ask") return;
     // Plan keeps its restrictions: a session's own choice never upgrades what Plan would ask about.
-    if (held.auto && event.agent !== "plan" && !outside && !ASKED.has(event.action)) { event.effect = "allow"; return; }
+    if (held.auto && event.agent !== "plan" && !escapes && !ASKED.has(event.action)) { event.effect = "allow"; return; }
     const found = event.resources.map(risk).find(Boolean);
     if (found) event.message = found;
     if (must) await mustAsk(event);
@@ -216,7 +246,8 @@ export function permissions(ctx: Json) {
     await change((all) => {
       const was = held ? all.sessions[held.root] ?? held : all.next;
       const next = { auto: auto === undefined ? was.auto : auto, lock: lock ?? was.lock };
-      if (held) all.sessions[held.root] = { ...next, dir };
+      // A locked session may have moved since. The lock stays where it was switched on.
+      if (held) all.sessions[held.root] = { ...next, dir: held.lock ? held.dir : dir };
       else all.next = { ...next, time: Date.now() };
     });
     // Subagents at work go by the new choice from their next command on. With the first lock, other sessions' commands

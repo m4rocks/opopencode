@@ -1,3 +1,5 @@
+import { COMPACT_K } from "./compact.ts";
+
 type Json = any;
 
 export interface Store {
@@ -11,9 +13,12 @@ export interface PluginSettings {
   onLimit: OnLimit;
   limitNudge: boolean;
   cacheNotice: boolean;
+  /** Thousands of tokens at which a conversation is compacted, or null to leave it to OpenCode. */
+  compactAt: number | null;
 }
 
 const KEY = "settings";
+const compactable = (value: unknown) => value === null || (Number.isInteger(value) && (value as number) >= COMPACT_K.least && (value as number) <= COMPACT_K.most);
 const lock: { last: Promise<unknown> } = ((globalThis as Json).__opopencode_settings ??= { last: Promise.resolve() });
 const alone = <T>(work: () => Promise<T>): Promise<T> => {
   const next = lock.last.catch(() => {}).then(work);
@@ -39,6 +44,7 @@ export class Settings {
       onLimit: saved.onLimit === "wait" || saved.onLimit === "stop" ? saved.onLimit : fallback,
       limitNudge: saved.limitNudge !== false,
       cacheNotice: saved.cacheNotice !== false,
+      compactAt: saved.compactAt !== undefined && compactable(saved.compactAt) ? saved.compactAt : COMPACT_K.usual,
     };
   }
 
@@ -48,6 +54,7 @@ export class Settings {
     if ("onLimit" in patch && patch.onLimit !== "wait" && patch.onLimit !== "stop") throw new Error("onLimit has to be wait or stop");
     if ("limitNudge" in patch && typeof patch.limitNudge !== "boolean") throw new Error("limitNudge has to be true or false");
     if ("cacheNotice" in patch && typeof patch.cacheNotice !== "boolean") throw new Error("cacheNotice has to be true or false");
+    if ("compactAt" in patch && !compactable(patch.compactAt)) throw new Error(`The Auto-compact limit has to be a whole number from ${COMPACT_K.least} to ${COMPACT_K.most}, in thousands of tokens`);
     return alone(async () => {
       const saved: Json = (await this.store.get(KEY)) ?? {};
       const next: Json = { ...saved };
@@ -55,6 +62,7 @@ export class Settings {
       if ("onLimit" in patch) next.onLimit = patch.onLimit;
       if ("limitNudge" in patch) next.limitNudge = patch.limitNudge;
       if ("cacheNotice" in patch) next.cacheNotice = patch.cacheNotice;
+      if ("compactAt" in patch) next.compactAt = patch.compactAt;
       await this.store.set(KEY, next);
       return this.read();
     });

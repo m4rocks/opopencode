@@ -9,10 +9,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 
 import type { Offered } from "./mcp.ts";
 import { must } from "./run.ts";
-import { editJsonc, parseJsonc } from "./sync.ts";
+import { editJsonc, META, parseJsonc } from "./sync.ts";
 
 type Json = any;
-const META = ".opopencode-skill.json";
 export const MAX_FILES_PER_SKILL = 100;
 export const MAX_BYTES_PER_FILE = 1024 * 1024;
 export const MAX_BYTES_PER_SKILL = 4 * 1024 * 1024;
@@ -36,7 +35,7 @@ export interface Discovered { id: string; description?: string; autoinvoke?: boo
 export interface Preview { name: string; skillId: string; source: string; commit: string; description: string; skillMd: string; files: string[] }
 export interface UpdateAvailable { name: string; scope: "global" | "project"; source: string; from: string; to: string }
 export interface UpdateResult { updated: string[]; unchanged: string[]; conflicts: string[]; failures: { name: string; error: string }[] }
-export interface TreeEntry { path: string; type: string; mode: string }
+export interface TreeEntry { path: string; type: string; mode: string; /** Git's own hash of a file. */ sha?: string }
 /** A GitHub repository URL or `owner/repo`, plus an optional ref and folder from a tree/blob link. */
 export interface GitHubInput { source: string; ref?: string; path: string; fromUrl: boolean }
 interface Meta { source: string; skillId: string; name: string; commit: string; ref?: string; files: Record<string, string>; installedAt: number }
@@ -322,7 +321,7 @@ export function decodeTree(raw: Uint8Array): TreeEntry[] {
   if (tree.length > MAX_TREE_ENTRIES) throw new Error("That repository has too many files to list.");
   return tree.map((item): TreeEntry => {
     if (!plain(item) || typeof item["path"] !== "string" || typeof item["type"] !== "string") throw new Error("GitHub sent something unexpected.");
-    return { path: item["path"], type: item["type"], mode: typeof item["mode"] === "string" ? item["mode"] : "100644" };
+    return { path: item["path"], type: item["type"], mode: typeof item["mode"] === "string" ? item["mode"] : "100644", ...(typeof item["sha"] === "string" ? { sha: item["sha"] } : {}) };
   });
 }
 
@@ -686,8 +685,8 @@ export class Skills {
     return { name, skillId: entry.skillId, source: entry.source, commit, description: parseFrontmatter(skillMd)[1] ?? "", skillMd, files };
   }
 
-  /** Downloads into a hidden staging folder and moves it into place; an existing skill is never overwritten. */
-  async install(input: { entry?: unknown; scope?: string; project?: string | null } = {}): Promise<InstalledSkill> {
+  /** Downloads into a hidden staging folder and moves it into place. An existing skill is only overwritten when told to. */
+  async install(input: { entry?: unknown; scope?: string; project?: string | null; /** Also over a skill by that name whose source isn't known. */ replace?: boolean } = {}): Promise<InstalledSkill> {
     const entry = parseEntry(input.entry);
     if (!validSource(entry.source)) throw new Error(`Invalid skill source “${entry.source}”.`);
     if (!validSkillName(entry.skillId)) throw new Error(`Invalid skill id “${entry.skillId}”.`);
@@ -696,14 +695,15 @@ export class Skills {
     const scope = input.scope === "global" || input.scope === "project" ? input.scope : null;
     if (scope === null) throw new Error("Choose whether to install the skill for everyone or for this project.");
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
-    const root = await this.installRoot(scope, project);
+    const old = input.replace === true ? (await this.installed({ scope, project })).find((each) => each.name === name && each.meta === null && basename(each.dir) === name) : undefined;
+    const root = old === undefined ? await this.installRoot(scope, project) : dirname(old.dir);
     await mkdir(root, { recursive: true }).catch((error) => { throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`); });
-    if ((await lstat(join(root, name)).catch(() => null)) !== null) throw new Error(`A skill named “${name}” is already installed. Update it or remove it first.`);
+    if (old === undefined && (await lstat(join(root, name)).catch(() => null)) !== null) throw new Error(`A skill named “${name}” is already installed. Update it or remove it first.`);
     const commit = await this.resolveRevision(entry.source, entry.ref);
     const entries = await this.tree(entry.source, commit);
     const located = locateSkillFiles(entry.source, entries, entry.skillId);
     if (located === null) throw new Error(`Couldn't find SKILL.md for “${entry.skillId}” in ${entry.source}.`);
-    return this.writeSkill(entry, name, scope, project, root, commit, located);
+    return this.writeSkill(entry, name, scope, project, root, commit, located, old !== undefined);
   }
 
   /** Installs every skill in a GitHub repository URL or `owner/repo`. Existing skills are left alone. */
@@ -864,8 +864,12 @@ export class Skills {
     const updates: UpdateAvailable[] = [];
     const errors: { name: string; error: string }[] = [];
     const heads = new Map<string, Promise<string>>();
-    for (const { name, scope, meta } of await this.installed(input)) {
-      if (meta === null) continue;
+    // Skills often share a repository, and GitHub allows few requests an hour.
+    const trees = new Map<string, Promise<TreeEntry[]>>();
+    const named = await this.named();
+    for (const { name, scope, dir, meta: recorded } of await this.installed(input)) {
+      const meta = recorded ?? (scope === "global" ? named.get(name) : undefined);
+      if (meta === undefined) continue;
       let head: string;
       try {
         const key = `${meta.source}\0${meta.ref ?? ""}`;
@@ -876,9 +880,51 @@ export class Skills {
         errors.push({ name, error: messageOf(error) });
         continue;
       }
+      if (recorded === null) {
+        // No record says what was installed, so the files themselves are compared. The same ones only lack the record.
+        try { if (await this.adopt(dir, meta, head, trees)) continue; } catch (error) { errors.push({ name, error: messageOf(error) }); continue; }
+      }
       if (head !== meta.commit) updates.push({ name, scope, source: meta.source, from: meta.commit, to: head });
     }
     return { updates, errors };
+  }
+
+  /** Sources that `npx skills` wrote down, for skills that were copied here without a record. Their `commit` is empty: what is installed isn't known. */
+  private async named(): Promise<Map<string, Meta>> {
+    const out = new Map<string, Meta>();
+    let lock: unknown;
+    try { lock = JSON.parse(await readTextFile(join(this.home, ".agents", ".skill-lock.json"), MAX_BYTES_PER_FILE) ?? "null"); } catch { return out; }
+    for (const [name, each] of Object.entries(plain(lock) && plain(lock["skills"]) ? lock["skills"] : {})) {
+      if (!plain(each) || each["sourceType"] !== "github" || typeof each["source"] !== "string" || !validSource(each["source"]) || !validSkillName(name) || typeof each["skillPath"] !== "string") continue;
+      const folder = packageDir(each["skillPath"]);
+      const skillId = folder ? folder.slice(folder.lastIndexOf("/") + 1) : name;
+      const ref = each["ref"];
+      if (validSkillName(skillId)) out.set(name, { source: each["source"], skillId, name, commit: "", ...(typeof ref === "string" && validRef(ref) ? { ref } : {}), files: {}, installedAt: 0 });
+    }
+    return out;
+  }
+
+  /** Records the source of a skill that is the same, file for file, as the one there at `commit`. False when it isn't. */
+  private async adopt(dir: string, meta: Meta, commit: string, trees: Map<string, Promise<TreeEntry[]>>): Promise<boolean> {
+    const key = `${meta.source}\0${commit}`;
+    if (!trees.has(key)) trees.set(key, this.tree(meta.source, commit));
+    const entries = await trees.get(key)!;
+    const located = locateSkillFiles(meta.source, entries, meta.skillId);
+    if (located === null) throw new Error(`Couldn't find SKILL.md for “${meta.skillId}” in ${meta.source}.`);
+    const shas = new Map(entries.map((entry) => [entry.path, entry.sha]));
+    const files: Record<string, string> = {};
+    for (const rel of located.files) {
+      const path = join(dir, ...rel.split("/"));
+      const info = await lstat(path).catch(() => null);
+      if (!info?.isFile() || info.size > MAX_BYTES_PER_FILE) return false;
+      const bytes = await readFile(path);
+      if (createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== shas.get(located.prefix === "" ? rel : `${located.prefix}/${rel}`)) return false;
+      files[rel] = sha256(bytes);
+    }
+    // A file of the user's own beside them is an edit.
+    if (!(await matchesInstalled(dir, files))) return false;
+    await writeAtomic(join(dir, META), JSON.stringify({ ...meta, commit, files, installedAt: Date.now() } satisfies Meta, null, 2));
+    return true;
   }
 
   /** The skills in OpenCode's own folders, with what was recorded when this plugin installed them. */
@@ -907,7 +953,8 @@ export class Skills {
     const names = Array.isArray(input.names) ? input.names.filter((name): name is string => typeof name === "string") : null;
     if (names !== null && names.length === 0) return result;
     type Target = { name: string; dir: string; meta: Meta };
-    const candidates = (await this.installed(input)).filter((each) => names === null || names.includes(each.name));
+    const named = await this.named();
+    const candidates = (await this.installed(input)).filter((each) => names === null || names.includes(each.name)).map((each) => ({ ...each, meta: each.meta ?? (each.scope === "global" ? named.get(each.name) ?? null : null) }));
     const targets: Target[] = [];
     if (names === null) {
       for (const candidate of candidates) if (candidate.meta !== null) targets.push({ ...candidate, meta: candidate.meta });
@@ -915,7 +962,7 @@ export class Skills {
       for (const name of names) {
         const found = candidates.find((candidate) => candidate.name === name && candidate.meta !== null);
         if (found?.meta) targets.push({ ...found, meta: found.meta });
-        else if (candidates.some((candidate) => candidate.name === name)) result.failures.push({ name, error: `${name} has no recorded source, so it can't be updated.` });
+        else if (candidates.some((candidate) => candidate.name === name)) result.failures.push({ name, error: `${name} has no recorded source, so it can't be updated. Find it under Skills and choose Replace.` });
         else result.failures.push({ name, error: `No installed skill is named “${name}”.` });
       }
     }
@@ -935,7 +982,7 @@ export class Skills {
         const staged = await this.stage(meta.source, commit, name, meta.skillId, located, root);
         let keep = false;
         try {
-          if (!force && !(await matchesInstalled(dir, meta.files))) {
+          if (!force && !(await matchesInstalled(dir, meta.files)) && !(await matchesInstalled(dir, staged.files))) {
             result.conflicts.push(name);
             continue;
           }
@@ -1071,7 +1118,7 @@ export class Skills {
     return { commit, entries, all, skills };
   }
 
-  private async writeSkill(entry: CatalogEntry, name: string, scope: "global" | "project", project: string | null, root: string, commit: string, located: { prefix: string; files: string[] }): Promise<InstalledSkill> {
+  private async writeSkill(entry: CatalogEntry, name: string, scope: "global" | "project", project: string | null, root: string, commit: string, located: { prefix: string; files: string[] }, replace: boolean): Promise<InstalledSkill> {
     const staged = await this.stage(entry.source, commit, name, entry.skillId, located, root);
     try {
       const description = parseFrontmatter(staged.skillMd)[1] ?? "";
@@ -1080,7 +1127,7 @@ export class Skills {
         ...(entry.ref === undefined ? {} : { ref: entry.ref }), files: staged.files, installedAt: Date.now(),
       };
       await writeFile(join(staged.staging, META), JSON.stringify(meta, null, 2));
-      await this.place(root, name, staged.staging, false);
+      await this.place(root, name, staged.staging, replace);
       const off = isSkillOff(await this.rules(project), name);
       return { name, description, scope, source: entry.source, commit, managed: true, off, own: true, from: "" };
     } finally {
@@ -1217,8 +1264,8 @@ export class Skills {
 
 const LINE = 200;
 
-/** OpenCode's wildcard rules, for the `skill` permission of one agent. */
-const denied = (rules: unknown, id: string) => (Array.isArray(rules) ? rules : []).findLast((rule: Json) => wildcard(rule.action, "skill") && wildcard(rule.resource, id))?.effect === "deny";
+/** What one agent's rules say about an action, by OpenCode's wildcards: the last that fits counts. */
+export const effectOf = (rules: unknown, action: string, resource: string): string | undefined => (Array.isArray(rules) ? rules : []).findLast((rule: Json) => wildcard(rule.action, action) && wildcard(rule.resource, resource))?.effect;
 
 /**
  * OpenCode's `skill` tool for the agents that don't have OpenCode's tools. The list is OpenCode's own, so a skill that
@@ -1236,7 +1283,7 @@ export function skillTool(ctx: Json): Offered {
     async describe(agent) {
       const rules = await rulesOf(agent);
       const lines = (await all())
-        .filter((skill) => skill.description !== undefined && skill.autoinvoke !== false && !denied(rules, skill.id))
+        .filter((skill) => skill.description !== undefined && skill.autoinvoke !== false && effectOf(rules, "skill", skill.id) !== "deny")
         .sort((a, b) => compareLex(a.id, b.id))
         .map((skill) => {
           const text = skill.description!.replace(/\s+/g, " ").trim();

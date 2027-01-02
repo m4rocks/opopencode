@@ -5,7 +5,7 @@
 // Everything is started through a launcher that has the shell's own name, so OpenCode parses and passes the command as
 // always. It reads what holds for the session from a file outside what any agent can write.
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
@@ -39,6 +39,7 @@ export const within = (path: string, folder: string) => folded(path).startsWith(
 /** What one session may write, as real paths. */
 export interface Rules {
   project: string;
+  worktrees: string[];
   /** The folder git commits to, which a worktree has outside itself, and the worktree's own. */
   repository: string | null;
   gitDir: string | null;
@@ -51,17 +52,91 @@ export interface Rules {
   secret: string[];
 }
 
+/**
+ * Whether the project is really of the repository git finds. A `.git` in it may be a command's own, naming any other
+ * repository, which would then be open for writing. What a worktree or a submodule belongs to names it back.
+ */
+function belongs(project: string, { repository, gitDir }: { repository: string; gitDir: string }): boolean {
+  const own = join(project, ".git");
+  if (within(repository, project) || lstatSync(own, { throwIfNoEntry: false }) === undefined) return true;
+  if (within(gitDir, project)) return false;
+  const named = (file: string, pattern: RegExp) => { try { return pattern.exec(readFileSync(join(gitDir, file), "utf8"))?.[1]?.trim(); } catch { return undefined; } };
+  const back = named("gitdir", /^(.+)$/m), tree = named("config", /^\s*worktree\s*=\s*"?([^"\n]+)"?\s*$/m);
+  return (back !== undefined && folded(real(dirname(resolve(gitDir, back)))) === folded(project)) || (tree !== undefined && folded(real(resolve(gitDir, tree))) === folded(project));
+}
+
 const repositories = new Map<string, { repository: string; gitDir: string } | null>();
 function repositoryOf(project: string) {
   if (!repositories.has(project)) {
     try {
       const [common, own] = execFileSync("git", ["rev-parse", "--git-common-dir", "--git-dir"], { cwd: project, encoding: "utf8", windowsHide: true, timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim().split(/\r?\n/);
-      repositories.set(project, { repository: real(resolve(project, common!)), gitDir: real(resolve(project, own!)) });
+      const git = { repository: real(resolve(project, common!)), gitDir: real(resolve(project, own!)) };
+      if (!belongs(project, git)) return null;
+      repositories.set(project, git);
     } catch {
       return null;
     }
   }
   return repositories.get(project)!;
+}
+
+/**
+ * The worktrees OpenCode made of this project, which count as part of it. They are looked for in OpenCode's own folder,
+ * where no held command may make one: git's list is inside the project, so a command could add any folder to it. A
+ * session locked to a worktree stays in that one.
+ */
+function worktreesOf(project: string, git: { repository: string; gitDir: string } | null): { folder: string; gitDir: string }[] {
+  // A `.git` that is a file or a link can name any other repository, and a command may have put it there.
+  const main = lstatSync(join(project, ".git"), { throwIfNoEntry: false })?.isDirectory() && git !== null && folded(join(project, ".git")) === folded(git.repository);
+  if (!main) return [];
+  const root = real(join(process.env.XDG_DATA_HOME || join(home, ".local", "share"), "opencode", "worktree"));
+  const folders = (at: string) => { try { return readdirSync(at, { withFileTypes: true }).filter((each) => each.isDirectory()).map((each) => join(at, each.name)); } catch { return []; } };
+  return folders(root).flatMap(folders).flatMap((folder) => {
+    try {
+      const named = /^gitdir: (.+)$/m.exec(readFileSync(join(folder, ".git"), "utf8"))?.[1];
+      if (named === undefined) return [];
+      const gitDir = real(resolve(folder, named.trim()));
+      // Git may have forgotten one whose folder is still there.
+      return lstatSync(gitDir, { throwIfNoEntry: false })?.isDirectory() && folded(dirname(gitDir)) === folded(join(git.repository, "worktrees")) ? [{ folder, gitDir }] : [];
+    } catch { return []; }
+  });
+}
+/** Whether git makes a new worktree's own folder in the repository. Through a link it would use one a command prepared, with its hooks. */
+export function plainWorktrees(project: string): boolean {
+  const git = repositoryOf(real(project));
+  // One there that isn't the project's own: git would write to the repository it names.
+  if (git === null) return lstatSync(join(real(project), ".git"), { throwIfNoEntry: false }) === undefined;
+  return lstatSync(join(git.repository, "worktrees"), { throwIfNoEntry: false })?.isSymbolicLink() !== true;
+}
+/** Lets go of what is held in git's folder for the worktree `path`, until the next command. */
+export function letGo(rules: Rules, path: string) {
+  if (process.platform !== "win32") return;
+  const at = folded(real(path));
+  const found = rules.worktrees.some((each) => folded(each) === at) ? worktreesOf(rules.project, repositoryOf(rules.project)).find((each) => folded(each.folder) === at) : undefined;
+  if (found) windows.unpin(found.gitDir);
+}
+/** What decides which repository a worktree belongs to, and so whose hooks git runs in it. */
+const pointers = (gitDir: string) => ["config", "config.lock", "config.worktree", "commondir", "gitdir"].map((name) => join(gitDir, name));
+/** A project's own OpenCode config can add plugins, which the server would run with no limit. */
+const configs = (folder: string) => ["opencode.json", "opencode.jsonc", ".opencode"].map((name) => join(folder, name));
+
+/** Whether all there is at `path` is at `model` too, byte for byte. A link counts as different. */
+function copied(path: string, model: string): boolean {
+  const [own, other] = [path, model].map((each) => lstatSync(each, { throwIfNoEntry: false }));
+  if (own === undefined) return true;
+  if (own.isDirectory()) return other?.isDirectory() === true && readdirSync(path).every((name) => copied(join(path, name), join(model, name)));
+  return own.isFile() && other?.isFile() === true && own.size === other.size && readFileSync(path).equals(readFileSync(model));
+}
+
+/**
+ * Whether a session may move to `path` without a word: the project itself, or a worktree whose OpenCode config is the
+ * project's. A command can commit another config, which a new worktree then has, and OpenCode would run its plugins.
+ */
+export function movable(rules: Rules, path: string): boolean {
+  const at = folded(real(path));
+  if (at === folded(rules.project)) return true;
+  const worktree = rules.worktrees.find((each) => folded(each) === at);
+  return worktree !== undefined && configs(worktree).every((each, index) => copied(each, configs(rules.project)[index]!));
 }
 
 /** OpenCode's sign-ins, its database (which holds linked computers' tokens), the server's password, and the desktop app's own folders, which hold other servers' passwords. */
@@ -81,15 +156,20 @@ export function rulesFor(directory: string, id: string, agent: { state: string[]
   const git = repositoryOf(project);
   const scratch = join(real(tmpdir()), `opopencode-${id.replace(/\W/g, "_")}`);
   mkdirSync(scratch, { recursive: true });
-  const inGit = git === null ? [] : [
+  const own = join(project, ".git");
+  // Where the project has no repository of its own, a command could make one with hooks, which OpenCode's git then runs.
+  const inGit = git !== null && folded(own) === folded(git.repository) ? [] : [own];
+  if (git !== null) inGit.push(
     ...["hooks", "config", "config.lock", "config.worktree"].map((name) => join(git.repository, name)),
-    ...(folded(git.gitDir) === folded(git.repository) ? [] : [...["config", "config.lock", "config.worktree", "commondir", "gitdir"].map((name) => join(git.gitDir, name)), join(project, ".git")]),
-  ];
+    ...(folded(git.gitDir) === folded(git.repository) ? [] : pointers(git.gitDir)),
+  );
+  const made = worktreesOf(project, git);
+  const worktrees = made.map(({ folder }) => folder);
+  inGit.push(...made.flatMap(({ folder, gitDir }) => [join(folder, ".git"), ...pointers(gitDir)]));
   return {
-    project, scratch, repository: git?.repository ?? null, gitDir: git?.gitDir ?? null,
+    project, worktrees, scratch, repository: git?.repository ?? null, gitDir: git?.gitDir ?? null,
     state: agent.state.map((path) => { mkdirSync(path, { recursive: true }); return real(path); }),
-    // A project's own OpenCode config can add plugins, which the server would run with no limit.
-    kept: [...inGit, ...["opencode.json", "opencode.jsonc", ".opencode"].map((name) => join(project, name)), ...agent.settings.filter((path) => folded(real(path)) !== folded(project))],
+    kept: [...inGit, ...[project, ...worktrees].flatMap(configs), ...agent.settings.filter((path) => folded(real(path)) !== folded(project))],
     secret: secrets(),
   };
 }
@@ -97,7 +177,7 @@ export function rulesFor(directory: string, id: string, agent: { state: string[]
 /** Why a file tool may not write `path`, or null. The same line the system draws for commands. */
 export function outsideRules(rules: Rules, path: string, extra: string[] = []): string | null {
   const at = real(path);
-  if (![rules.project, rules.repository, rules.scratch, ...extra.map((each) => real(each))].some((root) => root !== null && within(at, root))) return `${path} is outside this project`;
+  if (![rules.project, ...rules.worktrees, rules.repository, rules.scratch, ...extra.map((each) => real(each))].some((root) => root !== null && within(at, root))) return `${path} is outside this project`;
   if ([...rules.kept, ...rules.secret].some((kept) => within(at, real(kept)))) return `${path} could change what runs outside this project`;
   return null;
 }
@@ -122,6 +202,15 @@ export function problem(directory: string): string | null {
 /** Why it is no use switching it on for this project, or null. */
 export const useless = (directory: string): string | null => problem(directory) ?? (process.platform === "win32" ? windows.shellProblem(real(directory)) : null);
 
+/** In one go: a command that is starting may be reading it. */
+function replace(file: string, body: string) {
+  if (existsSync(file) && readFileSync(file, "utf8") === body) return;
+  const next = `${file}.${process.pid}.new`;
+  writeFileSync(next, body, { mode: 0o600 });
+  // Windows replaces no file that is open.
+  try { renameSync(next, file); } catch { rmSync(next, { force: true }); writeFileSync(file, body, { mode: 0o600 }); }
+}
+
 /** Writes what holds for `id` now: nothing is held (`null` directory), or only that project may be written. */
 export function write(id: string, directory: string | null, agent?: { state: string[]; settings: string[] }): string {
   mkdirSync(sessions, { recursive: true });
@@ -134,10 +223,12 @@ export function write(id: string, directory: string | null, agent?: { state: str
     if (process.platform === "win32") body = windows.spec(rules);
     else {
       body = mac.rules(rules);
-      writeFileSync(`${file}.env`, `export TMPDIR='${rules.scratch.replaceAll("'", "'\\''")}'\n`, { mode: 0o600 });
+      const scratch = rules.scratch.replaceAll("'", "'\\''");
+      // zsh writes a here-document to a file of its own, in /tmp whatever TMPDIR says.
+      replace(`${file}.env`, `export TMPDIR='${scratch}' TMPPREFIX='${scratch}/zsh'\n`);
     }
   }
-  if (!existsSync(file) || readFileSync(file, "utf8") !== body) writeFileSync(file, body, { mode: 0o600 });
+  replace(file, body);
   return file;
 }
 

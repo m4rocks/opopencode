@@ -26,7 +26,7 @@ OpenCode updates it by itself when there is a new release. `opencode plugin remo
 
 To link both ways, each computer must be able to reach the other. Run `opencode service set hostname 0.0.0.0` on both, or share OpenCode's port on your tailnet alone with `tailscale serve`.
 
-**Only write in this project** works on macOS as it is. On Windows 11 24H2 or newer it needs PowerShell as OpenCode's `shell` and Microsoft's MXC: `npm install --prefix "$HOME/.local/share/opopencode/mxc" @microsoft/mxc-sdk@1.3.0`, in PowerShell. It is not there on Linux. It holds what agents do: your own `!` commands, and schedules you approved before switching it on, run as always.
+**Only write in this project** works on macOS as it is. On Windows 11 24H2 or newer it needs PowerShell as OpenCode's `shell` and Microsoft's MXC: `npm install --prefix "$HOME/.local/share/opopencode/mxc" @microsoft/mxc-sdk@1.3.0`, in PowerShell. It is not there on Linux. Worktrees that OpenCode makes of the project count as part of it, and a chat moves to one without asking if the OpenCode config there is the project's. In a project without git of its own, `git init` has to be yours. MCP servers and the plugin's own tools run outside it: they ask, or go by auto-accept when that is on. Starting or writing to other sessions, here or on a linked computer, always asks. It holds what agents do: your own `!` commands, and schedules you approved before switching it on, run as always.
 
 ## Options
 
@@ -51,8 +51,10 @@ To release, set the new version in `package.json`, `package-lock.json` and `gui/
 | `src/acp.ts`, `src/cards.ts` | Antigravity and Vibe through their own ACP modes, unmodified |
 | `src/tools.ts` | Tools the agents get |
 | `src/more-tools.ts` | The `close_session` tool agents get |
+| `src/compact.ts` | The Auto-compact limit, for OpenCode's providers as well as Antigravity and Vibe |
 | `src/projects.ts` | Project listing, hiding, deletion, and auto-hiding projects whose folder is gone |
-| `src/settings.ts`, `gui/settings.js` | The OPopencode page in Settings (new-session defaults, usage limits, and projects) and its saved options |
+| `src/settings.ts`, `gui/settings.js` | The OPopencode page in Settings (new-session defaults, auto-compact, usage limits, and projects) and its saved options |
+| `src/subagent.ts` | Lets Antigravity and Vibe start OpenCode's subagents, on any model |
 | `src/limits.ts`, `github.ts`, `computers.ts` | Plan limits, GitHub and linked computers (`gui/app.js` adds their sessions to the sidebar) |
 | `src/permissions.ts`, `src/write-block*.ts`, `gui/permissions.js` | The two switches of the shield, and what holds a session's writes to its project |
 | `src/open.ts`, `gui/tabs.js` | Keeps the same sessions open on linked computers |

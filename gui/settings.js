@@ -178,6 +178,8 @@ function setup(ctx, shared) {
 				title: "Auto-accept permissions",
 				description: "Default for new chats. You can still change it per chat from the shield button.",
 			}, ui.select({
+				// Without a key of its own each, they all open at the first one.
+				key: "default-auto",
 				label: "Auto-accept permissions for new sessions",
 				value: autoValue,
 				options: [
@@ -204,6 +206,38 @@ function setup(ctx, shared) {
 		]);
 	}
 
+	const OWN = "own";
+	const tokens = (k) => (k >= 1000 && k % 100 === 0 ? `${k / 1000}M tokens` : `${k}k tokens`);
+	function compactRow(view) {
+		const at = page.settings.compactAt;
+		const offered = [...new Set([100, 200, 400, 600].concat(at === null ? [] : [at]))].sort((a, b) => a - b);
+		return ui.settingsRow({
+			id: "opopencode-compact-at",
+			title: "Auto-compact at",
+			description: "Summarize a long conversation once it reaches this size. Models that fill up sooner compact sooner.",
+		}, ui.select({
+			key: "compact-at",
+			label: "Auto-compact at",
+			value: at === null ? "off" : String(at),
+			options: [{ value: "off", label: "Follow OpenCode" }, ...offered.map((k) => ({ value: String(k), label: tokens(k) })), { value: OWN, label: "Other…" }],
+			onChange: view.Handler(attempt(async (event) => {
+				let compactAt = event.value === "off" ? null : Number(event.value);
+				if (event.value === OWN) {
+					const typed = await Dialog.PromptAsync({ title: "Auto-compact at", body: "In thousands of tokens, from 20 to 10000.", placeholder: String(at || 400), confirmLabel: "Save" });
+					if (typed === null || typed === undefined || typed.trim() === "") { changed.Fire(); return; }
+					compactAt = Number(typed.trim().replace(/k$/i, ""));
+					// On the way to the server NaN becomes null, which is "Follow OpenCode".
+					if (!Number.isInteger(compactAt)) throw new Error("Enter a whole number from 20 to 10000, in thousands of tokens");
+				}
+				await saveSettings("compact-at", { compactAt });
+			})),
+		}));
+	}
+
+	function conversationSection(view) {
+		return page.settings === null ? null : ui.settingsList({ key: "conversation", title: "Conversation" }, [compactRow(view)]);
+	}
+
 	function usageRows(view) {
 		return (state.limits || []).filter((plan) => plan.windows.length > 0).map((plan) => {
 			const groups = [...new Set(plan.windows.map(groupOf))].filter(Boolean);
@@ -211,6 +245,7 @@ function setup(ctx, shared) {
 				key: plan.id, id: `usage-${plan.id}`, title: plan.name,
 				description: groups.length > 1 ? "Model group shown in the sidebar" : "Show in the sidebar",
 			}, ui.row({ justify: "end" }, [ui.select({
+				key: `usage-${plan.id}`,
 				label: `${plan.name} in the sidebar`,
 				value: shown.Get()[plan.id] || "all",
 				options: [{ value: "all", label: groups.length > 1 ? "Fullest group" : "Shown" }].concat(groups.length > 1 ? groups.map((group) => ({ value: group, label: group })) : [], [{ value: "off", label: "Hidden" }]),
@@ -235,6 +270,7 @@ function setup(ctx, shared) {
 				title: "When a usage limit is reached",
 				description: "Wait for the limit to reset and continue, or stop and leave the turn to you.",
 			}, ui.select({
+				key: "on-limit",
 				label: "When a usage limit is reached",
 				value: page.settings.onLimit,
 				options: [{ value: "wait", label: "Wait for the reset" }, { value: "stop", label: "Stop and tell me" }],
@@ -410,11 +446,12 @@ function setup(ctx, shared) {
 	ctx.AddSettingsPage({
 		id: "opopencode",
 		title: "OPopencode",
-		description: "New-session defaults, usage limits, and project cleanup",
+		description: "New-session defaults, auto-compact, usage limits, and project cleanup",
 		icon: "sliders",
 		entries: [
 			{ id: "opopencode-default-auto", title: "Auto-accept permissions (new sessions)", keywords: "permissions auto accept approve default new sessions shield" },
 			{ id: "opopencode-default-lock", title: "Only write in this project (new sessions)", keywords: "permissions lock write project sandbox default new sessions" },
+			{ id: "opopencode-compact-at", title: "Auto-compact at", keywords: "compact compaction context limit tokens summarize threshold" },
 			{ id: "opopencode-on-limit", title: "When a usage limit is reached", keywords: "limit wait stop retry reset" },
 			{ id: "opopencode-limit-nudge", title: "Nudge agents when usage is high", keywords: "nudge usage limit warning concise pace" },
 			{ id: "opopencode-cache-notice", title: "Prompt cache expired notice", keywords: "nudge notice prompt cache expired banner composer" },
@@ -426,6 +463,7 @@ function setup(ctx, shared) {
 			if (!page.loadedOnce && !page.loading) task.spawn(() => load());
 			return ui.col({ key: "opopencode-page", w: "full", gap: 28 }, [
 				defaultsSection(view),
+				conversationSection(view),
 				usageSection(view),
 				projectsSection(view),
 			]);

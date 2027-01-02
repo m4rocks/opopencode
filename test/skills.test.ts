@@ -19,9 +19,11 @@ const REPO = "owner/repo";
 const sha = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 
 /** A local copy of skills.sh, GitHub's ref advertisement, the tree API and raw.githubusercontent.com. */
+const blobSha = (bytes: Buffer) => createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 class Fixture {
   readonly server = createServer((req, res) => void this.handle(req, res).catch((error) => { res.writeHead(500); res.end(String(error)); }));
   base = "";
+  treeCalls = 0;
   head = "1".repeat(40);
   refs: Record<string, string> = {};
   catalog: Json[] = [];
@@ -54,7 +56,7 @@ class Fixture {
     this.files.clear();
     const skillMd = `---\nname: ${name}\ndescription: ${options.description ?? `${name} helper`}\n---\n\n# ${name}\n`;
     for (const [rel, content] of Object.entries(Object.assign({ "SKILL.md": skillMd }, files))) {
-      this.tree.push({ path: `skills/${name}/${rel}`, mode: "100644", type: "blob" });
+      this.tree.push({ path: `skills/${name}/${rel}`, mode: "100644", type: "blob", sha: blobSha(Buffer.from(content as string)) });
       this.files.set(`skills/${name}/${rel}`, Buffer.isBuffer(content) ? content : Buffer.from(content));
     }
   }
@@ -90,6 +92,7 @@ class Fixture {
       return;
     }
     if (path.startsWith(`/repos/${REPO}/git/trees/`)) {
+      this.treeCalls++;
       if (this.treeStatus !== 200) { res.writeHead(this.treeStatus); res.end("no"); return; }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ sha: path.slice(path.lastIndexOf("/") + 1), tree: this.tree, truncated: this.truncated }));
@@ -254,6 +257,62 @@ test("updates move to the new commit and never overwrite local edits without for
   await writeFile(join(dir, "notes.md"), "mine");
   fixture.publish("demo", { "newer.md": "again" }, { commit: "d".repeat(40) });
   assert.deepEqual((await skills.update({ names: ["demo"], scope: "global" })).conflicts, ["demo"]);
+});
+
+test("a skill copied here without a record can be replaced, and then updates", async (t) => {
+  const { fixture, config, skills, entry } = await setup();
+  t.after(() => fixture.close());
+  const dir = join(config, "skills", "demo");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "SKILL.md"), "mine");
+  fixture.publish("demo", { "more.md": "more" }, { commit: "a".repeat(40) });
+  assert.deepEqual((await skills.updates({ project: null })).updates, []);
+  await assert.rejects(skills.install({ entry: entry("demo"), scope: "global" }), /already installed/);
+  assert.equal(await readFile(join(dir, "SKILL.md"), "utf8"), "mine");
+  assert.equal((await skills.install({ entry: entry("demo"), scope: "global", replace: true })).source, REPO);
+  assert.equal(await readFile(join(dir, "more.md"), "utf8"), "more");
+  // One with a source of its own is not replaced this way.
+  await assert.rejects(skills.install({ entry: entry("demo"), scope: "global", replace: true }), /already installed/);
+  fixture.publish("demo", { "more.md": "most" }, { commit: "b".repeat(40) });
+  assert.equal((await skills.updates({ project: null })).updates.length, 1);
+  assert.deepEqual((await skills.update({ names: ["demo"], scope: "global" })).updated, ["demo"]);
+});
+
+test("a source npx skills wrote down counts: the same files get a record, others an update that asks first", async (t) => {
+  const { fixture, config, home, skills } = await setup();
+  t.after(() => fixture.close());
+  const [same, old] = [join(config, "skills", "same"), join(config, "skills", "old")];
+  for (const dir of [same, old]) await mkdir(dir, { recursive: true });
+  const lock = (names: string[], more: Json = {}) => writeFile(join(home, ".agents", ".skill-lock.json"), json({ version: 3, skills: Object.fromEntries(names.map((name) => [name, { source: REPO, sourceType: "github", skillPath: `skills/${name}/SKILL.md`, ...more }])) }));
+  await mkdir(join(home, ".agents"), { recursive: true });
+  const first = "a".repeat(40);
+  fixture.publishAll(["same", "old"]);
+  for (const each of fixture.tree) each.sha = blobSha(fixture.files.get(each.path)!);
+  fixture.head = first;
+  await writeFile(join(same, "SKILL.md"), fixture.files.get("skills/same/SKILL.md")!);
+  await writeFile(join(old, "SKILL.md"), "older, or edited");
+
+  // Nothing usable in it is no reason to fail.
+  for (const text of ["", "{", "[]", json({ skills: { same: { source: "../x", sourceType: "github", skillPath: "SKILL.md" }, old: null } })]) {
+    await writeFile(join(home, ".agents", ".skill-lock.json"), text);
+    assert.deepEqual(await skills.updates({ project: null }), { updates: [], errors: [] }, text);
+  }
+  await lock(["same", "old"]);
+  const before = fixture.treeCalls;
+  assert.deepEqual(await skills.updates({ project: null }), { updates: [{ name: "old", scope: "global", source: REPO, from: "", to: first }], errors: [] });
+  assert.equal(fixture.treeCalls - before, 1, "one list of files serves both skills");
+  const record = JSON.parse(await readFile(join(same, ".opopencode-skill.json"), "utf8"));
+  assert.deepEqual([record.source, record.commit, record.files], [REPO, first, { "SKILL.md": sha(await readFile(join(same, "SKILL.md"), "utf8")) }]);
+  assert.equal(existsSync(join(old, ".opopencode-skill.json")), false);
+  assert.deepEqual((await skills.update({ names: ["old"], scope: "global" })).conflicts, ["old"]);
+  assert.equal(await readFile(join(old, "SKILL.md"), "utf8"), "older, or edited");
+  assert.deepEqual((await skills.update({ names: ["old"], scope: "global", force: true })).updated, ["old"]);
+  assert.match(await readFile(join(old, "SKILL.md"), "utf8"), /# old/);
+
+  // The same but for a file of the user's own is not the same.
+  await rm(join(same, ".opopencode-skill.json"));
+  await writeFile(join(same, "notes.md"), "mine");
+  assert.deepEqual((await skills.updates({ project: null })).updates.map((each) => each.name), ["same"]);
 });
 
 test("remove deletes an installed skill and refuses links", async (t) => {
@@ -493,7 +552,7 @@ test("URL branch refs carry through preview, install and updates", async (t) => 
   await assert.rejects(skills.preview({ entry: { ...first, ref: "missing" } }), /GitHub's owner\/repo has no missing\./);
 });
 
-test("bookkeeping stays out of sync and synced skills still travel between computers", async (t) => {
+test("a synced skill takes its record along, so that it can be updated on the other computer too", async (t) => {
   const { fixture, folder, config, skills, entry } = await setup();
   t.after(() => fixture.close());
   fixture.publish("demo", { "scripts/run.sh": "echo hi" }, { description: "A demo skill" });
@@ -517,12 +576,15 @@ test("bookkeeping stays out of sync and synced skills still travel between compu
   assert.deepEqual(report.skipped.map((each) => each.key), []);
   assert.equal(await readFile(join(other, "skills", "demo", "SKILL.md"), "utf8").then((text) => text.includes("# demo")), true);
   assert.equal(await readFile(join(other, "skills", "demo", "scripts", "run.sh"), "utf8"), "echo hi");
-  assert.equal(existsSync(join(other, "skills", "demo", ".opopencode-skill.json")), false);
+  const there = new Skills({ config: other, home: join(folder, "other-home"), roots: fixture.roots });
+  assert.deepEqual((await there.list({ project: null })).map((each) => [each.name, each.source, each.managed]), [["demo", REPO, true]]);
+  fixture.publish("demo", { "scripts/run.sh": "echo more" }, { commit: "e".repeat(40) });
+  assert.deepEqual((await there.update({ names: ["demo"], scope: "global" })).updated, ["demo"]);
   assert.equal(locateSkillFiles(REPO, fixture.tree, "demo")?.files.includes("SKILL.md"), true);
-  // The receiver's own bookkeeping survives the next sync.
-  await writeFile(join(other, "skills", "demo", ".opopencode-skill.json"), '{"local":true}');
+  // Updated there, it is up to date here as well.
   await boxes.b.sync.run({ name: "a", url: "http://a", token: "" });
-  assert.equal(await readFile(join(other, "skills", "demo", ".opopencode-skill.json"), "utf8"), '{"local":true}');
+  assert.equal(await readFile(join(config, "skills", "demo", "scripts", "run.sh"), "utf8"), "echo more");
+  assert.deepEqual((await skills.update({ names: ["demo"], scope: "global" })).unchanged, ["demo"]);
 });
 
 const skillFile = async (folder: string, name: string, description: string, extra = "") => {

@@ -95,11 +95,18 @@ const seenOf = (prompt: Json[]): Seen => {
   const texts = entriesOf(prompt).filter((entry) => entry.role === "user").map(markOf);
   return { count: texts.length, hash: fingerprint(texts) };
 };
+/** A long history loses its middle: it begins with what the chat is about, or with OpenCode's summary of all before it. */
+const told = (entries: string[], whole: boolean): string => {
+  const all = entries.join("\n\n");
+  if (whole || all.length <= 100_000) return all;
+  return `${entries[0]!.slice(0, 40_000)}\n\n[part of the conversation left out]\n\n${all.slice(-60_000)}`;
+};
+
 /**
  * What the agent hasn't been told yet. Null when OpenCode's history is no longer the one it knows (the user rewound the
- * chat, or OpenCode compacted it), which takes a new agent session.
+ * chat, or OpenCode compacted it), which takes a new agent session. `whole`: a summary has to be of everything.
  */
-export function unseen(prompt: Json[], seen: Seen): { before: string; parts: Json[] } | null {
+export function unseen(prompt: Json[], seen: Seen, whole = false): { before: string; parts: Json[] } | null {
   const entries = entriesOf(prompt);
   const users = entries.flatMap((entry, index) => (entry.role === "user" ? [{ index, text: markOf(entry) }] : []));
   if (users.length < seen.count || fingerprint(users.slice(0, seen.count).map((user) => user.text)) !== seen.hash) return null;
@@ -109,7 +116,7 @@ export function unseen(prompt: Json[], seen: Seen): { before: string; parts: Jso
   // What follows the last answer is the request. An answer among the news came from another model, so it is told as history.
   const answered = rest.findLastIndex((entry) => entry.role === "assistant" && entry.text !== "");
   return {
-    before: rest.slice(0, answered + 1).filter((entry) => entry.text !== "").map((entry) => `${entry.role}: ${entry.text}`).join("\n\n").slice(-60_000),
+    before: told(rest.slice(0, answered + 1).filter((entry) => entry.text !== "").map((entry) => `${entry.role}: ${entry.text}`), whole),
     parts: rest.slice(answered + 1).filter((entry) => entry.role === "user").map((entry) => entry.part),
   };
 }
@@ -407,7 +414,7 @@ class Chat {
           if (this.cancelled) await this.settled();
           if (this.agent !== null && this.prompts === 0 && await this.host.locked(this.sessionID) !== this.lock) this.stop();
           if (this.agent === null || this.agent.closed) await this.start();
-          let news = unseen(options.prompt, this.seen);
+          let news = unseen(options.prompt, this.seen, this.single);
           // A message of the user's that came with the news of finished work still has to be sent.
           const own = this.waking && news !== null && news.parts.every((part) => textOf([part]).startsWith(`[${this.kind.name} went on by itself`));
           this.waking = false;

@@ -197,13 +197,18 @@ function setup(ctx, parts) {
 	const computerOf = (server) => computers().get(server) || (server && server.startsWith(`${ID}:`) ? server.slice(ID.length + 1) : null);
 	ctx.AddSlot({
 		id: "computer", at: "session.header",
-		render: (view, { sessionId }) => {
+		render: (view, { sessionId, compact }) => {
 			// The header isn't told which server its session is on.
 			const tab = Tabs.List().find((each) => each.sessionId === sessionId);
 			const name = computerOf(tab && tab.server);
-			return name ? ui.row({ enter: "fade", exit: "fade", gap: 6, align: "center", px: 8, h: 24, radius: 6, fill: "surface-2" }, [
-				ui.icon("server", { size: 14, color: "text-weak" }), ui.text(`Runs on ${name}`, { size: 12, color: "text-weak", truncate: true }),
-			]) : null;
+			if (!name) return null;
+			const health = Servers.Health(tab.server);
+			const off = health && !health.healthy && !health.checking;
+			// Without a box around it: in a filled one it looked like a button that is off.
+			return ui.row({ enter: "fade", exit: "fade", gap: 6, align: "center", px: 6, h: 24, shrink: true, minW: 0, maxW: 200, label: `Runs on ${name}`, help: off ? `This session runs on ${name}, which doesn't answer now` : `This session runs on ${name}` }, [
+				ui.serverIndicator(health ? { health } : {}),
+				compact ? null : ui.text(name, { size: 12, weight: "medium", color: "text-chrome", truncate: true }),
+			]);
 		},
 	});
 	events(`rpc.${ID}.open`).Connect((event) => {

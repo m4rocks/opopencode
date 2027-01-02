@@ -51,10 +51,10 @@ function userCache(): string[] {
 }
 
 /** The last rule that matches decides. */
-export function rules({ project, repository, gitDir, scratch, state, kept, secret }: Rules, home = homedir()): string {
+export function rules({ project, worktrees, repository, gitDir, scratch, state, kept, secret }: Rules, home = homedir()): string {
   // A keychain item is replaced by the program that renews a sign-in, through a file of the same start.
   const keychains = state.length === 0 ? [] : [join(home, "Library", "Keychains", "login.keychain-db"), join(home, "Library", "Keychains", ".fl")].map((path) => `(prefix ${quoted(path)})`);
-  const open = [project, ...(repository ? [repository] : []), scratch, ...state, ...CACHES.map((path) => join(home, path)), ...userCache()].map(real);
+  const open = [project, ...worktrees, ...(repository ? [repository] : []), scratch, ...state, ...CACHES.map((path) => join(home, path)), ...userCache()].map(real);
   // A folder above a protected path must not be renamed away from its rule.
   const pinned = new Set([...open, ...(gitDir ? [gitDir] : [])]);
   for (const path of [...kept, ...secret]) {

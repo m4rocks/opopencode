@@ -106,7 +106,8 @@ export function closeSessionTool(ctx: Json, computers: Computers): Tool {
       const did = closed ? "Closed" : "Reopened";
       if (input.computer) {
         const computer = await computers.named(input.computer);
-        await assert(ctx, call, "opopencode_computer", [computer.name], { message: `${closed ? "Close" : "Reopen"} session ${input.session}` });
+        // Not `opopencode_computer`, which is for work there and asks under the project lock.
+        await assert(ctx, call, closed ? "opopencode_close_session" : "opopencode_reopen_session", [`${computer.name}/${input.session}`], { message: `${closed ? "Close" : "Reopen"} session ${input.session} on ${computer.name}` });
         return { content: `${did} “${await closeThere(computer, input.session, closed)}” on ${computer.name}.` };
       }
       const { title } = await session(input.session);

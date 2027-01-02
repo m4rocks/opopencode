@@ -19,6 +19,8 @@ export interface Report { received: Applied; sent: Applied; skipped: Skipped[] }
 type Content = Json;
 type Ask = (computer: Computer, method: string, input?: Json, timeout?: number) => Promise<Json>;
 
+/** The file in a skill's folder that says where it is from and what was installed. Without it a skill can't be updated. */
+export const META = ".opopencode-skill.json";
 const MAX_FILE = 1024 * 1024;
 const MAX_ITEM = 4 * MAX_FILE;
 const MAX_ENTRIES = 300;
@@ -216,8 +218,10 @@ const safeName = (name: string) => name.length <= 200 && !/^\.{1,2}$|[\\/:*?"<>|
 const safePath = (path: string) => path.length <= 400 && path.split("/").every(safeName);
 const PRIVATE_FILE = /^(\.env.*|.*\.(pem|key|p12|pfx)|credentials?(\..*)?|auth\.json|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa).*|\.ds_store|thumbs\.db|\.opopencode-.*)$/i;
 const PRIVATE_FOLDER = /^(\.git|node_modules|__pycache__|\.venv)$/i;
-const isPrivate = (path: string) => { const names = path.split("/"); return PRIVATE_FILE.test(names.pop()!) || names.some((name) => PRIVATE_FOLDER.test(name)); };
-const FILE_KEY = /^(AGENTS\.md|(agents?|commands?)\/.+\.md|skills\/[^/]+\.md)$/;
+/** Where a skill is from, which its updates need. An item of its own: an older OPopencode leaves out a key it doesn't know, but would refuse a skill with this file in it. */
+const RECORD = /^skills\/[^/]+\/\.opopencode-skill\.json$/;
+const isPrivate = (path: string) => { if (RECORD.test(path)) return false; const names = path.split("/"); return PRIVATE_FILE.test(names.pop()!) || names.some((name) => PRIVATE_FOLDER.test(name)); };
+const FILE_KEY = /^(AGENTS\.md|(agents?|commands?)\/.+\.md|skills\/[^/]+\.md|skills\/[^/]+\/\.opopencode-skill\.json)$/;
 
 export function validKey(key: string): boolean {
   const [, kind, name] = /^(skill|file|config)\/([\s\S]+)$/.exec(key) ?? [];
@@ -424,7 +428,7 @@ export class Sync {
     const sent = answers.reduce((all, each) => ({ changed: [...all.changed, ...each.changed], deleted: [...all.deleted, ...each.deleted], kept: [...all.kept, ...each.kept], skipped: [...all.skipped, ...each.skipped], missing: [...new Set([...all.missing, ...each.missing])] }), NONE);
     // One line per thing, whichever side it stayed on.
     const stayed = new Map<string, Skipped>();
-    const note = (list: Skipped[], where: string) => { for (const { key, why } of list) if (!stayed.has(key)) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` }); };
+    const note = (list: Skipped[], where: string) => { for (const { key, why } of list) if (!stayed.has(key) && !(RECORD.test(key.slice(5)) && stayed.has(`skill/${key.split("/")[2]}`))) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` }); };
     note(now.skipped, "");
     note(theirs.skipped, `on ${computer.name}`);
     note(received.skipped, "");
@@ -509,8 +513,13 @@ export class Sync {
       const key = `skill/${entry.name}`;
       if (entry.isFile()) { await this.addFile(scan, `skills/${entry.name}`); continue; }
       if (!validKey(key)) continue;
-      if (entry.isSymbolicLink()) { scan.skipped.set(key, "it is a link"); continue; }
+      const record = `skills/${entry.name}/${META}`;
+      if (entry.isSymbolicLink()) { for (const each of [key, `file/${record}`]) scan.skipped.set(each, "it is a link"); continue; }
       await this.addSkill(scan, entry.name);
+      // Without its files it would say the wrong thing about those on the other computer, or take the name there.
+      const why = scan.skipped.get(key);
+      if (why === undefined) await this.addFile(scan, record);
+      else scan.skipped.set(`file/${record}`, why);
     }
 
     await this.scanConfig(scan, saved);
@@ -658,6 +667,8 @@ export class Sync {
     for (const path of await this.files(place)) {
       if (wanted.has(path) || isPrivate(path.slice(place.length + 1) || path)) continue;
       await rm(join(this.config, path));
+      // The record can be the last thing in its skill's folder, and a folder left there would keep the name taken.
+      if (RECORD.test(path)) await rmdir(join(this.config, dirname(path))).catch(() => {});
       for (let folder = dirname(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname(folder)) if (!(await rmdir(join(this.config, folder)).then(() => true, () => false))) break;
     }
     for (const [name, bytes] of Object.entries(files)) await writeAtomic(join(this.config, at(name)), bytes);

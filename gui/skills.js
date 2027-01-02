@@ -103,6 +103,22 @@ function setup(ctx, { ui, home, callHome, attempt, task, changed, events }) {
 		});
 	}
 
+	/** Takes the place of a skill whose source isn't known. From then on it can be updated. */
+	async function runReplace(entry, mine, dir) {
+		const ok = await Dialog.ConfirmAsync({
+			title: `Replace skill “${mine.name}”?`,
+			body: `Yours was added without its source, so it can't be updated. This puts the one from ${entry.source} in its place. Changes you made to yours are lost.`,
+			confirmLabel: "Replace",
+			destructive: true,
+		});
+		if (!ok) return;
+		await busyWith(installKey(mine.scope, entry), async () => {
+			await callHome("skills.install", { entry, scope: mine.scope, project: mine.scope === "project" ? dir : null, replace: true });
+			state.updates = state.updates.filter((each) => each.scope !== mine.scope || each.name !== mine.name);
+			await loadInstalledFor(dir);
+		});
+	}
+
 	async function runInstallRepo(repo, dir) {
 		await busyWith(`repo:${repo}`, async () => {
 			await callHome("skills.installRepo", { source: repo, scope: "global" });
@@ -117,7 +133,7 @@ function setup(ctx, { ui, home, callHome, attempt, task, changed, events }) {
 			if (result.conflicts && result.conflicts.length > 0) {
 				const ok = await Dialog.ConfirmAsync({
 					title: "Replace local changes?",
-					body: `These skills have local edits that an update would overwrite: ${result.conflicts.join(", ")}.`,
+					body: `These differ from what was installed, or it isn't known what was: ${result.conflicts.join(", ")}. Changes you made to them are lost.`,
 					confirmLabel: "Replace",
 					destructive: true,
 				});
@@ -142,6 +158,8 @@ function setup(ctx, { ui, home, callHome, attempt, task, changed, events }) {
 		const result = await callHome("skills.updates", { project: dir || null });
 		state.updates = result.updates || [];
 		changed.Fire();
+		// Looking can find out where a skill is from.
+		await loadInstalledFor(dir).catch(() => {});
 	}
 
 	async function runRemove(name, scope, dir) {
@@ -183,9 +201,14 @@ function setup(ctx, { ui, home, callHome, attempt, task, changed, events }) {
 	/** Where an installed skill is from, when that isn't simply the user's own skills. */
 	const originOf = (skill, dir) => (skill.from === "OpenCode" ? "Built into OpenCode" : skill.from ? `From ${skill.from}` : skill.scope === "project" ? `Only in ${baseName(dir)}` : "");
 
+	const mineLike = (entry) => (state.installed || []).find((skill) => skill.own && (skill.name === entry.name || skill.name === entry.skillId));
+	/** The folder it is installed in, as the server names it. */
+	const folderOf = (entry) => (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(entry.name) ? entry.name : entry.skillId);
+	/** The user's skill by that name, when nothing says where it came from. */
+	const unsourced = (entry) => { const mine = mineLike(entry); return mine && !mine.source && mine.name === folderOf(entry) ? mine : undefined; };
 	/** "Installed", or "Name taken" when one of the user's skills already has the name and came from somewhere else. */
 	function standing(entry) {
-		const mine = (state.installed || []).find((skill) => skill.own && (skill.name === entry.name || skill.name === entry.skillId));
+		const mine = mineLike(entry);
 		if (!mine) return "";
 		return !mine.source || mine.source.toLowerCase() === entry.source.toLowerCase() ? "Installed" : "Name taken";
 	}
@@ -243,10 +266,11 @@ function setup(ctx, { ui, home, callHome, attempt, task, changed, events }) {
 
 	function foundRow(view, entry, dir) {
 		const has = standing(entry);
+		const old = unsourced(entry);
 		return skillRow(view, {
 			key: `found-${entry.source}/${entry.skillId}`, name: entry.name,
 			text: entry.installs > 0 ? `${entry.source} · ${installs(entry.installs)}` : entry.source, tag: entry.isOfficial ? "Official" : "",
-			controls: [has ? weak(has) : button(view, "Install", installKey("global", entry), () => runInstall(entry, "global", dir))],
+			controls: [old ? button(view, "Replace", installKey(old.scope, entry), () => runReplace(entry, old, dir)) : has ? weak(has) : button(view, "Install", installKey("global", entry), () => runInstall(entry, "global", dir))],
 			onPress: () => open({ entry }),
 		});
 	}
