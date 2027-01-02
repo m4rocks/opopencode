@@ -5,26 +5,38 @@ import { inWords, type Limits } from "./limits.ts";
 import { runShell } from "./run.ts";
 
 type Json = any;
-const object = (properties: Json, required: string[] = Object.keys(properties)) => ({ type: "object", properties, required, additionalProperties: false });
-const text = (description: string) => ({ type: "string", description });
+export const object = (properties: Json, required: string[] = Object.keys(properties)) => ({ type: "object", properties, required, additionalProperties: false });
+export const text = (description: string) => ({ type: "string", description });
 
 export interface Waiting { id: string; sessionID: string; title: string; command: string; answer: (secret: string | null) => void }
 /** Passwords are typed in the desktop window. The window asks here for what is waiting, and answers over RPC. */
 export const waiting: Map<string, Waiting> = ((globalThis as Json).__opopencode_secrets ??= new Map());
 
-const assert = (ctx: Json, call: Json, action: string, resources: string[], metadata: Json = {}) =>
-  ctx.permission.assert({ sessionID: call.sessionID, agent: call.agent, action, resources, metadata, source: { type: "tool", messageID: call.messageID, id: call.id } });
+/** What holds a session's command to its project, or null. */
+export type Held = (sessionID: string) => Promise<{ shell: string; env: Record<string, string> } | null>;
 
-export async function addTools(ctx: Json, computers: Computers, limits: () => Promise<Limits[]>) {
+/** `call.metadata`: how an agent with a loop of its own wants its calls treated, see `lend` in acp.ts. `opopencode`: gone when the user presses Stop. */
+export const assert = (ctx: Json, call: Json, action: string, resources: string[], metadata: Json = {}) =>
+  ctx.permission.assert({ sessionID: call.sessionID, agent: call.agent, action, resources, metadata: { opopencode: true, ...metadata, ...call.metadata }, source: { type: "tool", messageID: call.messageID, id: call.id } });
+
+/** A tool for agents, as OpenCode's `ctx.tool` takes it. `call` names the session, agent, message and call it came from. */
+export interface Tool { name: string; description: string; input: Json; execute(input: Json, call: Json): Promise<{ content: string }> }
+
+export function baseTools(ctx: Json, computers: Computers, limits: () => Promise<Limits[]>, held: Held = async () => null): Tool[] {
   const cwd: string = ctx.location.directory;
-  const tools: Json[] = [
+  // A session locked to its project runs these commands through the same write block as the shell tool.
+  const shell = async (command: string, sessionID: string, options: Parameters<typeof runShell>[1] = {}) => {
+    const lock = await held(sessionID);
+    return runShell(command, { ...options, cwd, ...(lock ? { shell: lock.shell, env: { ...(options.env ?? process.env), ...lock.env } } : {}) });
+  };
+  return [
     {
       name: "run_check",
       description: "Run a test, lint or build command. Passing checks return one line; failing ones return only the lines about what failed. Prefer it over the shell tool for checks.",
       input: object({ command: text("The shell command to run in the project folder"), timeout_seconds: { type: "number", description: "Default 300" } }, ["command"]),
       async execute(input: Json, call: Json) {
         await assert(ctx, call, "shell", [input.command], { command: input.command });
-        const ran = await runShell(input.command, { cwd, timeout: Math.min(input.timeout_seconds ?? 300, 1800) * 1000, signal: call.signal });
+        const ran = await shell(input.command, call.sessionID, { timeout: Math.min(input.timeout_seconds ?? 300, 1800) * 1000, signal: call.signal });
         const output = [ran.stdout, ran.stderr].filter(Boolean).join("\n");
         if (ran.timedOut) return { content: `Timed out.\n${distill(output)}` };
         return { content: ran.code === 0 ? `Passed (${output.split("\n").length} lines of output left out)` : `Failed with exit code ${ran.code}\n\n${distill(output)}` };
@@ -44,7 +56,7 @@ export async function addTools(ctx: Json, computers: Computers, limits: () => Pr
           for (const announce of announcers) announce({ id: call.id, sessionID: call.sessionID, title: input.reason, command: input.command });
         });
         if (!secret) return { content: "The user didn't enter it. The command did not run." };
-        const ran = await runShell(input.command, { cwd, env: { ...process.env, SECRET_INPUT: secret }, timeout: 300_000, signal: call.signal });
+        const ran = await shell(input.command, call.sessionID, { env: { ...process.env, SECRET_INPUT: secret }, timeout: 300_000, signal: call.signal });
         return { content: `Exit code ${ran.code}\n${distill([ran.stdout, ran.stderr].join("\n").replaceAll(secret, "[hidden]"))}` };
       },
     },
@@ -63,7 +75,7 @@ export async function addTools(ctx: Json, computers: Computers, limits: () => Pr
     },
     {
       name: "usage_limits",
-      description: "How much of the user's ChatGPT, Antigravity and Vibe plans is used, whether spending is ahead of pace, and when each limit resets.",
+      description: "How much of the user's OpenAI, Antigravity and Vibe plans is used, whether spending is ahead of pace, and when each limit resets.",
       input: object({}),
       async execute() {
         return { content: (await limits()).map((each) => `${each.name}: ${each.error ?? each.windows.map((window) => inWords(window)).join("; ")}`).join("\n") };
@@ -97,8 +109,10 @@ export async function addTools(ctx: Json, computers: Computers, limits: () => Pr
       },
     },
   ];
-  await ctx.tool.transform((editor: Json) => { for (const tool of tools) editor.add({ ...tool, options: { codemode: false } }); });
 }
+
+export const addTools = (ctx: Json, tools: Tool[]) =>
+  ctx.tool.transform((editor: Json) => { for (const tool of tools) editor.add({ ...tool, options: { codemode: false } }); });
 
 /** Questions whose agents went on working, until the answer is sent to them. */
 export const asked: Map<string, { question: string; ctx: Json }> = ((globalThis as Json).__opopencode_asked ??= new Map());

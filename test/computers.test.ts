@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { networkInterfaces } from "node:os";
 import { after, test } from "node:test";
@@ -21,7 +22,7 @@ async function computer(name: string) {
     const code = /^\/auth\/connect\/(.+)$/.exec(request.url!)?.[1];
     if (code !== undefined) return codes.delete(code) ? say(200, { token: `token-${name}` }) : say(401, {});
     if (request.headers.authorization !== `Basic ${Buffer.from(`opencode:token-${name}`).toString("base64")}`) return say(401, {});
-    if (request.url === "/api/info") return say(200, { hostname: name });
+    if (request.url === "/api/info") return say(200, { hostname: name, urls: ["http://127.0.0.1:9", "http://192.168.1.5:9", "http://100.120.0.1:9", `https://${name}.tunnel.example`] });
     const method = /^\/api\/rpc\/opopencode\/computers\.(back|forget)$/.exec(request.url!)?.[1];
     const { input } = JSON.parse(body);
     const done = await (method === "back" ? computers.back(input) : computers.forget(input.name)).then(() => ({ value: {} }), (error) => ({ error: error.message }));
@@ -65,4 +66,27 @@ test("a computer that can't be reached stays linked one way, and says why", asyn
 
 test("Tailscale's address goes first, and this computer's own never", () => {
   assert.deepEqual(reachable(["http://127.0.0.1:1", "http://192.168.1.5:1", "http://[::1]:1", "http://100.101.5.6:1", "http://100.200.1.1:1"]), ["http://100.101.5.6:1", "http://192.168.1.5:1", "http://100.200.1.1:1"]);
+});
+
+test("two links, or a link and a forget, at once lose neither", async () => {
+  const [here, one, two, three] = [await computer("here"), await computer("one"), await computer("two"), await computer("three")];
+  await Promise.all([one, two].map((there) => here.computers.link(`${there.url}/auth/connect/${there.pair()}`)));
+  assert.deepEqual((await here.computers.list()).map((each) => each.name).sort(), ["one", "two"]);
+  await Promise.all([here.computers.forget("one"), here.computers.link(`${three.url}/auth/connect/${three.pair()}`)]);
+  assert.deepEqual((await here.computers.list()).map((each) => each.name).sort(), ["three", "two"]);
+});
+
+test("a linked computer is known by its tunnel too, also while it is off, but not by a home network's address", async () => {
+  const module: Json = {};
+  new Function("module", readFileSync(new URL("../gui/tabs.js", import.meta.url), "utf8"))(module);
+  const { linked } = module.exports;
+  const [here, there] = [await computer("here"), await computer("there")];
+  await here.computers.link(`${there.url}/auth/connect/${there.pair()}`);
+  const [known] = await here.computers.known();
+  assert.deepEqual(known!.urls, ["http://100.120.0.1:9", "https://there.tunnel.example"]);
+  const servers = (key: string) => [...linked([{ key: "local", isLocal: true }, { key, name: "mine" }], [known], "opopencode")];
+  assert.deepEqual(servers("https://there.tunnel.example/"), [["https://there.tunnel.example", "there"]].map(([key, name]) => [`${key}/`, name]));
+  assert.deepEqual(servers("http://192.168.1.5:9"), []);
+  closers.pop()!();
+  assert.deepEqual((await here.computers.known())[0]!.urls, known!.urls);
 });

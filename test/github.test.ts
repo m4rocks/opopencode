@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { github, repoOf } from "../src/github.ts";
-import { checksOf, conversation, mergeOf, parseDiff } from "../web/logic.ts";
+import {
+  agentPrompt, canCreateIssue, canCreatePr, canDraft, canEdit, canReply, canResolve, canReviewers, canTriage,
+  canUpdateBranch, canWrite, checksOf, commentSpan, conversation, initials, mayComment, mergeOf, parseDiff, reviewerChange, searchOf, tally,
+} from "../web/logic.ts";
 
 const HEAD = "a".repeat(40);
 
@@ -138,6 +141,255 @@ test("checks fall into groups, and an unknown end counts as failed", () => {
   assert.deepEqual(results.map(({ result }) => result), ["passed", "skipped", "failed", "running", "failed", "running"]);
 });
 
+test("choices come from the repository's real labels, people and branches", async () => {
+  const { api, calls } = stub((args) => {
+    if (args[0] === "repo") return { nameWithOwner: "o/r", url: "https://github.com/o/r" };
+    if (args[0] === "api") {
+      return { data: { viewer: { login: "me" }, repository: {
+        id: "R_1", url: "https://github.com/o/r", isPrivate: false, hasIssuesEnabled: true, viewerPermission: "WRITE",
+        defaultBranchRef: { name: "main" }, labels: { nodes: [{ name: "bug", color: "ff0000" }] },
+        assignableUsers: { nodes: [{ login: "ann" }, { login: "bob" }] }, refs: { nodes: [{ name: "main" }, { name: "feat" }] },
+      } } };
+    }
+    return [];
+  });
+  const choices = await api.choices("pr");
+  assert.equal(calls[0]!.args.join(" "), "repo view --json nameWithOwner,url");
+  assert.deepEqual(calls[1]!.args, ["api", "graphql", "--hostname", "github.com", "--input", "-"]);
+  assert.deepEqual(JSON.parse(calls[1]!.input!).variables, { owner: "o", name: "r" });
+  assert.match(JSON.parse(calls[1]!.input!).query, /assignableUsers/);
+  assert.equal(choices.viewer, "me");
+  assert.deepEqual({ ...choices.repo, id: undefined }, { host: "github.com", owner: "o", name: "r", id: undefined, url: "https://github.com/o/r", isPrivate: false, hasIssuesEnabled: true, viewerPermission: "WRITE", defaultBranch: "main" });
+  assert.deepEqual(choices.labels, [{ name: "bug", color: "ff0000" }]);
+  assert.deepEqual(choices.people, [{ login: "ann" }, { login: "bob" }]);
+  assert.deepEqual(choices.branches, ["main", "feat"]);
+  await assert.rejects(api.choices("team" as any), /Unknown kind/);
+});
+
+test("an item carries what the viewer may do and who is assigned or asked to review", async () => {
+  const replies = { id: "T1", isResolved: false, isOutdated: false, viewerCanResolve: true, viewerCanUnresolve: false, viewerCanReply: true, path: "a.ts", line: 2, comments: { totalCount: 0, nodes: [] } };
+  const { api, calls } = stub((args) => args[0] === "pr" ? { ...url, number: 7 } : { data: {
+    viewer: { login: "me" }, repository: { viewerPermission: "WRITE", isPrivate: false, hasIssuesEnabled: true, item: {
+      id: "PR_1", locked: false, viewerCanUpdate: true, viewerCanUpdateBranch: true, viewerCanClose: true, viewerCanReopen: false,
+      assignees: { nodes: [{ login: "ann" }] }, reviewRequests: { nodes: [{ requestedReviewer: { login: "bob" } }, { requestedReviewer: { name: "team" } }] },
+      reviewThreads: { totalCount: 1, nodes: [replies] },
+    } },
+  } });
+  const item = await api.item("pr", 7);
+  const query = JSON.parse(calls[1]!.input!).query;
+  for (const field of ["viewerCanUpdate", "viewerCanUpdateBranch", "viewerCanReply", "viewerCanResolve", "viewerCanUnresolve", "assignees", "reviewRequests", "hasIssuesEnabled", "isPrivate"]) assert.ok(query.includes(field), field);
+  assert.equal(item.viewer, "me");
+  assert.equal(item.id, "PR_1");
+  assert.equal(item.viewerCanUpdate, true);
+  assert.deepEqual(item.assignees, [{ login: "ann" }]);
+  assert.deepEqual(item.requested, ["bob", "team"]);
+  assert.deepEqual(item.threads, [replies]);
+});
+
+test("replying to and resolving review threads sends GraphQL variables on stdin", async () => {
+  const { api, calls } = stub((args) => args[0] === "pr" ? url : { data: { addPullRequestReviewThreadReply: { comment: { id: "c" } } } });
+  await api.act("pr", 7, { do: "reply", thread: "PRRT_1", body: "Looks `good` -- to me" });
+  assert.equal(calls.at(-1)!.args.join(" "), "api graphql --hostname github.com --input -");
+  assert.ok(!calls.at(-1)!.args.some((arg) => arg.includes("Looks")));
+  const reply = JSON.parse(calls.at(-1)!.input!);
+  assert.match(reply.query, /addPullRequestReviewThreadReply/);
+  assert.deepEqual(reply.variables, { thread: "PRRT_1", body: "Looks `good` -- to me" });
+  await api.act("pr", 7, { do: "resolve", thread: "PRRT_1", on: true });
+  let resolve = JSON.parse(calls.at(-1)!.input!);
+  assert.match(resolve.query, /resolveReviewThread\(input:\{threadId:\$thread\}\)/);
+  assert.deepEqual(resolve.variables, { thread: "PRRT_1" });
+  await api.act("pr", 7, { do: "resolve", thread: "PRRT_1", on: false });
+  resolve = JSON.parse(calls.at(-1)!.input!);
+  assert.match(resolve.query, /unresolveReviewThread/);
+  const before = calls.length;
+  await assert.rejects(api.act("pr", 7, { do: "reply", thread: "T", body: " " }), /Write a reply first/);
+  await assert.rejects(api.act("pr", 7, { do: "reply", thread: " ", body: "hi" }), /review thread/);
+  await assert.rejects(api.act("pr", 7, { do: "resolve", thread: "T", on: "yes" as any }), /Say whether/);
+  await assert.rejects(api.act("issue", 7, { do: "reply", thread: "T", body: "hi" }), /Only a pull request/);
+  assert.equal(calls.length, before, "nothing refused reaches gh");
+});
+
+test("line comments cover one line or a range and pin to the commit shown", async () => {
+  const { api, calls } = stub((args) => args[0] === "pr" ? url : {});
+  assert.equal(await api.act("pr", 7, { do: "line", path: "src/a.ts", line: 12, side: "RIGHT", body: "+ fix", head: HEAD }), "Commented on line 12");
+  assert.equal(calls.at(-1)!.args.join(" "), "api --hostname github.com --method POST repos/o/r/pulls/7/comments --input -");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { path: "src/a.ts", line: 12, side: "RIGHT", body: "+ fix", commit_id: HEAD });
+  assert.equal(await api.act("pr", 7, { do: "line", path: "a.sql", line: 9, startLine: 4, startSide: "LEFT", side: "LEFT", body: "old", head: HEAD }), "Commented on lines 4–9");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { path: "a.sql", line: 9, side: "LEFT", body: "old", commit_id: HEAD, start_line: 4, start_side: "LEFT" });
+  await api.act("pr", 7, { do: "line", path: "a.ts", line: 3, body: "default side", head: HEAD });
+  assert.equal(JSON.parse(calls.at(-1)!.input!).side, "RIGHT");
+  await api.act("pr", 7, { do: "line", path: "a.ts", line: 3, startLine: 3, body: "single", head: HEAD });
+  assert.ok(!("start_line" in JSON.parse(calls.at(-1)!.input!)));
+  const before = calls.length;
+  await assert.rejects(api.act("pr", 7, { do: "line", path: "", line: 1, body: "x", head: HEAD }), /Which file/);
+  await assert.rejects(api.act("pr", 7, { do: "line", path: "a", line: 0, body: "x", head: HEAD }), /line number/);
+  await assert.rejects(api.act("pr", 7, { do: "line", path: "a", line: 1, body: " ", head: HEAD }), /Write a comment first/);
+  await assert.rejects(api.act("pr", 7, { do: "line", path: "a", line: 1, body: "x", head: "abc" }), /commit/);
+  await assert.rejects(api.act("pr", 7, { do: "line", path: "a", line: 2, startLine: 5, body: "x", head: HEAD }), /start before it ends/);
+  await assert.rejects(api.act("pr", 7, { do: "line", path: "a", line: 1, side: "MIDDLE" as any, body: "x", head: HEAD }), /Unknown side/);
+  await assert.rejects(api.act("issue", 7, { do: "line", path: "a", line: 1, body: "x", head: HEAD }), /Only a pull request/);
+  assert.equal(calls.length, before);
+});
+
+test("labels, assignees, reviewers and edits go as JSON on stdin", async () => {
+  const { api, calls } = stub((args) => args[0] === "pr" || args[0] === "issue" ? url : {});
+  await api.act("issue", 3, { do: "labels", names: [" bug ", "help wanted", "bug"] });
+  assert.equal(calls.at(-1)!.args.join(" "), "api --hostname github.com --method PATCH repos/o/r/issues/3 --input -");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { labels: ["bug", "help wanted"] });
+  assert.ok(!calls.at(-1)!.args.some((arg) => arg.includes("help wanted")));
+  await api.act("pr", 7, { do: "labels", names: [] });
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { labels: [] });
+  await api.act("issue", 3, { do: "assignees", logins: ["ann", "bob", "ann"] });
+  assert.equal(calls.at(-1)!.args.join(" "), "api --hostname github.com --method PATCH repos/o/r/issues/3 --input -");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { assignees: ["ann", "bob"] });
+  await api.act("issue", 3, { do: "edit", title: " New title ", body: "New body" });
+  assert.equal(calls.at(-1)!.args.join(" "), "api --hostname github.com --method PATCH repos/o/r/issues/3 --input -");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { title: "New title", body: "New body" });
+  await api.act("issue", 3, { do: "edit", body: "" });
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { body: "" });
+  const before = calls.length;
+  await assert.rejects(api.act("issue", 3, { do: "edit", title: " " }), /Write a title first/);
+  await assert.rejects(api.act("issue", 3, { do: "edit" }), /Nothing to change/);
+  await assert.rejects(api.act("issue", 3, { do: "edit", body: 4 as any }), /body must be text/);
+  await assert.rejects(api.act("issue", 3, { do: "labels", names: "bug" as any }), /must be a list/);
+  await assert.rejects(api.act("issue", 3, { do: "labels", names: ["bug", ""] }), /must be a name/);
+  await assert.rejects(api.act("issue", 3, { do: "assignees", logins: Array.from({ length: 11 }, (_, index) => `u${index}`) }), /at most 10/);
+  assert.equal(calls.length, before, "nothing refused reaches gh");
+
+  await api.act("pr", 7, { do: "reviewers", add: ["ann"], remove: ["bob"] });
+  const remove = calls.at(-1)!.args;
+  assert.equal(remove.join(" "), "api --hostname github.com --method DELETE repos/o/r/pulls/7/requested_reviewers --input -");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { reviewers: ["bob"] });
+  const add = calls.at(-2)!.args;
+  assert.equal(add.join(" "), "api --hostname github.com --method POST repos/o/r/pulls/7/requested_reviewers --input -");
+  assert.deepEqual(JSON.parse(calls.at(-2)!.input!), { reviewers: ["ann"] });
+  await api.act("pr", 7, { do: "reviewers", add: ["cat"], remove: [] });
+  assert.equal(calls.length, 5 + before);
+  await assert.rejects(api.act("pr", 7, { do: "reviewers", add: [], remove: [] }), /Pick a reviewer/);
+  await assert.rejects(api.act("issue", 7, { do: "reviewers", add: ["ann"], remove: [] }), /Only a pull request/);
+});
+
+test("draft state and updating the branch from its base", async () => {
+  const { api, calls } = stub((args) => args[0] === "pr" ? url : { data: {} });
+  assert.equal(await api.act("pr", 7, { do: "draft", on: true, id: "PR_1" }), "Converted to draft");
+  let mutation = JSON.parse(calls.at(-1)!.input!);
+  assert.match(mutation.query, /convertPullRequestToDraft\(input:\{pullRequestId:\$id\}\)/);
+  assert.deepEqual(mutation.variables, { id: "PR_1" });
+  assert.equal(await api.act("pr", 7, { do: "draft", on: false, id: "PR_1" }), "Marked ready for review");
+  mutation = JSON.parse(calls.at(-1)!.input!);
+  assert.match(mutation.query, /markPullRequestReadyForReview/);
+  await assert.rejects(api.act("pr", 7, { do: "draft", on: "yes" as any, id: "PR_1" }), /Say whether/);
+  await assert.rejects(api.act("pr", 7, { do: "draft", on: true, id: "" }), /id is missing/);
+  await assert.rejects(api.act("issue", 7, { do: "draft", on: true, id: "I_1" }), /Only a pull request/);
+  assert.equal(await api.act("pr", 7, { do: "updateBranch", head: HEAD }), "Updating the branch");
+  assert.equal(calls.at(-1)!.args.join(" "), "api --hostname github.com --method PUT repos/o/r/pulls/7/update-branch --input -");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { expected_head_sha: HEAD });
+  await assert.rejects(api.act("pr", 7, { do: "updateBranch", head: "" }), /commit/);
+  await assert.rejects(api.act("issue", 7, { do: "updateBranch", head: HEAD }), /Only a pull request/);
+});
+
+test("creating an issue or a pull request from a branch", async () => {
+  const { api, calls } = stub((args) => {
+    if (args[0] === "repo") return { nameWithOwner: "o/r", url: "https://github.com/o/r" };
+    if (args[0] === "api") return args[5] === "repos/o/r/pulls" ? { number: 13 } : { number: 12 };
+    return {};
+  });
+  assert.equal(await api.act("issue", 0, { do: "create", title: " Bug ", body: "Details", labels: ["bug"], assignees: ["ann"] }), "Opened issue #12");
+  assert.equal(calls.at(-1)!.args.join(" "), "api --hostname github.com --method POST repos/o/r/issues --input -");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { title: "Bug", body: "Details", labels: ["bug"], assignees: ["ann"] });
+  assert.ok(!calls.at(-1)!.args.some((arg) => arg.includes("Details") || arg.includes("Bug")));
+  await api.act("issue", 0, { do: "create", title: "Plain", body: "" });
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { title: "Plain", body: "" });
+  assert.equal(await api.act("pr", 0, { do: "create", title: "Feature", body: "Notes", head: "feat/x", base: "main", draft: true }), "Opened pull request #13");
+  assert.equal(calls.at(-1)!.args.join(" "), "api --hostname github.com --method POST repos/o/r/pulls --input -");
+  assert.deepEqual(JSON.parse(calls.at(-1)!.input!), { title: "Feature", body: "Notes", head: "feat/x", base: "main", draft: true });
+  await api.act("pr", 0, { do: "create", title: "Feature", body: "", head: "feat/x", base: "main" });
+  assert.equal(JSON.parse(calls.at(-1)!.input!).draft, false);
+  const before = calls.length;
+  await assert.rejects(api.act("issue", 0, { do: "create", title: " ", body: "" }), /Write an issue title first/);
+  await assert.rejects(api.act("pr", 0, { do: "create", title: " ", body: "" }), /Write a pull request title first/);
+  await assert.rejects(api.act("pr", 0, { do: "create", title: "T", body: "", head: "", base: "main" }), /Choose a branch/);
+  await assert.rejects(api.act("pr", 0, { do: "create", title: "T", body: "", head: "main", base: "" }), /merge into/);
+  await assert.rejects(api.act("pr", 0, { do: "create", title: "T", body: "", head: "main", base: "main" }), /two different branches/);
+  await assert.rejects(api.act("issue", 0, { do: "create", title: "T", body: 4 as any }), /body must be text/);
+  assert.equal(calls.length, before);
+  const missing = stub((args) => args[0] === "repo" ? { nameWithOwner: "o/r", url: "https://github.com/o/r" } : {});
+  await assert.rejects(missing.api.act("issue", 0, { do: "create", title: "T", body: "" }), /didn't say which issue/);
+});
+
+test("comment bodies go on stdin, and missing gh, sign-out and refusals read plainly", async () => {
+  const { api, calls } = stub();
+  await api.comment("pr", 7, "Hello `world` --flag");
+  assert.deepEqual(calls.at(-1)!.args, ["pr", "comment", "7", "--body-file", "-"]);
+  assert.equal(calls.at(-1)!.input, "Hello `world` --flag");
+  await assert.rejects(stub(() => new Error("To get started with GitHub CLI, please run: gh auth login")).api.list("pr"), /isn't signed in.*gh auth login/);
+  await assert.rejects(stub(() => new Error("HTTP 403: Resource not accessible by integration")).api.act("pr", 7, { do: "close" }), /refused.*permission/);
+  await assert.rejects(stub(() => new Error("not a git repository")).api.list("pr"), /isn't a GitHub repository.*not a git repository/);
+  await assert.rejects(stub((args) => args[0] === "pr" ? url : { errors: [{ message: "HTTP 403: Must have write access" }] }).api.act("pr", 7, { do: "draft", on: true, id: "PR_1" }), /refused.*permission/);
+});
+
+test("a line range must stay on one side and in one hunk", () => {
+  const file = parseDiff(["diff --git a/a b/a", "--- a/a", "+++ b/a", "@@ -1,2 +1,2 @@", "-old", "+new", " same", "@@ -10,2 +10,2 @@", "-x", "+y"].join("\n"))[0]!;
+  assert.deepEqual(commentSpan(file.lines, 1, 1), { line: 1, side: "LEFT" });
+  assert.deepEqual(commentSpan(file.lines, 2, 3), { line: 2, side: "RIGHT", startLine: 1, startSide: "RIGHT" });
+  assert.deepEqual(commentSpan(file.lines, 3, 2), { line: 2, side: "RIGHT", startLine: 1, startSide: "RIGHT" });
+  assert.match((commentSpan(file.lines, 2, 1) as { error: string }).error, /same side/);
+  assert.match((commentSpan(file.lines, 1, 5) as { error: string }).error, /same block/);
+  assert.match((commentSpan(file.lines, 0, 0) as { error: string }).error, /header/);
+});
+
+test("reviewers are added and removed by the difference, and prompts say what to fix", () => {
+  assert.deepEqual(reviewerChange(["ann", "bob"], ["bob", "cat"]), { add: ["cat"], remove: ["ann"] });
+  assert.deepEqual(reviewerChange(["ann"], ["ann"]), { add: [], remove: [] });
+  const pr = { number: 7, title: "Fix it", url: "https://github.com/o/r/pull/7" };
+  for (const action of ["conflicts", "checks"] as const) {
+    const text = agentPrompt(pr, action);
+    assert.match(text, /pull request #7/);
+    assert.match(text, /https:\/\/github\.com\/o\/r\/pull\/7/);
+    assert.match(text, /gh pr checkout 7/);
+    assert.match(text, /Ask me before pushing/);
+  }
+  assert.match(agentPrompt(pr, "checks"), /gh pr checks 7/);
+  const thread = { path: "src/a.ts", line: 12, comments: { nodes: [{ author: { login: "ann" }, body: " Change this " }, { author: null, body: "  " }] } };
+  const comment = agentPrompt(pr, "review", thread);
+  assert.match(comment, /src\/a\.ts:12/);
+  assert.match(comment, /ann: Change this/);
+  assert.doesNotMatch(comment, /someone/);
+});
+
+test("what the viewer may not do is hidden", () => {
+  const read = { viewerPermission: "READ", isPrivate: false, hasIssuesEnabled: true };
+  const triage = { ...read, viewerPermission: "TRIAGE" };
+  const write = { ...read, viewerPermission: "WRITE" };
+  assert.deepEqual([canWrite(read), canTriage(read), canWrite(triage), canTriage(triage), canWrite(write)], [false, false, false, true, true]);
+  assert.deepEqual([canCreateIssue(read), canCreatePr(read), canCreateIssue(triage), canCreatePr(triage), canCreateIssue(write), canCreatePr(write)], [true, false, true, false, true, true]);
+  assert.equal(canCreateIssue({ ...write, isPrivate: true }), true);
+  assert.equal(canCreateIssue({ ...read, isPrivate: true }), false);
+  assert.equal(canCreateIssue({ ...write, hasIssuesEnabled: false }), false);
+  const pr = { kind: "pr", state: "OPEN", id: "PR_1", author: { login: "me" }, viewer: "me", repo: read, locked: false, headRefOid: HEAD };
+  assert.equal(mayComment(pr), true);
+  assert.equal(mayComment({ ...pr, locked: true }), false);
+  assert.equal(mayComment({ ...pr, locked: true, repo: write }), true);
+  assert.equal(canEdit(pr), false);
+  assert.equal(canEdit({ ...pr, viewerCanUpdate: true }), true);
+  assert.equal(canDraft(pr), true, "authors may mark their own draft ready");
+  assert.equal(canDraft({ ...pr, author: { login: "other" }, viewerCanUpdate: true }), false);
+  assert.equal(canDraft({ ...pr, author: { login: "other" }, repo: write }), true);
+  assert.equal(canDraft({ ...pr, state: "CLOSED" }), false);
+  assert.equal(canUpdateBranch(pr), false);
+  assert.equal(canUpdateBranch({ ...pr, viewerCanUpdateBranch: true }), true);
+  assert.equal(canUpdateBranch({ ...pr, viewerCanUpdateBranch: true, state: "MERGED" }), false);
+  assert.equal(canReviewers(pr), false);
+  assert.equal(canReviewers({ ...pr, repo: triage }), true);
+  assert.equal(canReviewers({ kind: "issue", state: "OPEN", repo: write }), false);
+  assert.equal(canReply({ viewerCanReply: true }), true);
+  assert.equal(canReply({ viewerCanReply: false }), false);
+  assert.equal(canResolve({ isResolved: false, viewerCanResolve: true, viewerCanUnresolve: false }), true);
+  assert.equal(canResolve({ isResolved: false, viewerCanResolve: false, viewerCanUnresolve: true }), false);
+  assert.equal(canResolve({ isResolved: true, viewerCanResolve: true, viewerCanUnresolve: true }), true);
+  assert.equal(canResolve({ isResolved: true, viewerCanResolve: true, viewerCanUnresolve: false }), false);
+});
+
 test("merging is offered only when GitHub would take it", () => {
   const repo = { viewerPermission: "WRITE", squashMergeAllowed: true, rebaseMergeAllowed: true, mergeCommitAllowed: false, autoMergeAllowed: true, viewerDefaultMergeMethod: "REBASE" };
   const pr = { kind: "pr", state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", baseRefName: "main", viewerCanEnableAutoMerge: true, repo };
@@ -151,4 +403,37 @@ test("merging is offered only when GitHub would take it", () => {
   assert.deepEqual(of({ mergeable: "UNKNOWN" }), [false, false]);
   assert.deepEqual(of({ repo: { ...repo, viewerPermission: "READ" }, viewerCanEnableAutoMerge: false }), [false, false]);
   assert.equal(mergeOf({ ...pr, state: "MERGED" }), null);
+});
+
+test("a list counts comments without carrying their words, and survives GitHub refusing the heavy fields", async () => {
+  const full = stub(() => [{ number: 1, comments: [{ body: "secret" }, { body: "words" }] }]);
+  assert.deepEqual(await full.api.list("pr"), [{ number: 1, commentCount: 2 }]);
+  assert.match(full.last(), /,comments,statusCheckRollup/);
+  await full.api.list("issue");
+  assert.match(full.last(), /,comments$/);
+  const narrow = stub((args) => args.some((arg) => arg.includes("statusCheckRollup")) ? new Error("HTTP 502") : [{ number: 1 }]);
+  assert.deepEqual(await narrow.api.list("pr"), [{ number: 1 }]);
+  assert.equal(narrow.calls.length, 2);
+  await assert.rejects(stub(() => new Error("not a git repository")).api.list("pr"), /not a git repository/);
+});
+
+test("an opened pull request asks for its commits", async () => {
+  const { api, calls } = stub((args) => args[0] === "api" ? { data: { repository: { item: {} } } } : { ...url, number: 7 });
+  await api.item("pr", 7);
+  assert.match(calls[0]!.args.at(-1)!, /,commits$/);
+});
+
+test("the filter pills become one search, and newest first adds nothing", () => {
+  const none = { search: " ", author: "", label: "", sort: "newest" as const };
+  assert.equal(searchOf(none), "");
+  assert.equal(searchOf({ search: "fix", author: "@me", label: 'needs "design"', sort: "comments" }), 'fix author:@me label:"needs design" sort:comments-desc');
+  assert.equal(searchOf({ ...none, sort: "updated" }), "sort:updated-desc");
+});
+
+test("checks together take the worst of them, and names give initials", () => {
+  const check = (result: "failed" | "running" | "passed" | "skipped") => ({ name: "x", group: "", result, word: "", url: "", seconds: null });
+  assert.equal(tally([]), null);
+  assert.deepEqual(tally([check("passed"), check("running"), check("failed"), check("passed")]), { result: "failed", text: "1 failed, 1 running, 2 passed" });
+  assert.equal(tally([check("skipped"), check("passed")])!.result, "passed");
+  assert.deepEqual(["ana-ruiz", "kim", "dependabot[bot]", ""].map(initials), ["AR", "K", "D", "?"]);
 });

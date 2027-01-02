@@ -10,11 +10,11 @@ export function run(program: string, args: string[], options: { cwd?: string; in
 }
 
 /** Runs one shell command line, as the user's agent would: bash where there is one on POSIX, cmd on Windows. */
-export function runShell(command: string, options: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal } = {}): Promise<Ran> {
-  return start(command, [], options, true);
+export function runShell(command: string, options: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal; shell?: string | undefined } = {}): Promise<Ran> {
+  return start(command, [], options, options.shell ?? true);
 }
 
-function start(program: string, args: string[], options: { cwd?: string; input?: string; env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal }, shell: boolean): Promise<Ran> {
+function start(program: string, args: string[], options: { cwd?: string; input?: string; env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal }, shell: boolean | string): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, { cwd: options.cwd, env: options.env ?? process.env, shell, windowsHide: true, stdio: "pipe" });
     let stdout = "";

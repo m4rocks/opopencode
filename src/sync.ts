@@ -13,7 +13,7 @@ interface Left { path: string[]; whole: boolean }
 export interface State { id: string; met: string[]; items: Record<string, Item>; skipped: Skipped[] }
 export interface Skipped { key: string; why: string }
 export interface Applied { changed: string[]; deleted: string[]; kept: string[]; skipped: Skipped[]; /** Config fields the other computer kept back and this one lacks, such as an MCP server's token. */ missing: string[] }
-/** `skipped` is what this computer can't share. */
+/** `skipped` is everything that stayed where it was, on either computer. */
 export interface Report { received: Applied; sent: Applied; skipped: Skipped[] }
 /** A config value or a file's bytes in base64; for a skill, one of those per file. */
 type Content = Json;
@@ -36,6 +36,8 @@ const after = (before: number, time = 0) => Math.max(time > before ? Math.min(ti
 // ---- What stays on this computer -------------------------------------------
 
 const HIDDEN = Symbol("hidden");
+/** Settings about the computer itself. The other one may not even have that shell. */
+const OWN = new Set(["shell"]);
 /** `whole` marks an entry that only this computer knows about, rather than a field of a shared one. */
 interface Held extends Left { value: Json; at?: number }
 const plain = (value: Json): value is Record<string, Json> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -48,13 +50,26 @@ const SECRET_NAME = new RegExp(`(^|[_\\-. ])(${SECRET_WORD}|auth|secrets|apikey)
 const SECRET_FLAG = new RegExp(`^--?[\\w-]*(${SECRET_WORD}|auth|header|env)$|^-[He]$`, "i");
 const KNOWN_KEY = /\b(sk-(?=[\w-]*\d)[\w-]{20,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xox[a-z]-[\w-]{10,}|AKIA[A-Z0-9]{16}|AIza[\w-]{30,}|ya29\.[\w-]{20,}|hf_\w{20,}|npm_[A-Za-z\d]{30,}|eyJ[\w-]{10,}\.eyJ[\w-]{10,})|-----BEGIN [A-Z ]*PRIVATE KEY/;
 const looksSecret = (text: string) =>
-  KNOWN_KEY.test(text) || /^(bearer|basic)\s|\b(bearer\s+[\w.-]{16}|authorization:)/i.test(text) || /https?:\/\/[^/\s@]+@|:\/\/[^/\s:@]*:[^/\s@]+@/.test(text) || new RegExp(`${SECRET_WORD}\\w*=\\S`, "i").test(text) ||
+  KNOWN_KEY.test(text) || /^(bearer|basic)\s|\b(bearer\s+[\w.-]{16}|authorization:)/i.test(text) || /https?:\/\/[^/\s@]+@|:\/\/[^/\s:@]*:[^/\s@]+@/.test(text) || new RegExp(`${SECRET_WORD}\\w*=\\S`, "i").test(text) || /^--?[\w-]*(auth|header|env)=\S/i.test(text) ||
   (text.match(/[\w+=-]{32,}/g) ?? []).some((run) => /\d/.test(run) && (/^[\da-f-]+$/i.test(run) || (/[a-z]/.test(run) && /[A-Z]/.test(run))));
+
+// A file is mostly prose and examples, so on top of known keys only a literal that reads as a real password counts.
+const LITERALS = [
+  /(?:api|access|private|secret)[_-]?key["']?\s*[=:]\s*["']?([^\s"'`,;)]{8,})/gi,
+  /(?:token|secret|password|passwd|passphrase)["']?\s*[=:]\s*["']?([^\s"'`,;)]{8,})/gi,
+  /--[\w-]*(?:token|secret|password|api-?key)[ =]["']?([^\s"'`,;)]{8,})/gi,
+  /\bBearer\s+([\w.+/=-]{16,})/gi,
+  /\b[a-z][\w+.-]*:\/\/[^/\s:@"'`]+:([^/\s@"'`]{6,})@/gi,
+];
+/** Not a variable, a placeholder, a piece of code or a path. */
+const real = (value: string) => /\d/.test(value) && /[a-z]/i.test(value) && !/^[$<{[%*~./\\]|[(\[{]|\.\.|x{4}|\*{3}|example|your|change.?me|^(my|test)?(pass(word)?|secret|token)\d{0,4}$|^[a-z_]\w*(\.[a-z_]\w*)+$/i.test(value);
+const leaks = (text: string) => KNOWN_KEY.test(text) || LITERALS.some((pattern) => [...text.matchAll(pattern)].some((match) => real(match[1]!)));
 const secretName = (name: string) => SECRET_NAME.test(name.replace(/([a-z\d])([A-Z])/g, "$1_$2"));
 
 /** Splits a config value into what other computers may have and what stays here. */
 export function share(key: string, value: Json): { value: Json; held: Held[] } {
   const held: Held[] = [];
+  if (OWN.has(key)) return { value: HIDDEN, held };
   const walk = (node: Json, path: string[]): Json => {
     const before = held.length;
     /** Keeps the whole node back, in place of whatever was kept back inside it. */
@@ -78,7 +93,7 @@ export function share(key: string, value: Json): { value: Json; held: Held[] } {
     const entries: [string, Json][] = [];
     for (const [name, child] of Object.entries(node)) {
       const inside = [...path, name];
-      const secret = plain(child) ? /^(env|environment|headers|credentials?|secrets)$/i.test(name) && Object.keys(child).length > 0 : secretName(name) && child !== "" && child !== null && typeof child !== "boolean";
+      const secret = plain(child) ? /^(env|environment|headers|auth|credentials?|secrets)$/i.test(name) && Object.keys(child).length > 0 : secretName(name) && child !== "" && child !== null && typeof child !== "boolean";
       const shared = secret ? HIDDEN : walk(child, inside);
       if (shared !== HIDDEN) { entries.push([name, shared]); continue; }
       // An MCP server is useless without its command or address, so it stays here as a whole.
@@ -264,7 +279,7 @@ export class Sync {
       const saved = await this.load();
       const scan = await this.scan();
       await this.record(saved, scan);
-      const items = Object.fromEntries(Object.entries(saved.items).filter(([key]) => !saved.pending.includes(key) && (saved.items[key]!.deleted || scan.found.has(key))).map(([key, { seen: _, ...item }]) => [key, { ...item, ...(scan.found.get(key)?.left?.length ? { left: scan.found.get(key)!.left } : {}) }]));
+      const items = Object.fromEntries(Object.entries(saved.items).filter(([key]) => !saved.pending.includes(key) && ((saved.items[key]!.deleted && !scan.skipped.has(key)) || scan.found.has(key))).map(([key, { seen: _, ...item }]) => [key, { ...item, ...(scan.found.get(key)?.left?.length ? { left: scan.found.get(key)!.left } : {}) }]));
       return { id: saved.id, met: saved.met, items, skipped: [...scan.skipped].map(([key, why]) => ({ key, why })) };
     });
   }
@@ -276,8 +291,8 @@ export class Sync {
     });
   }
 
-  /** Takes what is newer in another computer's state. Safe to repeat. */
-  apply(input: Json, contents: Record<string, Content> = {}): Promise<Applied> {
+  /** Takes what is newer in another computer's state. Safe to repeat. `more` says that state isn't all of it yet. */
+  apply(input: Json, contents: Record<string, Content> = {}, more = false): Promise<Applied> {
     return this.alone(async () => {
       const theirs = checked(input);
       const saved = await this.load();
@@ -287,6 +302,8 @@ export class Sync {
       const first = !saved.met.includes(theirs.id);
       const report: Applied = { changed: [], deleted: [], kept: [], skipped: [], missing: [] };
       const backup = join(this.data, "backups", `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 4)}`);
+      // A first link is only over once both configs have been merged, or an entry only one side has could be lost.
+      let partial = more || scan.config === null || theirs.skipped.some((each) => each.key === "config");
       /** Config changes, written together at the end. */
       const edits = new Map<string, Kept>();
 
@@ -302,42 +319,44 @@ export class Sync {
             continue;
           }
           const joins = first && isConfig && here !== undefined && !item.deleted;
-          if (!newer(item, mine) && !joins) continue;
+          // The whole config folder went, which isn't taken for a deletion: what it had comes back.
+          const lost = scan.gone && here === undefined && !item.deleted && item.hash === mine?.hash;
+          if (!newer(item, mine) && !joins && !lost) continue;
           const why = scan.skipped.get(key) ?? (isConfig && scan.config === null ? "this computer's config can't be read" : undefined);
           if (why !== undefined) { skip(why); continue; }
+          if (isConfig && OWN.has(name)) { skip("each computer has its own"); continue; }
 
           if (item.deleted) {
             if (here === undefined) { saved.items[key] = item; continue; }
             // A first link never deletes: what is here counts as newer, so it goes back to the other computer.
             if (first) { saved.items[key] = { hash: here.hash, size: here.size, deleted: false, time: after(item.time), origin: saved.id }; report.kept.push(key); continue; }
             if (isConfig) { this.editConfig(scan.config!, name, undefined, []); edits.set(key, item); continue; }
-            await this.begin(saved, key);
-            await this.keep(backup, key);
-            await this.writeFiles(key, {});
-            this.end(saved, key, item);
-            report.deleted.push(key);
+            if (await this.replace(saved, key, here.hash, backup, {})) { this.end(saved, key, item); report.deleted.push(key); }
+            else skip("it changed during the sync");
             continue;
           }
 
           const content = contents[key];
-          if (content === undefined) continue;
+          if (content === undefined) { partial ||= isConfig; continue; }
           if (isConfig) {
-            if (share(name, content).held.length > 0) { skip("what arrived holds a secret or a local path"); continue; }
+            const arrived = share(name, content);
+            if (arrived.value === HIDDEN || arrived.held.length > 0) { skip("what arrived holds a secret or a local path"); continue; }
             const local = here?.content();
             const value = !joins ? content : newer(item, mine) ? union(local, content, isPlugins([name])) : union(content, local, isPlugins([name]));
             const seen = this.editConfig(scan.config!, name, value, left);
-            if (joins && seen !== item.hash) edits.set(key, { ...item, hash: seen, time: after(Math.max(item.time, mine!.time)), origin: saved.id });
+            // Only entries the sender lacks make this a new value to send back; fields kept here alone don't.
+            if (joins && seen !== item.hash && (hashValue(value) !== item.hash || !newer(item, mine))) edits.set(key, { ...item, hash: seen, time: after(Math.max(item.time, mine!.time)), origin: saved.id });
             else edits.set(key, { ...(newer(item, mine) ? item : mine!), ...(seen === item.hash ? {} : { seen }) });
             continue;
           }
           const files = decode(key, content);
           if (hashFiles(files) !== item.hash) { skip("it changed on the way"); continue; }
-          await this.begin(saved, key);
-          await this.keep(backup, key);
-          await this.writeFiles(key, files);
-          this.end(saved, key, item);
-          report.changed.push(key);
-        } catch (error) { skip(error instanceof Error ? error.message : String(error)); }
+          if (await this.replace(saved, key, here?.hash, backup, files)) { this.end(saved, key, item); report.changed.push(key); }
+          else skip("it changed during the sync");
+        } catch (error) {
+          partial ||= isConfig;
+          skip(error instanceof Error ? error.message : String(error));
+        }
       }
 
       const written = await this.writeConfig((scan.config ?? []).filter((file) => file.text !== file.original), backup);
@@ -347,7 +366,7 @@ export class Sync {
         saved.items[key] = item;
         report[item.deleted ? "deleted" : "changed"].push(key);
       }
-      if (first && written) saved.met.push(theirs.id);
+      if (first && written && !partial) saved.met.push(theirs.id);
       await this.save(saved);
 
       const config = Object.assign({}, ...(scan.config ?? []).map((file) => parseJsonc(file.text)));
@@ -393,16 +412,26 @@ export class Sync {
     // Items with something kept back go every time, so the report keeps naming what the other computer lacks.
     const news = Object.keys(now.items).filter((key) => newer(now.items[key]!, theirs.items[key]) || now.items[key]!.left !== undefined);
     const refused = (key: string) => theirs.skipped.some((each) => each.key === key || (each.key === "config" && key.startsWith("config/")));
-    const heavy = wanted(now.items, theirs.items, false).filter((key) => !refused(key));
+    const heavy = wanted(now.items, theirs.items, !theirs.met.includes(now.id)).filter((key) => !refused(key));
     const light = news.filter((key) => !heavy.includes(key) && !refused(key));
-    const send = async (keys: string[], full: boolean): Promise<Applied> =>
-      this.ask(computer, "sync.receive", { state: { ...now, skipped: [], items: Object.fromEntries(keys.map((key) => [key, now.items[key]])) }, contents: full ? await this.content(keys) : {} }, 60_000);
+    // Deletions go in the first call. The other computer counts the first link as made only at the last one.
+    const calls = [...(light.length > 0 || !theirs.met.includes(now.id) ? [{ keys: light, full: false }] : []), ...batches(heavy, now.items).map((keys) => ({ keys, full: true }))];
+    // This computer's own config being unreadable also leaves the link unfinished.
+    const unread = now.skipped.filter((each) => each.key === "config");
     const answers: Applied[] = [];
-    // Deletions go in the first call: only that one is a first link to the other computer.
-    if (light.length > 0 || !theirs.met.includes(now.id)) answers.push(await send(light, false));
-    for (const keys of batches(heavy, now.items)) answers.push(await send(keys, true));
+    for (const [at, { keys, full }] of calls.entries()) {
+      const state = { ...now, skipped: unread, items: Object.fromEntries(keys.map((key) => [key, now.items[key]])) };
+      answers.push(await this.ask(computer, "sync.receive", { state, contents: full ? await this.content(keys) : {}, more: at < calls.length - 1 }, 60_000));
+    }
     const sent = answers.reduce((all, each) => ({ changed: [...all.changed, ...each.changed], deleted: [...all.deleted, ...each.deleted], kept: [...all.kept, ...each.kept], skipped: [...all.skipped, ...each.skipped], missing: [...new Set([...all.missing, ...each.missing])] }), NONE);
-    return { received, sent, skipped: now.skipped };
+    // One line per thing, whichever side it stayed on.
+    const stayed = new Map<string, Skipped>();
+    const note = (list: Skipped[], where: string) => { for (const { key, why } of list) if (!stayed.has(key)) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` }); };
+    note(now.skipped, "");
+    note(theirs.skipped, `on ${computer.name}`);
+    note(received.skipped, "");
+    note(sent.skipped, `on ${computer.name}`);
+    return { received, sent, skipped: [...stayed.values()] };
   }
 
   // One at a time per data folder, however many project folders have the plugin open.
@@ -418,11 +447,31 @@ export class Sync {
     return { id: randomUUID(), met: [], items: {}, pending: [] };
   }
   private save(saved: Saved) { return writeAtomic(join(this.data, "sync.json"), JSON.stringify(saved), 0o600); }
-  private async begin(saved: Saved, key: string) { if (!saved.pending.includes(key)) saved.pending.push(key); await this.save(saved); }
+  /** Backs an item up and rewrites it, unless the user changed it since the round looked. */
+  private async replace(saved: Saved, key: string, seen: string | undefined, backup: string, files: Record<string, Buffer>): Promise<boolean> {
+    const pending = saved.pending.includes(key);
+    if (!pending) saved.pending.push(key);
+    await this.save(saved);
+    await this.keep(backup, key);
+    const now = await this.look(saved, key);
+    if (now.found.get(key)?.hash !== seen || now.skipped.has(key)) {
+      if (!pending) saved.pending = saved.pending.filter((each) => each !== key);
+      return false;
+    }
+    await this.writeFiles(key, files);
+    return true;
+  }
   private end(saved: Saved, key: string, item: Item) { saved.items[key] = item; saved.pending = saved.pending.filter((each) => each !== key); }
 
   /** Notes what the user changed since the last look. */
   private async record(saved: Saved, { found, skipped, hollow: empty, config, gone }: Scan) {
+    // A change cut short that left nothing behind is forgotten: the other computer's state says again what belongs
+    // here, and forgetting can't delete anything there.
+    for (const key of [...saved.pending]) {
+      if (found.has(key) || skipped.has(key) || gone) continue;
+      delete saved.items[key];
+      saved.pending = saved.pending.filter((each) => each !== key);
+    }
     for (const [key, { hash, mtime, size }] of found) {
       const old = saved.items[key];
       if (saved.pending.includes(key) || (old !== undefined && !old.deleted && (old.seen ?? old.hash) === hash)) continue;
@@ -436,21 +485,9 @@ export class Sync {
   }
 
   private async scan(): Promise<Scan> {
-    const scan: Scan = { found: new Map(), skipped: new Map(), hollow: new Set(), config: null, gone: (await stat(this.config).catch(ifMissing(null))) === null };
+    const scan = await this.blank();
     const saved = await this.load();
-    const addFile = async (path: string) => {
-      const key = `file/${path}`;
-      if (!validKey(key)) return;
-      const info = await lstat(join(this.config, path)).catch(ifMissing(null));
-      if (info === null) return;
-      if (info.isSymbolicLink()) return void scan.skipped.set(key, "it is a link");
-      if (!info.isFile()) return;
-      if (info.size > MAX_FILE) return void scan.skipped.set(key, "it is too large");
-      const bytes = await readFile(join(this.config, path));
-      if (KNOWN_KEY.test(bytes.toString("latin1"))) return void scan.skipped.set(key, "it holds what looks like a key");
-      scan.found.set(key, { hash: hashFiles({ "": bytes }), mtime: info.mtimeMs, size: bytes.length, content: () => bytes.toString("base64") });
-    };
-    await addFile("AGENTS.md");
+    await this.addFile(scan, "AGENTS.md");
     for (const folder of ["agent", "agents", "command", "commands"]) {
       const walk = async (path: string) => {
         const info = await lstat(join(this.config, path)).catch(ifMissing(null));
@@ -459,7 +496,7 @@ export class Sync {
           for (const key of [`file/${path}`, ...Object.keys(saved.items).filter((each) => each.startsWith(`file/${path}/`))]) scan.skipped.set(key, "its folder is a link");
           return;
         }
-        if (!info?.isDirectory()) return addFile(path);
+        if (!info?.isDirectory()) return this.addFile(scan, path);
         for (const entry of await readdir(join(this.config, path))) await walk(`${path}/${entry}`);
       };
       await walk(folder);
@@ -469,36 +506,67 @@ export class Sync {
     if ((await lstat(skills).catch(ifMissing(null)))?.isSymbolicLink()) for (const key of ["skill/*", ...Object.keys(saved.items).filter((each) => /^(skill|file\/skills)\//.test(each))]) scan.skipped.set(key, "the skills folder is a link");
     else for (const entry of await readdir(skills, { withFileTypes: true }).catch(ifMissing([]))) {
       const key = `skill/${entry.name}`;
-      if (entry.isFile()) { await addFile(`skills/${entry.name}`); continue; }
+      if (entry.isFile()) { await this.addFile(scan, `skills/${entry.name}`); continue; }
       if (!validKey(key)) continue;
       if (entry.isSymbolicLink()) { scan.skipped.set(key, "it is a link"); continue; }
-      const files: Record<string, Buffer> = {};
-      let size = 0;
-      let mtime = 0;
-      const walk = async (path: string): Promise<string | undefined> => {
-        mtime = Math.max(mtime, (await lstat(join(skills, entry.name, path))).mtimeMs);
-        for (const inside of await readdir(join(skills, entry.name, path), { withFileTypes: true })) {
-          const name = path === "" ? inside.name : `${path}/${inside.name}`;
-          if (inside.isDirectory() ? PRIVATE_FOLDER.test(inside.name) : isPrivate(name)) continue;
-          if (!safePath(name)) return `${name} has a name other systems refuse`;
-          if (inside.isSymbolicLink()) return `${name} is a link`;
-          if (inside.isDirectory()) { const why = await walk(name); if (why !== undefined) return why; continue; }
-          if (!inside.isFile()) continue;
-          const info = await lstat(join(skills, entry.name, name));
-          size += info.size;
-          mtime = Math.max(mtime, info.mtimeMs);
-          if (info.size > MAX_FILE || size > MAX_ITEM || Object.keys(files).length >= MAX_ENTRIES) return "it is too large";
-          files[name] = await readFile(join(skills, entry.name, name));
-          if (KNOWN_KEY.test(files[name].toString("latin1"))) return `${name} holds what looks like a key`;
-        }
-      };
-      const why = await walk("");
-      if (why !== undefined) scan.skipped.set(key, why);
-      else if (Object.keys(files).length > 0) scan.found.set(key, { hash: hashFiles(files), mtime, size, content: () => Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, bytes.toString("base64")])) });
+      await this.addSkill(scan, entry.name);
     }
 
     await this.scanConfig(scan, saved);
     return scan;
+  }
+
+  private async blank(): Promise<Scan> {
+    return { found: new Map(), skipped: new Map(), hollow: new Set(), config: null, gone: (await stat(this.config).catch(ifMissing(null))) === null };
+  }
+
+  /** One file or skill, looked at again. */
+  private async look(saved: Saved, key: string): Promise<Scan> {
+    const scan = await this.blank();
+    if (key.startsWith("file/")) await this.addFile(scan, key.slice(5));
+    else if ((await lstat(join(this.config, "skills", key.slice(6))).catch(ifMissing(null)))?.isDirectory()) await this.addSkill(scan, key.slice(6));
+    return scan;
+  }
+
+  private async addFile(scan: Scan, path: string) {
+    const key = `file/${path}`;
+    if (!validKey(key)) return;
+    const info = await lstat(join(this.config, path)).catch(ifMissing(null));
+    if (info === null) return;
+    if (info.isSymbolicLink()) return void scan.skipped.set(key, "it is a link");
+    if (!info.isFile()) return;
+    if (info.size > MAX_FILE) return void scan.skipped.set(key, "it is too large");
+    const bytes = await readFile(join(this.config, path));
+    if (leaks(bytes.toString("utf8"))) return void scan.skipped.set(key, "it holds what looks like a key");
+    scan.found.set(key, { hash: hashFiles({ "": bytes }), mtime: info.mtimeMs, size: bytes.length, content: () => bytes.toString("base64") });
+  }
+
+  private async addSkill(scan: Scan, folder: string) {
+    const key = `skill/${folder}`;
+    const skills = join(this.config, "skills");
+    const files: Record<string, Buffer> = {};
+    let size = 0;
+    let mtime = 0;
+    const walk = async (path: string): Promise<string | undefined> => {
+      mtime = Math.max(mtime, (await lstat(join(skills, folder, path))).mtimeMs);
+      for (const inside of await readdir(join(skills, folder, path), { withFileTypes: true })) {
+        const name = path === "" ? inside.name : `${path}/${inside.name}`;
+        if (inside.isDirectory() ? PRIVATE_FOLDER.test(inside.name) : isPrivate(name)) continue;
+        if (!safePath(name)) return `${name} has a name other systems refuse`;
+        if (inside.isSymbolicLink()) return `${name} is a link`;
+        if (inside.isDirectory()) { const why = await walk(name); if (why !== undefined) return why; continue; }
+        if (!inside.isFile()) continue;
+        const info = await lstat(join(skills, folder, name));
+        size += info.size;
+        mtime = Math.max(mtime, info.mtimeMs);
+        if (info.size > MAX_FILE || size > MAX_ITEM || Object.keys(files).length >= MAX_ENTRIES) return "it is too large";
+        files[name] = await readFile(join(skills, folder, name));
+        if (leaks(files[name].toString("utf8"))) return `${name} holds what looks like a key`;
+      }
+    };
+    const why = await walk("");
+    if (why !== undefined) scan.skipped.set(key, why);
+    else if (Object.keys(files).length > 0) scan.found.set(key, { hash: hashFiles(files), mtime, size, content: () => Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, bytes.toString("base64")])) });
   }
 
   private async scanConfig(scan: Scan, saved: Saved) {
@@ -519,10 +587,10 @@ export class Sync {
           for (const set of [scan.found, scan.skipped, scan.hollow]) set.delete(`config/${key}`);
           const { value: shared, held } = share(key, value);
           const before = saved.items[`config/${key}`];
-          if (shared === HIDDEN) scan.skipped.set(`config/${key}`, "it holds what looks like a key");
+          if (shared === HIDDEN) scan.skipped.set(`config/${key}`, OWN.has(key) ? "each computer has its own" : "it holds what looks like a key");
           // Only this computer's own entries are left, so there is nothing to share.
-          else if (held.length > 0 && hollow(shared) && (before === undefined ? isPlugins([key]) : before.deleted)) scan.hollow.add(`config/${key}`);
-          else scan.found.set(`config/${key}`, { hash: hashValue(shared), mtime: info.mtimeMs, size: JSON.stringify(shared).length, left: held.filter((each) => !(isPlugins(each.path.slice(0, 1)) && each.whole && isLocalPlugin(each.value))).map(({ path: at, whole }) => ({ path: at, whole })), content: () => shared });
+          else if (held.length > 0 && hollow(shared) && (before === undefined ? held.every((each) => each.whole) : before.deleted)) scan.hollow.add(`config/${key}`);
+          else scan.found.set(`config/${key}`, { hash: hashValue(shared), mtime: info.mtimeMs, size: JSON.stringify(shared).length, left: held.filter((each) => !(isPlugins(each.path.slice(0, 1)) && each.whole && isLocalPlugin(each.value)) && !each.path.some((name) => looksSecret(name) || leaks(name))).map(({ path: at, whole }) => ({ path: at, whole })), content: () => shared });
         }
       }
     } catch (error) {
@@ -543,8 +611,11 @@ export class Sync {
     // What the other computer keeps back isn't gone there, so this computer's own stays as well.
     const theirs = left.map((each) => ({ ...each, value: find(file.values, each.path) })).filter(({ path, value }) => value !== undefined && !held.some((each) => isDeepStrictEqual(each.path, path)));
     const whole = held.filter((each) => each.whole);
-    const value = shared !== undefined ? restore(shared, [...held, ...theirs]) : whole.length > 0 ? restore(isPlugins([key]) ? [] : {}, whole) : undefined;
-    for (const each of value === undefined ? files : [file]) each.text = editJsonc(each.text, key, value);
+    const only = (own: Held[]) => (own.length > 0 ? restore(isPlugins([key]) ? [] : {}, own) : undefined);
+    const value = shared !== undefined ? restore(shared, [...held, ...theirs]) : only(whole);
+    file.text = editJsonc(file.text, key, value);
+    // Gone from the file that counts, the other one's would count. What it alone has of this computer stays.
+    if (shared === undefined) for (const each of files) if (each !== file && Object.hasOwn(each.values, key)) each.text = editJsonc(each.text, key, only(share(key, each.values[key]).held.filter((one) => one.whole)));
     return hashValue(share(key, value ?? null).value);
   }
 

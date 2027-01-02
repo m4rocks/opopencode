@@ -84,4 +84,16 @@ test("only the plans of the providers that are on are asked about", async () => 
   // Turned on later, it is asked; the one just read isn't asked again.
   assert.deepEqual((await limits(["google-antigravity", "openai"], false, readers)).map((each) => each.id), ["codex", "antigravity"]);
   assert.deepEqual(asked, ["antigravity", "codex"]);
+  // A reading kept through an update goes by the new name.
+  assert.deepEqual((await limits(["openai"], false, readers.map(([id, , read]: any) => [id, "New name", read]) as any)).map((each) => each.name), ["New name"]);
+  assert.deepEqual(asked, ["antigravity", "codex"]);
+});
+
+test("every call the window and other computers make is one the plugin answers", async () => {
+  const { readFileSync, readdirSync } = await import("node:fs");
+  const files = (folder: string) => readdirSync(new URL(`../${folder}/`, import.meta.url)).filter((name) => /\.(ts|js)$/.test(name) && name !== "github.page.js").map((name) => readFileSync(new URL(`../${folder}/${name}`, import.meta.url), "utf8"));
+  const asked = new Set([...files("gui"), ...files("src")].flatMap((text) => [...text.matchAll(/\b(?:call|callHome|far|plugin|pluginFn)\((?:computer, |await [^"]*?, )?"([a-z]+(?:\.[A-Za-z]+)?)"/g)].map((match) => match[1]!)));
+  const { Rpc } = await import("../src/index.ts");
+  assert.ok(asked.has("move.send") && asked.has("move.receive"));
+  assert.deepEqual([...asked].filter((name) => !(name in Rpc.methods)), []);
 });

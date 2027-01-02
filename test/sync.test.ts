@@ -21,8 +21,8 @@ class Box {
   readonly sync = new Sync(this.config, this.data, async (_, method, input) => {
     this.calls.push(method);
     const to = this.other.sync;
-    const { keys, state, contents } = JSON.parse(JSON.stringify(input ?? {}));
-    return JSON.parse(JSON.stringify(await (method === "sync.state" ? to.state() : method === "sync.content" ? to.content(keys) : to.apply(state, contents))));
+    const { keys, state, contents, more } = JSON.parse(JSON.stringify(input ?? {}));
+    return JSON.parse(JSON.stringify(await (method === "sync.state" ? to.state() : method === "sync.content" ? to.content(keys) : to.apply(state, contents, more))));
   });
   async put(path: string, text: string, ageMinutes?: number) {
     const at = join(this.config, path);
@@ -206,6 +206,54 @@ test("removing the last shared plugin syncs, and local ones stay", async () => {
   assert.deepEqual([(await b.settings()).plugins, (await a.settings()).plugins], [["D:/b"], undefined]);
 });
 
+test("with two config files, a removed list leaves each its own local plugins", async () => {
+  const [a, b] = await pair();
+  await a.put("opencode.jsonc", json({ plugins: ["shared", "C:/a"] }));
+  await b.put("opencode.json", json({ plugins: ["D:/one"] }));
+  await b.put("opencode.jsonc", json({ plugins: ["shared"] }));
+  await a.run();
+  await a.put("opencode.jsonc", json({}));
+  await a.run();
+  const plugins = async (name: string) => (await b.settings(name)).plugins;
+  assert.deepEqual([await plugins("opencode.json"), await plugins("opencode.jsonc")], [["D:/one"], undefined]);
+});
+
+test("a plugin kept back for its password isn't named to the other computer", async () => {
+  const [a] = await pair();
+  await a.put("opencode.jsonc", json({ plugins: ["shared", "git+https://me:hunter2pass@example.com/plugin.git"] }));
+  assert.doesNotMatch(JSON.stringify(await a.sync.state()), /hunter2pass/);
+});
+
+test("what may not arrive doesn't, and a config folder that went comes back", async () => {
+  const [a, b] = await pair();
+  await b.put("opencode.jsonc", json({ shell: "powershell" }));
+  await b.put("agents/mine.md", "me");
+  await a.put("agents/one.md", "one");
+  await a.run();
+  const item = { hash: "", size: 0, deleted: true, origin: "x", time: Date.now() + 1000 };
+  const secret = "https://me:hunter2pass@example.com";
+  const report = await b.sync.apply({ id: (await a.saved()).id, items: { "config/shell": item, "config/share": { ...item, deleted: false, hash: "y" } }, met: [], skipped: [] } as any, { "config/share": secret } as any);
+  assert.deepEqual(await b.settings(), { shell: "powershell" });
+  assert.deepEqual(report.skipped.map((each) => each.key).sort(), ["config/share", "config/shell"]);
+  await rm(b.config, { recursive: true });
+  await b.run();
+  await a.run();
+  assert.deepEqual([await a.text("agents/mine.md"), await b.text("agents/mine.md"), await b.text("agents/one.md")], ["me", "me", "one"]);
+});
+
+test("a server only this computer can have doesn't clear the other's", async () => {
+  const [a, b] = await pair();
+  await a.run();
+  const own = { servers: { own: { command: ["run", "--header=X-Key: hunter2pass"] } } };
+  await b.put("opencode.jsonc", json({ mcp: { servers: { b: { command: ["b"] } } } }));
+  await new Promise((done) => setTimeout(done, 20));
+  await a.put("opencode.jsonc", json({ mcp: own }));
+  await a.run();
+  await a.run();
+  assert.ok((await b.settings()).mcp.servers.b);
+  assert.ok((await a.settings()).mcp.servers.own);
+});
+
 test("a key in a skill keeps the skill here, and key files stay out of it", async () => {
   const [a, b] = await pair();
   await a.put("skills/leaky/SKILL.md", `use ghp_${"a1".repeat(15)}`);
@@ -329,4 +377,180 @@ test("what counts as a secret", () => {
   const kept = (value: unknown) => share("x", value).held.length > 0 || typeof share("x", value).value === "symbol";
   for (const value of [{ apiKey: "a" }, { api_key: "a" }, { "access-token": "a" }, { password: 5 }, { url: "https://u:p@h" }, { a: `sk-${"abc1".repeat(6)}` }, { args: ["--token", "x"] }, { args: ["-e", "A=b"] }, { a: "0123456789abcdef0123456789abcdef" }, { Authorization: "Bearer x" }]) assert.ok(kept(value), JSON.stringify(value));
   for (const value of [{ model: "anthropic/claude-sonnet-4-5-20250929" }, { maxTokens: 5, preserve_recent_tokens: 1 }, { keys: true }, { plugin: "git+ssh://git@github.com/a/b.git" }, { template: "Explain the token: what it is" }, { env: ["OPENAI_API_KEY"] }]) assert.ok(!kept(value), JSON.stringify(value));
+});
+
+/** As if the app on a computer exited at its `at`th step: nothing after it happens there until it starts again. */
+function mortal(boxes: readonly Box[], at: number) {
+  let step = 0, dead = false;
+  const undo: (() => void)[] = [];
+  const wrap = (box: Box, name: string) => {
+    const target = box.sync as any, real = target[name];
+    target[name] = async (...input: unknown[]) => {
+      if (dead || ++step === at) { dead = true; throw new Error("the app exited"); }
+      return real.apply(target, input);
+    };
+    undo.push(() => { target[name] = real; });
+  };
+  for (const box of boxes) for (const name of ["ask", "save", "keep", "writeFiles", "writeConfig"]) wrap(box, name);
+  return { restart: () => undo.forEach((each) => each()), died: () => dead };
+}
+
+test("a first link cut off half way, then started from the other side, loses neither computer's entries", async () => {
+  const [a, b] = await pair();
+  await a.put("opencode.jsonc", json({ mcp: { servers: { a: { type: "remote", url: "https://a.test" } } } }), 60);
+  await b.put("opencode.jsonc", json({ mcp: { servers: { b: { type: "remote", url: "https://b.test" } } } }), 60);
+  // A's user saves during the round, so A's merge waits; then the connection drops before A's settings reach B.
+  const edit = (a.sync as any).editConfig.bind(a.sync);
+  (a.sync as any).editConfig = (...input: unknown[]) => { writeFileSync(join(a.config, "opencode.jsonc"), json({ mcp: { servers: { a: { type: "remote", url: "https://a2.test" } } } })); return edit(...input); };
+  const ask = (a.sync as any).ask;
+  let received = 0;
+  (a.sync as any).ask = async (...input: any[]) => { if (input[1] === "sync.receive" && ++received === 2) throw new Error("dropped"); return ask(...input); };
+  await assert.rejects(a.run(), /dropped/);
+  (a.sync as any).editConfig = edit; (a.sync as any).ask = ask;
+  await b.run();
+  await a.run();
+  for (const box of [a, b]) assert.deepEqual(Object.keys((await box.settings()).mcp.servers).sort(), ["a", "b"]);
+});
+
+test("a computer whose config can't be read on the first link keeps its entries once it can", async () => {
+  const [a, b] = await pair();
+  await a.put("opencode.jsonc", json({ mcp: { servers: { a: { type: "remote", url: "https://a.test" } } } }), 5);
+  await b.put("opencode.jsonc", "{ broken");
+  await a.run();
+  await b.put("opencode.jsonc", json({ mcp: { servers: { b: { type: "remote", url: "https://b.test" } } } }), 60);
+  await a.run();
+  await a.run();
+  for (const box of [a, b]) assert.deepEqual(Object.keys((await box.settings()).mcp.servers).sort(), ["a", "b"]);
+});
+
+test("a deletion cut short is recovered, and the same name can be made again", async () => {
+  const [a, b] = await pair();
+  await a.put("skills/one/SKILL.md", "one");
+  await a.put("agents/x.md", "x");
+  await a.run();
+  await b.drop("skills/one");
+  await b.drop("agents/x.md");
+  const real = (a.sync as any).writeFiles.bind(a.sync);
+  let dead = false;
+  const save = (a.sync as any).save.bind(a.sync);
+  (a.sync as any).writeFiles = async (...input: unknown[]) => { await real(...input); dead = true; throw new Error("exit"); };
+  (a.sync as any).save = async (saved: unknown) => { if (dead) throw new Error("exit"); return save(saved); };
+  await a.run().catch(() => {});
+  (a.sync as any).writeFiles = real; (a.sync as any).save = save;
+  await a.run();
+  assert.deepEqual([(await a.saved()).pending, a.has("agents/x.md"), a.has("skills/one")], [[], false, false]);
+  await a.put("skills/one/SKILL.md", "back");
+  await a.put("agents/x.md", "back");
+  await a.run();
+  assert.deepEqual([await b.text("skills/one/SKILL.md"), await b.text("agents/x.md")], ["back", "back"]);
+});
+
+test("a skill or file edited while a round runs isn't overwritten", async () => {
+  const [a, b] = await pair();
+  await a.put("skills/one/SKILL.md", "one");
+  await a.put("agents/x.md", "x");
+  await a.run();
+  await b.put("skills/one/SKILL.md", "theirs");
+  await b.put("agents/x.md", "theirs");
+  const keep = (a.sync as any).keep.bind(a.sync);
+  (a.sync as any).keep = async (backup: string, key: string) => { await keep(backup, key); await a.put(key === "skill/one" ? "skills/one/SKILL.md" : "agents/x.md", "mine, just now"); };
+  const { received } = await a.run();
+  (a.sync as any).keep = keep;
+  assert.deepEqual([await a.text("skills/one/SKILL.md"), await a.text("agents/x.md"), received.changed], ["mine, just now", "mine, just now", []]);
+  assert.deepEqual((await a.saved()).pending, []);
+  await a.run();
+  assert.deepEqual([await b.text("skills/one/SKILL.md"), await b.text("agents/x.md")], ["mine, just now", "mine, just now"]);
+});
+
+test("passwords written into a skill or agent keep it here and are reported; ordinary instructions travel", async () => {
+  const [a, b] = await pair();
+  const leaks = ["API_KEY=q7Rm2kPz9xWb4nTa", "password: Hunter2024x", "psql postgres://me:s3cretpw1@db/x", "curl -H 'Authorization: Bearer abc123def456ghi789'", "tool --token 9f8e7d6c5b4a39281706"];
+  const fine = ["export GH_TOKEN=$TOKEN", "api_key: <your-api-key-1>", "token = await getToken(session)", "max_tokens: 200000", "secret: process.env.SECRET_V2", "Use --token \"$GITHUB_TOKEN\"", "password=xxxxxxxx1", "qpdf --password=secret123 --decrypt in.pdf", "commit 0123456789abcdef0123456789abcdef01234567", "key: params.sha256", "https://user:password@host is how a URL holds one"];
+  for (const [at, text] of leaks.entries()) await a.put(`agents/leak${at}.md`, text);
+  for (const [at, text] of fine.entries()) await a.put(`skills/fine${at}/SKILL.md`, text);
+  const { skipped } = await a.run();
+  assert.deepEqual(skipped.map((each) => each.key).sort(), leaks.map((_, at) => `file/agents/leak${at}.md`));
+  assert.deepEqual([fine.filter((_, at) => !b.has(`skills/fine${at}/SKILL.md`)), b.has("agents")], [[], false]);
+});
+
+test("one report names what stayed back on either computer", async () => {
+  const [a, b] = await pair();
+  await a.put("skills/mine/SKILL.md", `ghp_${"a1".repeat(15)}`);
+  await b.put("skills/theirs/SKILL.md", `ghp_${"b2".repeat(15)}`);
+  const { skipped } = await a.run();
+  assert.deepEqual(skipped, [{ key: "skill/mine", why: "SKILL.md holds what looks like a key" }, { key: "skill/theirs", why: "SKILL.md holds what looks like a key (on other)" }]);
+});
+
+test("the app exiting at any step of a round loses nothing", async () => {
+  const server = (name: string) => ({ type: "remote", url: `https://${name}.test` });
+  for (const first of [true, false]) {
+    // Each step has computers of its own, so several run side by side.
+    const exitAt = async (at: number) => {
+      const [a, b] = await pair();
+      await a.put("opencode.jsonc", json({ model: "x/y", mcp: { servers: { a: server("a") } } }), 60);
+      await b.put("opencode.jsonc", json({ mcp: { servers: { b: server("b") } } }), 30);
+      await a.put("skills/one/SKILL.md", "one", 60);
+      await a.put("skills/gone/SKILL.md", "gone", 60);
+      await b.put("skills/two/SKILL.md", "two", 60);
+      await b.put("agents/x.md", "x", 60);
+      if (!first) {
+        await a.run();
+        await b.drop("skills/gone");
+        await b.put("skills/one/SKILL.md", "one, edited");
+        await b.put("agents/new.md", "new");
+        await a.put("agents/x.md", "x, edited");
+      }
+      const life = mortal([a, b], at);
+      await a.run().catch(() => {});
+      life.restart();
+      for (const box of [b, a, b]) await box.run();
+      const where = `first=${first}, step ${at}`;
+      for (const box of [a, b]) {
+        assert.equal(await box.text("skills/one/SKILL.md"), first ? "one" : "one, edited", where);
+        assert.equal(await box.text("skills/two/SKILL.md"), "two", where);
+        assert.equal(await box.text("agents/x.md"), first ? "x" : "x, edited", where);
+        assert.equal(box.has("skills/gone/SKILL.md"), first, where);
+        assert.deepEqual(Object.keys((await box.settings()).mcp.servers).sort(), ["a", "b"], where);
+        assert.equal((await box.settings()).model, "x/y", where);
+      }
+      return life.died();
+    };
+    for (let at = 1; (await Promise.all(Array.from({ length: 8 }, (_, each) => exitAt(at + each)))).every(Boolean); at += 8);
+  }
+});
+
+test("two links syncing at once lose nothing", async () => {
+  const boxes = [new Box(), new Box(), new Box()];
+  const [hub, b, c] = boxes as [Box, Box, Box];
+  for (const [at, box] of boxes.entries()) {
+    await mkdir(box.config, { recursive: true });
+    await box.put(`agents/${at}.md`, String(at), 60);
+    await box.put("opencode.jsonc", json({ mcp: { servers: { [`s${at}`]: { type: "remote", url: `https://${at}.test` } } } }), 60 - at);
+  }
+  b.other = hub; c.other = hub;
+  const ask = (hub.sync as any).ask;
+  (hub.sync as any).ask = async (computer: { name: string }, ...input: unknown[]) => { hub.other = computer.name === "b" ? b : c; return ask(computer, ...input); };
+  const to = (name: "b" | "c") => hub.sync.run({ name, url: `http://${hub.folder}/${name}`, token: "" });
+  await Promise.all([to("b"), to("c")]);
+  for (const name of ["b", "c", "b"] as const) await to(name);
+  for (const box of boxes) {
+    assert.deepEqual(Object.keys((await box.settings()).mcp.servers).sort(), ["s0", "s1", "s2"]);
+    assert.equal(await box.text("agents/0.md") + await box.text("agents/1.md") + await box.text("agents/2.md"), "012");
+  }
+});
+
+test("the shell stays each computer's own, also where it isn't set", async () => {
+  const [a, b] = await pair();
+  await a.put("opencode.jsonc", json({ shell: "powershell", theme: "x" }));
+  await a.run();
+  assert.deepEqual(await b.settings(), { theme: "x" });
+  await b.put("opencode.jsonc", json({ shell: "zsh", theme: "y" }));
+  await b.run();
+  assert.deepEqual(await a.settings(), { shell: "powershell", theme: "y" });
+  assert.deepEqual(await b.settings(), { shell: "zsh", theme: "y" });
+  // One with an older version of this plugin still sends it.
+  await b.put("opencode.jsonc", "{}");
+  const item = { hash: "h", time: Date.now() + 60_000, origin: "z", deleted: false, size: 1 };
+  assert.match((await b.sync.apply({ id: "z", met: [], items: { "config/shell": item } }, { "config/shell": "powershell" })).skipped[0]!.why, /its own/);
+  assert.deepEqual(await b.settings(), {});
 });

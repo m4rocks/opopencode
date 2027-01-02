@@ -2,28 +2,40 @@
 //
 // Both run unmodified, with their own sign-in, instructions, tools and approvals. OpenCode is only the interface: it
 // passes on the user's message, asks the user what the agent asks, and shows what the agent did. Neither vendor's
-// harness is turned into a bare model, which Google's terms don't allow.
+// harness is turned into a bare model, which Google's terms don't allow. The plugin's tools reach them as an MCP server,
+// beside their own.
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 import { Agent, initialize } from "./acp-client.ts";
 import { answerOf, blocksOf, callID, card, formOf, permissionsOf, resultOf } from "./cards.ts";
+import { type Offered, ownCall, SERVER, ToolServer } from "./mcp.ts";
 import { toolless } from "./toolless.ts";
+import { wrap } from "./write-block.ts";
 
 type Json = any;
 
-interface Kind { id: string; name: string; program: string; args: string[]; env: NodeJS.ProcessEnv; meta?: (initialized: Json, instructions: string) => Json }
+/** What an agent must write outside the project to work at all, and the parts of that it has to leave alone. */
+type Files = { state: string[]; settings: string[] };
+interface Kind { id: string; name: string; program: string; args: string[]; env: NodeJS.ProcessEnv; patience: number; files: () => Files; meta?: (initialized: Json, instructions: string) => Json }
+const under = (folder: string, names: string[]) => names.map((name) => join(folder, name));
 
 // OpenCode picks a provider's logo by the first word of its id.
 export const AGY = "google-antigravity";
-/** The agent, beside Build and Plan, that lets Antigravity decide by itself. */
-export const AUTO = "auto";
+/** Said of each on the Providers page, so that none is taken for a provider of OpenCode's own. */
+export const VIA = "via ACP (OPopencode)";
 export const KINDS: Record<string, Kind> = {
   [AGY]: {
     id: AGY, name: "Antigravity", program: "agy", args: ["acp"], env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
-    meta: (initialized, append) => (initialized?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append ? { antigravity: { systemPrompt: { append } } } : undefined),
+    // It gives up on an MCP tool after 3 minutes, and progress notices don't extend that.
+    patience: 150_000,
+    files: () => { const folder = join(homedir(), ".gemini"); return { state: [folder], settings: under(folder, ["config/config.json", "config/hooks.json", "config/mcp_config.json", "config/plugins", "config/rules", "config/skills", "antigravity-cli/settings.json", "GEMINI.md"]) }; },
+    // An eager server's tools are in front of the model. It has to look up and read about the others first.
+    meta: (initialized, append) => ({ antigravity: { eagerMcpServers: [SERVER], ...(initialized?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append ? { systemPrompt: { append } } : {}) } }),
   },
-  "mistral-vibe": { id: "mistral-vibe", name: "Mistral Vibe", program: "vibe-acp", args: [], env: { VIBE_ENABLE_UPDATE_CHECKS: "false", VIBE_SESSION_LOGGING__GENERATE_TITLES: "false" } },
+  "mistral-vibe": { id: "mistral-vibe", name: "Mistral Vibe", program: "vibe-acp", args: [], env: { VIBE_ENABLE_UPDATE_CHECKS: "false", VIBE_SESSION_LOGGING__GENERATE_TITLES: "false" }, patience: 45_000, files: () => { const folder = process.env.VIBE_HOME || join(homedir(), ".vibe"); return { state: [folder], settings: under(folder, ["config.toml", "agents", "hooks.toml", "prompts", "skills", "tools"]) }; } },
 };
 
 /** What the plugin lends the agents of one project folder. */
@@ -41,8 +53,20 @@ export interface Host {
   refer(text: string): Promise<string[]>;
   /** Starts a step for work the agent began by itself. */
   wake(sessionID: string, name: string): Promise<void>;
+  /** The plugin's own tools. Each asks for permission by itself, with the `metadata` of its `call` added to its own. */
+  tools(): Offered[];
+  /** Whether Auto-approve is on for a session. Antigravity's own mode follows it; Plan never does. */
+  auto(sessionID: string): Promise<boolean>;
+  /** The project folder a session is locked to, or null. */
+  locked(sessionID: string): Promise<string | null>;
+  /** The file that holds its agent's process to that folder, or null when it is not locked. */
+  holding(sessionID: string, files: Files): Promise<string | null>;
+  /** The assistant message that is being written, which a tool's questions belong to. */
+  messageOf(sessionID: string): Promise<string | undefined>;
 }
 
+/** How long a CLI may take to say hello. Vibe has needed 40 seconds on a cold start. */
+const STARTUP = 90_000;
 const NO_USAGE = { inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: undefined, text: undefined, reasoning: undefined } };
 const IDLE = 15 * 60_000;
 const QUIET = 6_000;
@@ -139,6 +163,12 @@ export class Turn {
 /** One OpenCode session's agent. Its process may end and come back; the agent's own session is resumed. */
 class Chat {
   private agent: Agent | null = null;
+  /** The folder the running process is locked to. */
+  private lock: string | null = null;
+  private initialized: Json;
+  private tools: ToolServer | null = null;
+  /** Calls to the plugin's tools that the agent announced and hasn't ended, oldest first. MCP doesn't say which one it is. */
+  private calls: { id: string; name: string }[] = [];
   private session = "";
   private settings = new Map<string, string>();
   private seen: Seen = { count: 0, hash: fingerprint([]) };
@@ -179,6 +209,13 @@ class Chat {
   }
 
   private follow(update: Json) {
+    const own = ownCall(update);
+    if (own !== null) {
+      const id = callID(update.toolCallId);
+      const ended = update.status === "completed" || update.status === "failed";
+      if (ended) this.calls = this.calls.filter((call) => call.id !== id);
+      else if (update.sessionUpdate === "tool_call") this.calls.push({ id, name: own.name });
+    }
     if (update?.sessionUpdate === "usage_update") { this.used = update.used ?? this.used; return; }
     const shown = ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(update?.sessionUpdate);
     if (!shown || this.cancelled) return;
@@ -211,33 +248,83 @@ class Chat {
     this.settle();
   }
 
+  /** The lock was switched: a process under the old one ends now, and the next message resumes its session. */
+  async relock() {
+    const running = this.agent;
+    if (running === null || await this.host.locked(this.sessionID) === this.lock || this.agent !== running) return;
+    this.abort();
+    this.stop();
+  }
+
+  /** Auto-approve was switched: Antigravity's own mode follows it now, not at the next message. What it would ask
+   *  still goes through OpenCode's rules in `default` mode, so a deny stays a deny either way. */
+  async remode() {
+    if (this.agent === null || this.session === "" || this.kind.id !== AGY || this.opencodeAgent === "plan") return;
+    await this.askOrNot();
+  }
+
+  /** Puts Antigravity in the mode the switches call for. With the project lock on it always asks OpenCode, since what
+   *  runs outside the lock is the user's to allow. An agent that won't stop approving by itself is ended. */
+  private async askOrNot() {
+    const auto = await Promise.all([this.host.auto(this.sessionID), this.host.locked(this.sessionID)]).then(([on, lock]) => on && lock === null, () => false);
+    try {
+      await this.set("mode", auto ? "auto" : "default");
+    } catch (error) {
+      if (this.settings.get("mode") !== "auto") return;
+      this.stop();
+      throw error;
+    }
+  }
+
   /** The user pressed Stop. OpenCode only closes the step's stream, which a silent agent would never notice. */
   interrupt(at: number) { if (this.began <= at) this.abort(); }
 
+  /** What one of the plugin's tools runs with, or why it may not run now. */
+  private async lend(tool: Offered): Promise<Json> {
+    const at = this.calls.findIndex((call) => call.name === tool.name);
+    const id = at < 0 ? callID(randomUUID()) : this.calls.splice(at, 1)[0]!.id;
+    if (this.cancelled) throw new Error("Stopped");
+    if (this.opencodeAgent === "plan" && !tool.reads) throw new Error(`${tool.name} can change things, so it is off in Plan mode.`);
+    // "Ask first" holds for these as it does for the agent's own tools. See `answer`.
+    const metadata = { opopencode: true, ...(this.settings.get("mode") === "default" ? { askFirst: true } : {}) };
+    return { sessionID: this.sessionID, agent: this.opencodeAgent, messageID: await this.host.messageOf(this.sessionID), id, metadata };
+  }
+
+  /** What the agent's session is opened with. The tools' address and secret are new with every process. */
+  private get shared(): Json { return { cwd: this.host.cwd, mcpServers: this.tools === null ? [] : [this.tools.entry], _meta: this.kind.meta?.(this.initialized, this.host.instructions) }; }
+
   private async start(): Promise<void> {
-    const agent = new Agent(this.kind.program, this.kind.args, { cwd: this.host.cwd, env: this.kind.env });
+    this.tools?.close();
+    this.tools = null;
+    this.calls = [];
+    this.lock = await this.host.locked(this.sessionID);
+    // The system holds the whole process, so the agent's own tools are held as OpenCode's are.
+    const spec = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
+    const held = spec === null ? { program: this.kind.program, env: {} } : wrap(spec, this.kind.program);
+    const agent = new Agent(held.program, this.kind.args, { cwd: this.host.cwd, env: { ...this.kind.env, ...held.env } });
     agent.onUpdate = (update) => this.follow(update);
     agent.onRequest = (method, params) => this.answer(method, params);
     this.agent = agent;
     this.settings.clear();
     try {
-      const initialized = await agent.request("initialize", initialize, 20_000);
-      const shared = { cwd: this.host.cwd, mcpServers: [], _meta: this.kind.meta?.(initialized, this.host.instructions) };
+      const initialized = this.initialized = await agent.request("initialize", initialize, STARTUP);
+      // Titles and summaries get no tools.
+      if (!this.single && initialized?.agentCapabilities?.mcpCapabilities?.http) this.tools = await ToolServer.start({ tools: () => this.host.tools(), context: (tool) => this.lend(tool), agent: () => this.opencodeAgent, patience: this.kind.patience });
       const saved = this.session === "" ? await this.host.load(this.key) : { session: this.session, seen: this.seen };
       if (saved?.session && initialized?.agentCapabilities?.sessionCapabilities?.resume) {
         try {
-          await agent.request("session/resume", { sessionId: saved.session, ...shared }, 60_000);
+          await agent.request("session/resume", { sessionId: saved.session, ...this.shared }, 60_000);
           this.session = saved.session;
           this.seen = saved.seen;
           return;
         } catch { /* The agent no longer has it, so a new session is told the history. */ }
       }
-      await this.renew(shared);
+      await this.renew();
     } catch (error) { this.stop(); throw error; }
   }
 
-  private async renew(shared: Json = { cwd: this.host.cwd, mcpServers: [], _meta: this.kind.meta?.({ agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }, this.host.instructions) }) {
-    this.session = (await this.agent!.request("session/new", shared, 60_000)).sessionId;
+  private async renew() {
+    this.session = (await this.agent!.request("session/new", this.shared, 60_000)).sessionId;
     this.settings.clear();
     this.seen = { count: 0, hash: fingerprint([]) };
   }
@@ -247,9 +334,11 @@ class Chat {
       const options: Json[] = params.options ?? [];
       const pick = (kind: string) => options.find((option) => option.kind === kind);
       try {
-        const asks = permissionsOf(params.toolCall, this.host.cwd);
+        const own = ownCall(params.toolCall);
+        // These ask by themselves when they need to, and asking here too would ask twice. Plan mode is held when they run.
+        const asks = own !== null && this.tools?.offers(own.name) ? [] : permissionsOf(params.toolCall, this.host.cwd);
         // "Ask first" is a promise to the user, and OpenCode's own default is to allow everything.
-        if (this.settings.get("mode") === "default") asks.at(-1)!.metadata.askFirst = true;
+        if (this.settings.get("mode") === "default" && asks.length > 0) asks.at(-1)!.metadata.askFirst = true;
         for (const ask of asks) await this.host.permit(this.sessionID, this.opencodeAgent, ask);
         if (this.cancelled) return { outcome: { outcome: "cancelled" } };
         const allowed = pick("allow_once") ?? pick("allow_always");
@@ -302,6 +391,7 @@ class Chat {
         };
         const abort = () => {
           if (over) return;
+          this.tools?.cancel();
           if (this.prompts > 0) { this.cancelled = true; this.agent?.notify("session/cancel", { sessionId: this.session }); void this.host.settle(this.sessionID).catch(() => {}); }
           close();
         };
@@ -315,6 +405,7 @@ class Chat {
         try {
           // A stopped turn has to be over first, or this message would join it.
           if (this.cancelled) await this.settled();
+          if (this.agent !== null && this.prompts === 0 && await this.host.locked(this.sessionID) !== this.lock) this.stop();
           if (this.agent === null || this.agent.closed) await this.start();
           let news = unseen(options.prompt, this.seen);
           // A message of the user's that came with the news of finished work still has to be sent.
@@ -338,7 +429,9 @@ class Chat {
           if (this.prompts === 0) {
             await this.set("model", want.model === "default" ? undefined : want.model);
             await this.set("thought_level", want.effort).catch(() => {});
-            await this.set("mode", want.mode).catch(() => {});
+            // Read now: the agent may have taken a while to start, and the switch may have moved since.
+            if (want.mode === "default") await this.askOrNot();
+            else await this.set("mode", want.mode).catch(() => {});
           }
           const blocks = await blocksOf(news.parts, (path) => readFile(path));
           for (const text of await this.host.refer(news.parts.map((part) => textOf([part])).join("\n"))) blocks.push({ type: "text", text });
@@ -359,6 +452,7 @@ class Chat {
             if (this.agent !== agent) return;
             this.prompts--;
             if (!this.cancelled) this.step?.fail(error);
+            if (agent.closed) this.stop();
           });
         } catch (error) { step.fail(error); } finally { pass(); }
       },
@@ -371,6 +465,7 @@ class Chat {
   }
 
   private async cancel() {
+    this.tools?.cancel();
     if (this.prompts > 0) this.agent?.notify("session/cancel", { sessionId: this.session });
     await this.settled();
   }
@@ -382,22 +477,24 @@ class Chat {
     this.missed = [];
   }
 
-  stop() { clearTimeout(this.timer); this.agent?.stop(); this.agent = null; this.prompts = 0; this.cancelled = false; }
+  stop() { clearTimeout(this.timer); this.agent?.stop(); this.agent = null; this.tools?.close(); this.tools = null; this.prompts = 0; this.cancelled = false; }
 }
 
 // OpenCode loads the plugin once per project folder and again when its files change; the agents outlive both.
-const chats: Map<string, Chat> = ((globalThis as Json).__opopencode_chats3 ??= new Map());
+const chats: Map<string, Chat> = ((globalThis as Json).__opopencode_chats5 ??= new Map());
 
 export function languageModel(kindID: string, model: string, host: Host): Json {
   const kind = KINDS[kindID]!;
   const doStream = async (options: Json) => {
     const headers = options.headers ?? {};
     const sessionID: string = headers["x-opopencode-session"] || randomUUID();
-    const want = { model, effort: headers["x-opopencode-effort"] || undefined, mode: headers["x-opopencode-agent"] === "plan" ? "plan" : kindID !== AGY ? undefined : headers["x-opopencode-agent"] === AUTO ? "auto" : "default" };
+    // Antigravity's own mode follows the session's Auto-approve switch. Plan's mode never does, and in `default`
+    // mode its permission requests still reach OpenCode, where Auto-approve answers what would ask.
+    const want = { model, effort: headers["x-opopencode-effort"] || undefined, mode: headers["x-opopencode-agent"] === "plan" ? "plan" : kindID !== AGY ? undefined : "default" };
     // Titles and summaries are requests of their own. In the chat's session they would become part of the conversation.
     if (headers["x-opopencode-kind"] !== "primary") {
       const quiet = kindID === AGY ? { ...kind, args: [...kind.args, "--gemini-dir", await toolless()] } : kind;
-      const once = new Chat(quiet, `once-${randomUUID()}`, { ...host, load: async () => undefined, save: async () => {}, wake: async () => {}, settle: async () => {}, refer: async () => [], permit: async () => { throw new Error("no tools"); }, ask: async () => null }, true);
+      const once = new Chat(quiet, `once-${randomUUID()}`, { ...host, load: async () => undefined, save: async () => {}, wake: async () => {}, settle: async () => {}, refer: async () => [], tools: () => [], auto: async () => false, locked: async () => null, holding: async () => null, messageOf: async () => undefined, permit: async () => { throw new Error("no tools"); }, ask: async () => null }, true);
       return { stream: once.run(options, { ...want, mode: undefined }) };
     }
     const key = `${kindID}:${sessionID}`;
@@ -427,6 +524,8 @@ export function languageModel(kindID: string, model: string, host: Host): Json {
 const chatsOf = (sessionID: string) => [...chats].filter(([key]) => key.endsWith(`:${sessionID}`));
 export const steer = (sessionID: string, text: string) => { for (const [, chat] of chatsOf(sessionID)) chat.steer(text); };
 export const interrupt = (sessionID: string, at: number) => { for (const [, chat] of chatsOf(sessionID)) chat.interrupt(at); };
+export const relock = () => { for (const chat of chats.values()) void chat.relock().catch(() => {}); };
+export const remode = () => { for (const chat of chats.values()) void chat.remode().catch(() => {}); };
 export const endChat = (sessionID: string) => { for (const [key, chat] of chatsOf(sessionID)) { chat.stop(); chats.delete(key); } };
 
 export interface Offer { models: { id: string; name: string; efforts: string[]; context: number }[]; commands: { name: string; description: string }[]; version?: string; error?: string }
@@ -445,7 +544,7 @@ export function offerOf(kindID: string, cwd: string, refresh = false): Promise<O
       if (update?.sessionUpdate === "usage_update" && update.size > 0) size = update.size;
     };
     try {
-      const about = await agent.request("initialize", initialize, 20_000);
+      const about = await agent.request("initialize", initialize, STARTUP);
       const created = await agent.request("session/new", { cwd, mcpServers: [] }, 30_000);
       const option = (options: Json, id: string) => (options ?? []).find((each: Json) => each.id === id);
       const values = (found: Json): Json[] => (found?.options ?? []).flatMap((each: Json) => each.options ?? [each]);

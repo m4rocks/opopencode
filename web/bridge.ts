@@ -1,7 +1,7 @@
 type Json = any;
 type Waiting = { type: string; resolve: (message: Json) => void; reject: (error: Error) => void };
 
-const ANSWERS: Record<string, string[]> = { list: ["rows"], open: ["item"], diff: ["diff"], comment: ["done", "item"], act: ["done"] };
+const ANSWERS: Record<string, string[]> = { list: ["rows"], open: ["item"], diff: ["diff"], comment: ["done", "item"], act: ["done"], choices: ["choices"] };
 const waiting = new Map<number, Waiting>();
 let last = 0;
 
@@ -21,8 +21,9 @@ export function connect(unasked: (message: Json) => void): () => void {
   // The app adds its side of the bridge after the page has loaded, so this asks until it answers.
   const ready = setInterval(() => tell({ type: "ready", id: 0 }), 250);
   const read = (event: Json) => {
-    clearInterval(ready);
     const message = event.detail;
+    // The first answer to "ready" ends the greeting; another request answered sooner must not.
+    if (message.type === "colors" || (message.id ?? 0) === 0) clearInterval(ready);
     const fits = ([, each]: [number, Waiting]) => message.type === "error" || ANSWERS[each.type]!.includes(message.type);
     const id = message.id ?? [...waiting].filter(fits).at(-1)?.[0];
     const found = message.type === "colors" ? undefined : waiting.get(id);

@@ -1,0 +1,252 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { after } from "node:test";
+
+import { AGY, endChat, type Host, interrupt, KINDS, languageModel } from "../src/acp.ts";
+import { type Offered, ownCall, problemWith, ToolServer } from "../src/mcp.ts";
+
+type Json = any;
+const folder = mkdtempSync(join(tmpdir(), "opopencode-mcp-"));
+after(() => rm(folder, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));
+// Titles and summaries run from a settings folder in the user's home.
+process.env.HOME = process.env.USERPROFILE = folder;
+
+const tool = (name: string, execute: Offered["execute"], more: Partial<Offered> = {}): Offered => ({ name, description: `Does ${name}`, input: { type: "object", properties: { command: { type: "string" } }, required: [], additionalProperties: false }, execute, ...more });
+const auth = (entry: Json) => ({ authorization: entry.headers[0].value, "content-type": "application/json" });
+const post = (entry: Json, message: Json, headers: Json = {}, signal?: AbortSignal) => fetch(entry.url, { method: "POST", headers: { ...auth(entry), ...headers }, body: typeof message === "string" ? message : JSON.stringify(message), signal });
+let ids = 0;
+const rpc = async (entry: Json, method: string, params: Json = {}, signal?: AbortSignal): Promise<Json> => (await post(entry, { jsonrpc: "2.0", id: ++ids, method, params }, {}, signal)).json();
+const callTool = async (entry: Json, name: string, input: Json = {}, signal?: AbortSignal) => (await rpc(entry, "tools/call", { name, arguments: input }, signal)).result;
+const until = async (done: () => unknown) => { for (let tries = 0; !done(); tries++) { assert.ok(tries < 200, "it never happened"); await new Promise((resolve) => setTimeout(resolve, 20)); } };
+/** A tool that ends only when told to, or when it is stopped. */
+const slow = () => {
+  const state = { stopped: false, runs: 0, finish: (_: string) => {} };
+  return { state, tool: tool("slow", (_, call) => new Promise((resolve, reject) => { state.runs++; state.finish = (content) => resolve({ content }); call.signal.addEventListener("abort", () => { state.stopped = true; reject(new Error("aborted")); }); })) };
+};
+const serve = async (t: Json, tools: Offered[], patience = 10_000, context: Json = async () => ({ sessionID: "s" })) => {
+  const server = await ToolServer.start({ tools: () => tools, context, patience });
+  t.after(() => server.close());
+  return server;
+};
+
+test("an MCP client can start, list and call", async (t) => {
+  const { entry } = await serve(t, [tool("echo", async (input, call) => ({ content: `${input.command} for ${call.sessionID}` }), { reads: true }), tool("broken", async () => { throw new Error("It broke"); })]);
+  assert.equal(entry.type, "http");
+  assert.match(entry.url, /^http:\/\/127\.0\.0\.1:\d+\//);
+  const started = (await rpc(entry, "initialize", { protocolVersion: "2025-06-18", capabilities: {} })).result;
+  assert.equal(started.protocolVersion, "2025-06-18");
+  assert.ok(started.capabilities.tools);
+  // A client that wants a version this server lacks is offered one it has.
+  assert.equal((await rpc(entry, "initialize", { protocolVersion: "1999-01-01" })).result.protocolVersion, "2025-11-25");
+  const told = await post(entry, { jsonrpc: "2.0", method: "notifications/initialized" });
+  assert.deepEqual([told.status, await told.text()], [202, ""]);
+  assert.deepEqual((await rpc(entry, "ping")).result, {});
+  const { tools } = (await rpc(entry, "tools/list")).result;
+  assert.deepEqual(tools.map((each: Json) => each.name), ["echo", "broken", "wait_for_tool"]);
+  assert.equal(tools[0].inputSchema.type, "object");
+  assert.deepEqual(tools.map((each: Json) => each.annotations?.readOnlyHint === true), [true, false, true]);
+  assert.deepEqual(await callTool(entry, "echo", { command: "hi" }), { content: [{ type: "text", text: "hi for s" }] });
+  assert.deepEqual(await callTool(entry, "broken"), { content: [{ type: "text", text: "It broke" }], isError: true });
+  assert.match((await callTool(entry, "echo", { command: 5 })).content[0].text, /command must be a string/);
+  assert.equal((await rpc(entry, "tools/call", { name: "nope" })).error.code, -32602);
+  assert.equal((await rpc(entry, "resources/list")).error.code, -32601);
+});
+
+test("only the agent it was started for gets in", async (t) => {
+  let ran = 0;
+  const { entry } = await serve(t, [tool("run", async () => { ran++; return { content: "" }; })]);
+  const other = await serve(t, []);
+  const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "run", arguments: {} } };
+  assert.equal((await post(entry, call, { authorization: "" })).status, 401);
+  assert.equal((await post(entry, call, { authorization: other.entry.headers[0].value })).status, 401);
+  assert.equal((await post(entry, call, { origin: "http://127.0.0.1" })).status, 403);
+  // fetch won't send another Host, which a page under a rebound name would.
+  const rebound = await new Promise((resolve, reject) => request(entry.url, { method: "POST", headers: { ...auth(entry), host: "evil.example" } }, (answer) => { answer.resume(); resolve(answer.statusCode); }).on("error", reject).end(JSON.stringify(call)));
+  assert.equal(rebound, 403);
+  assert.equal((await fetch(entry.url, { headers: auth(entry) })).status, 405);
+  assert.equal((await post(entry, "{")).status, 400);
+  assert.equal((await post(entry, [call])).status, 400);
+  assert.equal((await post(entry, call, { "mcp-protocol-version": "1999-01-01" })).status, 400);
+  assert.equal(ran, 0);
+  assert.equal((await post(entry, call, { "mcp-protocol-version": "2025-11-25" })).status, 200);
+  assert.equal(ran, 1);
+});
+
+test("a tool that outlasts the agent's patience is handed over, not run twice", async (t) => {
+  const { tool: waiting, state } = slow();
+  const { entry } = await serve(t, [waiting], 60);
+  const first = await callTool(entry, "slow");
+  assert.notEqual(first.isError, true);
+  const id = /id "(\w+)"/.exec(first.content[0].text)![1]!;
+  assert.match((await callTool(entry, "wait_for_tool", { id })).content[0].text, new RegExp(`id "${id}"`));
+  state.finish("done at last");
+  assert.equal((await callTool(entry, "wait_for_tool", { id })).content[0].text, "done at last");
+  assert.equal(state.runs, 1);
+  assert.equal((await callTool(entry, "wait_for_tool", { id })).isError, true);
+});
+
+test("cancelling a call stops its tool; cancelling a wait doesn't", async (t) => {
+  const { tool: waiting, state } = slow();
+  const server = await serve(t, [waiting], 300);
+  const { entry } = server;
+  const hungUp = new AbortController();
+  const lost = callTool(entry, "slow", {}, hungUp.signal).catch(() => {});
+  await until(() => state.runs === 1);
+  hungUp.abort();
+  await lost;
+  await until(() => state.stopped);
+
+  state.stopped = false;
+  const told = post(entry, { jsonrpc: "2.0", id: "x1", method: "tools/call", params: { name: "slow", arguments: {} } });
+  await until(() => state.runs === 2);
+  await post(entry, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "x1" } });
+  await told;
+  assert.equal(state.stopped, true);
+
+  state.stopped = false;
+  const id = /id "(\w+)"/.exec((await callTool(entry, "slow")).content[0].text)![1]!;
+  const left = new AbortController();
+  const wait = callTool(entry, "wait_for_tool", { id }, left.signal).catch(() => {});
+  setTimeout(() => left.abort(), 50);
+  await wait;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(state.stopped, false);
+  server.close();
+  assert.equal(state.stopped, true);
+  await assert.rejects(rpc(entry, "ping"));
+});
+
+test("only the plugin's own tools are taken for its own", () => {
+  const name = (call: Json) => ownCall(call)?.name;
+  assert.deepEqual(ownCall({ name: "mcp_opopencode_run_check", rawInput: { command: "npm test", toolSummary: "Test" } }), { name: "run_check", input: { command: "npm test" } });
+  assert.equal(name({ name: "call_mcp_tool", rawInput: { ServerName: "opopencode", ToolName: "usage_limits", Arguments: {} } }), "usage_limits");
+  assert.equal(name({ name: "call_mcp_tool", rawInput: { ServerName: "other", ToolName: "usage_limits" } }), undefined);
+  assert.equal(name({ name: "run_command", title: "Run mcp_opopencode_usage_limits", rawInput: { CommandLine: "mcp_opopencode_usage_limits" } }), undefined);
+  assert.equal(name({ title: "mcp_opopencode_usage_limits" }), undefined);
+  assert.equal(name({ name: "mcp_other_opopencode_run_check" }), undefined);
+});
+
+test("input is checked as deep as the schema goes", () => {
+  const schema = { type: "object", properties: { options: { type: "array", items: { type: "object", properties: { label: { type: "string" } }, required: ["label"] } }, count: { type: "integer" } }, required: ["options"], additionalProperties: false };
+  assert.equal(problemWith(schema, { options: [{ label: "a" }], count: 2 }), null);
+  for (const bad of [{}, { options: "a" }, { options: [{}] }, { options: [], count: 1.5 }, { options: [], extra: 1 }, { options: null }, [], null]) assert.notEqual(problemWith(schema, bad), null, JSON.stringify(bad));
+});
+
+// An agent that does as the prompt says: {"call": tool, "input": …} calls a tool of the first MCP server, after asking.
+const AGENT = `
+import { createInterface } from "node:readline";
+const write = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+const update = (update) => write({ method: "session/update", params: { update } });
+const answers = new Map();
+let server, opened, calls = 0;
+const post = (method, params) => fetch(server.url, { method: "POST", headers: { "content-type": "application/json", [server.headers[0].name]: server.headers[0].value }, body: JSON.stringify({ jsonrpc: "2.0", id: ++calls, method, params }) }).then((answer) => answer.json());
+const prompt = async (id, text) => {
+  let said = text;
+  try {
+    const { call, input = {}, server: named = "opopencode" } = JSON.parse(text);
+    const toolCall = { toolCallId: "c" + process.pid + "_" + (calls + 1), name: "mcp_" + named + "_" + call, kind: "other", title: "Run " + call, rawInput: { ...input, toolSummary: "x" } };
+    update({ sessionUpdate: "tool_call", status: "in_progress", ...toolCall });
+    const ask = "ask" + toolCall.toolCallId;
+    const answer = await new Promise((resolve) => { answers.set(ask, resolve); write({ id: ask, method: "session/request_permission", params: { toolCall, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }] } }); });
+    const result = answer.outcome.optionId !== "yes" ? "denied" : named !== "opopencode" ? "ran elsewhere" : (await post("tools/call", { name: call, arguments: input })).result.content[0].text;
+    update({ sessionUpdate: "tool_call_update", status: "completed", toolCallId: toolCall.toolCallId, name: toolCall.name, content: [{ content: { text: result } }] });
+    said = result;
+  } catch (error) { if (text.startsWith("{")) said = "error " + error.message; }
+  if (text === "opened") said = JSON.stringify(opened);
+  update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: said } });
+  write({ id, result: { stopReason: "end_turn" } });
+};
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params, result } = JSON.parse(line);
+  if (method === undefined) { answers.get(id)?.(result); return; }
+  if (method === "initialize") return write({ id, result: { agentCapabilities: { mcpCapabilities: { http: !process.env.NO_HTTP }, sessionCapabilities: { resume: {} } } } });
+  if (method === "session/new" || method === "session/resume") { server = params.mcpServers[0]; opened = { method, servers: params.mcpServers, meta: params._meta }; return write({ id, result: { sessionId: "one" } }); }
+  if (method === "session/prompt") return void prompt(id, params.prompt.at(-1).text);
+  if (id !== undefined) write({ id, result: {} });
+}).on("close", () => process.exit());
+`;
+const script = join(folder, "agent.mjs");
+writeFileSync(script, AGENT);
+Object.assign(KINDS[AGY]!, { program: process.execPath, args: [script] });
+
+const lend = (tools: Offered[], permit: Host["permit"] = async () => {}) => {
+  const stored = new Map<string, Json>();
+  const host: Host = { cwd: folder, instructions: "", load: async (key) => stored.get(key), save: async (key, value) => { stored.set(key, value); }, permit, ask: async () => null, settle: async () => {}, refer: async () => [], wake: async () => {}, tools: () => tools, auto: async () => false, locked: async () => null, holding: async () => null, messageOf: async (sessionID) => `message of ${sessionID}` };
+  return host;
+};
+/** One turn of a chat, as OpenCode runs it: the whole conversation goes along every time. */
+const chat = (t: Json, sessionID: string, host: Host) => {
+  t.after(() => endChat(sessionID));
+  const prompt: Json[] = [];
+  return async (text: string, agent = "build", kind = "primary") => {
+    prompt.push({ role: "user", content: [{ type: "text", text }] });
+    const done = await languageModel(AGY, "default", host).doGenerate({ prompt: [...prompt], headers: { "x-opopencode-session": sessionID, "x-opopencode-kind": kind, "x-opopencode-agent": agent } });
+    prompt.push({ role: "assistant", content: done.content });
+    return done.content[0].text as string;
+  };
+};
+
+test("an agent's call to a plugin tool runs as its session, and only the tool itself asks", async (t) => {
+  const asked: string[] = [];
+  const calls: Json[] = [];
+  const say = chat(t, "ses_a", lend([tool("run_check", async (_, call) => { calls.push(call); return { content: "Passed" }; })], async (_, __, request) => { asked.push(request.action); }));
+  assert.equal(await say('{"call":"run_check","input":{"command":"x"}}'), "Passed");
+  assert.deepEqual(asked, []);
+  const { signal, id, ...call } = calls[0];
+  // "Ask first" is what Build means with Antigravity, so the tool's own question has to carry it.
+  assert.deepEqual(call, { sessionID: "ses_a", agent: "build", messageID: "message of ses_a", metadata: { opopencode: true, askFirst: true } });
+  assert.match(id, /^op_c\d+_1$/);
+  assert.ok(signal instanceof AbortSignal);
+  // Another server's tool, and a name the plugin doesn't offer, are the user's to allow.
+  assert.equal(await say('{"call":"run_check","server":"other"}'), "ran elsewhere");
+  await say('{"call":"invented"}');
+  assert.equal(asked.length, 2);
+  assert.equal(calls.length, 1);
+});
+
+test("in Plan mode only tools that read run", async (t) => {
+  let ran = 0;
+  const say = chat(t, "ses_plan", lend([tool("change", async () => { ran++; return { content: "changed" }; }), tool("look", async () => ({ content: "looked" }), { reads: true })]));
+  assert.match(await say('{"call":"change"}', "plan"), /Plan mode/);
+  assert.equal(ran, 0);
+  assert.equal(await say('{"call":"look"}', "plan"), "looked");
+  assert.equal(await say('{"call":"change"}', "build"), "changed");
+});
+
+test("a resumed session gets the new server, and nothing is left listening", async (t) => {
+  const host = lend([tool("look", async () => ({ content: "looked" }), { reads: true })]);
+  const say = chat(t, "ses_r", host);
+  const first = JSON.parse(await say("opened"));
+  assert.equal(first.method, "session/new");
+  assert.deepEqual(first.meta.antigravity.eagerMcpServers, ["opopencode"]);
+  endChat("ses_r");
+  await assert.rejects(rpc(first.servers[0], "ping"));
+  const second = JSON.parse(await say("opened"));
+  assert.equal(second.method, "session/resume");
+  assert.notEqual(second.servers[0].headers[0].value, first.servers[0].headers[0].value);
+  assert.equal(await say('{"call":"look"}'), "looked");
+  endChat("ses_r");
+  await assert.rejects(rpc(second.servers[0], "ping"));
+});
+
+test("titles, summaries and agents without HTTP get no tools", async (t) => {
+  const host = lend([tool("look", async () => ({ content: "looked" }))]);
+  for (const kind of ["title", "compaction"]) assert.deepEqual(JSON.parse(await chat(t, `ses_${kind}`, host)("opened", "build", kind)).servers, []);
+  KINDS[AGY]!.env.NO_HTTP = "1";
+  t.after(() => { delete KINDS[AGY]!.env.NO_HTTP; });
+  assert.deepEqual(JSON.parse(await chat(t, "ses_plain", host)("opened")).servers, []);
+});
+
+test("Stop ends the tool that is running", async (t) => {
+  const { tool: waiting, state } = slow();
+  const say = chat(t, "ses_stop", lend([waiting]));
+  const turn = say('{"call":"slow"}').catch(() => {});
+  await until(() => state.runs === 1);
+  interrupt("ses_stop", Date.now());
+  await turn;
+  assert.equal(state.stopped, true);
+});

@@ -1,6 +1,14 @@
-// Bundles the React page into a string module: the desktop app reads only script files from a plugin's folder.
-import { writeFile } from "node:fs/promises";
+import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import { build } from "esbuild";
+
+// The server half in one file, so an update is never half old and half new. The language server it starts is a program
+// of its own, found beside it.
+await rm("dist", { recursive: true, force: true });
+await mkdir("dist");
+await build({ entryPoints: ["src/index.ts"], bundle: true, platform: "node", format: "esm", target: "es2023", external: ["bun:sqlite", "@opencode/*"], outfile: "dist/server.js", logLevel: "warning" });
+for (const name of ["typescript-language-server.mjs", "typescript-language-server.LICENSE"]) await copyFile(`src/lsp/${name}`, `dist/${name}`);
+
+// Bundles the React page into a string module: the desktop app reads only script files from a plugin's folder.
 
 // What people wrote on GitHub must not reach the network by being shown. Scripts stay out through the sanitizer; the
 // policy doesn't name them, as the app adds its side of the bridge with one.

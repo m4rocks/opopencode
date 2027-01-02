@@ -6,7 +6,8 @@ import { join, relative } from "node:path";
 import { run } from "./run.ts";
 
 type Json = any;
-export interface Computer { name: string; url: string; token: string }
+/** `urls`: its other addresses that are its alone, to know it again where the user added it by one of them. */
+export interface Computer { name: string; url: string; token: string; urls?: string[] }
 export interface Store { get(key: string): Promise<any>; set(key: string, value: any): Promise<void> }
 
 const KEY = "computers";
@@ -24,6 +25,7 @@ export interface Invite { code: string; urls: string[] }
 const isLoopback = (url: string) => /^(localhost|127\..*|\[::1\])$/.test(new URL(url).hostname);
 /** Tailscale's addresses work from any network, so they are tried before the home network's. */
 const isTailscale = (url: string) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(new URL(url).hostname);
+const isPrivate = (url: string) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|\[f[cde])/.test(new URL(url).hostname);
 /** The addresses another computer can use, the best first. */
 export const reachable = (urls: string[]): string[] => urls.filter((url) => !isLoopback(url)).sort((a, b) => Number(isTailscale(b)) - Number(isTailscale(a)));
 
@@ -32,6 +34,20 @@ export class Computers {
   constructor(store: Store) { this.store = store; }
 
   async list(): Promise<Computer[]> { return (await this.store.get(KEY)) ?? []; }
+
+  /** The linked computers with all addresses they go by now. One that is off keeps those it had. */
+  async known(): Promise<Computer[]> {
+    const found = new Map<string, string[]>();
+    await Promise.all((await this.list()).map(async (computer) => {
+      const info = await ask(computer, "GET", "/api/info", undefined, 3_000).catch(() => null);
+      // A home network's address may be another computer's elsewhere.
+      if (Array.isArray(info?.urls)) found.set(computer.url, info.urls.filter((url: Json) => typeof url === "string" && URL.canParse(url) && (isTailscale(url) || (url.startsWith("https:") && !isLoopback(url) && !isPrivate(url)))));
+    }));
+    if ((await this.list()).some((each) => found.has(each.url) && found.get(each.url)!.join() !== (each.urls ?? []).join())) {
+      await this.change((all) => all.map((each) => (found.has(each.url) ? { ...each, urls: found.get(each.url)! } : each)));
+    }
+    return this.list();
+  }
 
   /** Redeems a one-time link from `opencode pair` (or Settings, Pairing) on the other computer. */
   async link(text: string): Promise<string> {
@@ -61,8 +77,7 @@ export class Computers {
     if (!answer.ok) throw new Error(answer.status === 401 ? "That link expired or was already used" : `That computer answered ${answer.status}`);
     const { token } = (await answer.json()) as { token: string };
     const name = called ?? await this.nameOf(url, token);
-    const others = (await this.list()).filter((each) => each.url !== url && each.name.toLowerCase() !== name.toLowerCase());
-    await this.store.set(KEY, [...others, { name, url, token }]);
+    await this.change((all) => [...all.filter((each) => each.url !== url && each.name.toLowerCase() !== name.toLowerCase()), { name, url, token }]);
     return name;
   }
 
@@ -72,7 +87,14 @@ export class Computers {
     return isAddress(told) ? await plugin({ name: told, url, token }, "name").catch(() => told) : told.split(".")[0]!;
   }
 
-  async forget(name: string) { await this.store.set(KEY, (await this.list()).filter((each) => each.name.toLowerCase() !== name.toLowerCase())); }
+  forget(name: string) { return this.change((all) => all.filter((each) => each.name.toLowerCase() !== name.toLowerCase())); }
+
+  // One at a time, however many project folders have the plugin open, or two links at once would lose one.
+  private change(work: (all: Computer[]) => Computer[]): Promise<void> {
+    const next = lock.last.catch(() => {}).then(async () => this.store.set(KEY, work(await this.list())));
+    lock.last = next;
+    return next;
+  }
 
   /** Forgets a computer and has it forget this one. One that is off keeps its side until it is removed there too. */
   async part(name: string): Promise<void> {
@@ -90,6 +112,8 @@ export class Computers {
 }
 
 class Unreachable extends Error {}
+
+const lock: { last: Promise<unknown> } = ((globalThis as Json).__opopencode_computers ??= { last: Promise.resolve() });
 
 export async function ask(computer: Computer, method: string, path: string, body?: Json, timeout = 20_000): Promise<Json> {
   const answer = await fetch(`${computer.url}${path}`, {
@@ -138,15 +162,16 @@ export async function start(computer: Computer, directory: string, text: string)
 }
 
 /** Calls this same plugin on another computer. Its plugins load on first use, so a cold one is asked again. */
-export async function plugin(computer: Computer, method: string, input: Json = {}, timeout?: number): Promise<Json> {
+export async function plugin(computer: Computer, method: string, input: Json = {}, timeout?: number, patience = 15): Promise<Json> {
   for (let tries = 0; ; tries++) {
     try {
       const { output } = await ask(computer, "POST", `/api/rpc/opopencode/${method}`, { input }, timeout);
       if (output.error) throw new Error(output.error);
       return output.value;
     } catch (error) {
+      if (String(error).includes("rpc.method_not_found")) throw new Error(`${computer.name} runs an older OPopencode. Update it below.`);
       if (!String(error).includes("rpc.unavailable")) throw error;
-      if (tries === 15) throw new Error(`${computer.name} doesn't have OPopencode`);
+      if (tries === patience) throw new Error(`${computer.name} doesn't have OPopencode`);
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   }

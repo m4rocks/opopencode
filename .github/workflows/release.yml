@@ -1,0 +1,43 @@
+# Puts a built copy on the `release` branch when a version tag is pushed, which is what people install:
+# OpenCode runs no build step for a plugin, and following `main` would offer an update for every commit.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - name: The tag, package.json and plugin.toml name the same version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          test "v$version" = "$GITHUB_REF_NAME"
+          grep -qx "version = \"$version\"" gui/plugin.toml
+      - run: npm run build
+      - run: npm run check
+      - name: Push the built copy
+        run: |
+          git config user.name "$(git log -1 --format=%an)"
+          git config user.email "$(git log -1 --format=%ae)"
+          node scripts/release.mjs /tmp/release
+          git fetch origin release:release || git branch release "$(git commit-tree "$(git mktree </dev/null)" -m 'Start the release branch')"
+          git worktree add --no-checkout /tmp/tree release
+          mv /tmp/tree/.git /tmp/release/.git
+          cd /tmp/release
+          git add --all --force
+          git diff --cached --quiet || git commit -m "OPopencode $GITHUB_REF_NAME"
+          git push origin release
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
