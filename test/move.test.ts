@@ -26,7 +26,7 @@ test("unpushed commits go along, and a folder inside the project stays that fold
   const { a, b, here, there, session } = await pair();
   put(here, "extra.txt", "committed\n"); git(here, "add", "-A"); git(here, "commit", "-qm", "unpushed"); put(here, "edit.txt", "dirty\n");
   a.sessions.get(session)!.info.location.directory = join(here, "sub");
-  const before = state(there);
+  const [before, main] = [all(there), git(there, "rev-parse", "main")];
   const moved = await a.moves.send(session, "there");
   const root = git(moved.directory, "rev-parse", "--show-toplevel");
   assert.equal(realpathSync(moved.directory), realpathSync(join(root, "sub")));
@@ -36,8 +36,8 @@ test("unpushed commits go along, and a folder inside the project stays that fold
   // `main` there is at another commit, so it keeps its place and the work is on a branch of its own.
   assert.match(git(root, "branch", "--show-current"), /^main-\w{6}$/);
   assert.match(moved.note, /worktree of its own/);
-  assert.equal(JSON.stringify(all(there)), JSON.stringify(JSON.parse(before)[0]));
-  assert.equal(git(there, "rev-parse", "main"), JSON.parse(before)[2]);
+  assert.equal(JSON.stringify(all(there)), JSON.stringify(before));
+  assert.equal(git(there, "rev-parse", "main"), main);
   assert.deepEqual(open(b), [session]);
 });
 
