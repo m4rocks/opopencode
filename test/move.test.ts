@@ -10,7 +10,7 @@ import { choose, isSafe, moveMethods, moveTools, Moves, remoteName } from "../sr
 import { ask } from "../src/computers.ts";
 
 type Json = any;
-const scratch = realpathSync(mkdtempSync(join(tmpdir(), "move-test-")));
+const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "move-test-")));
 const closers: (() => void)[] = [];
 after(() => { for (const close of closers) close(); rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }); });
 
