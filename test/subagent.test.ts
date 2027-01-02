@@ -104,3 +104,33 @@ test("with OpenCode's tool off it says so", async (t) => {
   const { call } = await setup(t, { off: true });
   assert.deepEqual(await call(TASK), { text: "OpenCode's subagent tool is off", failed: true });
 });
+
+test("stop during agent lookup does not open a new question",async ()=>{
+  const stop = new AbortController();
+  const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const asks:any[]=[];
+  const tool = subagentTool({
+    tool:{list:async()=>[{id:"subagent",execute:async()=>{throw Error("unexpected child")}}]},
+    agent:{list:async()=>{entered.resolve(); await finish.promise; return [
+      {id:"build",mode:"primary",permissions:[{action:"*",resource:"*",effect:"allow"}]},
+      {id:"general",mode:"subagent"}
+    ]}},
+    permission:{assert:async (request:any)=>{asks.push(request)}}
+  });
+  const result = tool.execute({agent:"general",prompt:"hello",description:"say hello"}, {agent:"build",metadata:{askFirst:true},signal:stop.signal});
+  await entered.promise;
+  stop.abort();
+  assert.equal(asks.length,0);
+  finish.resolve();
+  await assert.rejects(result,/Stopped/);
+  assert.equal(asks.length,0);
+});
+test("native refusal with feedback reaches ACP",async t=>{
+  const err = Object.assign(new Error(""),{error:{feedback:"Use explore instead"}});
+  const tool=subagentTool({tool:{list:async()=>[{id:"subagent",execute:async()=>{throw err}}]}});
+  const server=await ToolServer.start({tools:()=>[tool],context:async()=>({agent:"build",metadata:{}}),patience:1000});
+  t.after(()=>server.close());
+  const response=await fetch(server.entry.url,{method:"POST",headers:{authorization:server.entry.headers[0].value,"content-type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"subagent",arguments:{agent:"general",prompt:"hello",description:"say hello"}}})});
+  const reply:any=await response.json();
+  assert.equal(reply.result.content[0].text,"Use explore instead");
+});

@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { type Computer, configFolder, plugin } from "./computers.ts";
+import { matchesInstalled } from "./skills.ts";
 
 type Json = any;
 /** One synced thing: `skill/<name>`, `file/<path in the config folder>` or `config/<top-level key>`. */
@@ -268,6 +269,11 @@ interface Saved { id: string; met: string[]; items: Record<string, Kept>; /** It
 const running: { locks: Map<string, Promise<unknown>>; timer?: NodeJS.Timeout; owners: Set<() => Promise<void>>; syncs: Map<string, Promise<Report>>; last: Map<string, Json> } =
   ((globalThis as Json).__opopencode_sync ??= { locks: new Map(), owners: new Set(), syncs: new Map(), last: new Map() });
 
+/** Whether a skill's record is about the files in `folder`. */
+async function describes(folder: string, record: Buffer | undefined): Promise<boolean> {
+  try { const { files } = JSON.parse(String(record)); return plain(files) && matchesInstalled(folder, files); } catch { return false; }
+}
+
 export class Sync {
   private readonly config: string;
   private readonly data: string;
@@ -311,7 +317,8 @@ export class Sync {
       /** Config changes, written together at the end. */
       const edits = new Map<string, Kept>();
 
-      for (const [key, { left = [], ...item }] of Object.entries(theirs.items)) {
+      // A record says what its skill is, so the skill goes first.
+      for (const [key, { left = [], ...item }] of Object.entries(theirs.items).sort(([a], [b]) => Number(RECORD.test(a.slice(5))) - Number(RECORD.test(b.slice(5))))) {
         const mine = saved.items[key];
         const here = scan.found.get(key);
         const name = key.slice(key.indexOf("/") + 1);
@@ -353,6 +360,8 @@ export class Sync {
           }
           const files = decode(key, content);
           if (hashFiles(files) !== item.hash) { skip("it changed on the way"); continue; }
+          // That of another skill by the same name, or of none here, would name the wrong source or keep the name taken.
+          if (RECORD.test(name) && !(await describes(join(this.config, dirname(name)), files[""]))) continue;
           if (await this.replace(saved, key, here?.hash, backup, files)) { this.end(saved, key, item); report.changed.push(key); }
           else skip("it changed during the sync");
         } catch (error) {

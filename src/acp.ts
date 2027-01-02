@@ -5,6 +5,7 @@
 // harness is turned into a bare model, which Google's terms don't allow. The plugin's tools reach them as an MCP server,
 // beside their own.
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -176,6 +177,8 @@ class Chat {
   private tools: ToolServer | null = null;
   /** Calls to the plugin's tools that the agent announced and hasn't ended, oldest first. MCP doesn't say which one it is. */
   private calls: { id: string; name: string }[] = [];
+  /** What the running process is held to. */
+  private rules = "";
   private session = "";
   private settings = new Map<string, string>();
   private seen: Seen = { count: 0, hash: fingerprint([]) };
@@ -300,6 +303,13 @@ class Chat {
   /** What the agent's session is opened with. The tools' address and secret are new with every process. */
   private get shared(): Json { return { cwd: this.host.cwd, mcpServers: this.tools === null ? [] : [this.tools.entry], _meta: this.kind.meta?.(this.initialized, this.host.instructions) }; }
 
+  /** The lock was switched, or covers another worktree since. A running process can't be given new rules. */
+  private async outdated(): Promise<boolean> {
+    if (await this.host.locked(this.sessionID) !== this.lock) return true;
+    const spec = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
+    return spec !== null && readFileSync(spec, "utf8") !== this.rules;
+  }
+
   private async start(): Promise<void> {
     this.tools?.close();
     this.tools = null;
@@ -307,6 +317,7 @@ class Chat {
     this.lock = await this.host.locked(this.sessionID);
     // The system holds the whole process, so the agent's own tools are held as OpenCode's are.
     const spec = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
+    this.rules = spec === null ? "" : readFileSync(spec, "utf8");
     const held = spec === null ? { program: this.kind.program, env: {} } : wrap(spec, this.kind.program);
     const agent = new Agent(held.program, this.kind.args, { cwd: this.host.cwd, env: { ...this.kind.env, ...held.env } });
     agent.onUpdate = (update) => this.follow(update);
@@ -412,7 +423,7 @@ class Chat {
         try {
           // A stopped turn has to be over first, or this message would join it.
           if (this.cancelled) await this.settled();
-          if (this.agent !== null && this.prompts === 0 && await this.host.locked(this.sessionID) !== this.lock) this.stop();
+          if (this.agent !== null && this.prompts === 0 && await this.outdated()) this.stop();
           if (this.agent === null || this.agent.closed) await this.start();
           let news = unseen(options.prompt, this.seen, this.single);
           // A message of the user's that came with the news of finished work still has to be sent.
