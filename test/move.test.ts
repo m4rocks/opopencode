@@ -30,7 +30,7 @@ const said = (words: string) => ({ id: id("msg"), type: "user", text: words, tim
 async function computer(name: string, linked: Map<string, Json>) {
   const sessions = new Map<string, { info: Json; messages: Json[] }>();
   const saved = new Map<string, Json>();
-  const fake = { name, sessions, saved, projects: [] as string[], active: new Set<string>(), inbox: [] as Json[], news: [] as Json[], choice: { auto: null as boolean | null, lock: false }, chosen: [] as Json[], unlockable: false, sides: [] as Json[], prompts: [] as Json[], calls: [] as string[], fail: (_call: string): void | "drop" | "deaf" | Promise<void> => {}, moves: null as unknown as Moves, home: mkdtempSync(join(scratch, `${name}-worktrees-`)), url: "" };
+  const fake = { name, sessions, saved, projects: [] as string[], active: new Set<string>(), inbox: [] as Json[], shells: [] as Json[], jobs: [] as Json[], news: [] as Json[], choice: { auto: null as boolean | null, lock: false }, chosen: [] as Json[], unlockable: false, sides: [] as Json[], prompts: [] as Json[], calls: [] as string[], fail: (_call: string): void | "drop" | "deaf" | Promise<void> => {}, moves: null as unknown as Moves, home: mkdtempSync(join(scratch, `${name}-worktrees-`)), url: "" };
   const remove = (sessionID: string) => { sessions.delete(sessionID); for (const [child, { info }] of sessions) if (info.parentID === sessionID) remove(child); };
   const answer = async (method: string, url: URL, body: Json): Promise<[number, Json]> => {
     const path = url.pathname;
@@ -41,6 +41,8 @@ async function computer(name: string, linked: Map<string, Json>) {
     if (path === "/api/agent") return [200, { data: [{ id: "build" }] }];
     if (path === "/api/worktree/refresh") return [204, null];
     if (path === "/api/session/active") return [200, { data: Object.fromEntries([...fake.active].map((each) => [each, {}])) }];
+    if (path === "/api/shell") return [200, { data: fake.shells }];
+    if (path === "/api/experimental/job") return [200, { data: fake.jobs }];
     if (path === "/api/session") return [200, { data: [...sessions.values()].map((each) => each.info).filter((info) => info.parentID === url.searchParams.get("parentID")) }];
     if (path === "/api/experimental/session/import") {
       if (typeof body.info.location?.directory !== "string") return [400, { message: "Missing key" }];
@@ -55,7 +57,7 @@ async function computer(name: string, linked: Map<string, Json>) {
     const session = sessions.get(sessionID!);
     if (session === undefined) return [404, { _tag: "SessionNotFoundError" }];
     if (what === "export") return [200, { data: session }];
-    if (what === "inbox") return [200, { data: fake.inbox }];
+    if (what === "inbox") return [200, { data: fake.inbox.filter((each) => (each.sessionID === undefined ? !session.info.parentID : each.sessionID === sessionID)) }];
     if (what === "synthetic") { fake.news.push({ sessionID, ...body }); return [200, { data: {} }]; }
     if (what === "side") return [200, { data: fake.sides }];
     if (what === "prompt") { fake.prompts.push({ sessionID, text: body.text, archived: session.info.time.archived }); return [200, {}]; }
@@ -310,6 +312,43 @@ test("work done in a leftover folder isn't cleared away", async () => {
   assert.equal(get(there, "edit.txt").toString(), "worked on\n");
 });
 
+test("files changed there while a move fails are left alone", async () => {
+  const { a, b, here, there, session } = await pair();
+  change(here);
+  b.fail = (call) => { if (call.endsWith("/session/import")) { put(there, "edit.txt", "mine now\n"); throw new Error("disk full"); } };
+  await assert.rejects(a.moves.send(session, "there"), /disk full/);
+  assert.equal(get(there, "edit.txt").toString(), "mine now\n");
+  assert.deepEqual([open(a), b.sessions.size], [[session], 0]);
+});
+
+test("a move that falls through leaves the files another session arrived with", async () => {
+  const { a, b, here, there, session } = await pair();
+  change(here);
+  const second = id("ses");
+  a.sessions.set(second, { info: { ...structuredClone(a.sessions.get(session)!.info), id: second }, messages: [said("other")] });
+  a.fail = (call) => { if (call === `PATCH /api/session/${session}`) throw new Error("off"); };
+  b.fail = (call) => (call.endsWith("move.discard") ? "deaf" : undefined);
+  await assert.rejects(a.moves.send(session, "there"));
+  assert.equal((await a.moves.send(second, "there")).directory, there);
+  b.fail = () => {};
+  await assert.rejects(a.moves.send(session, "there"));
+  assert.equal(get(there, "edit.txt").toString(), "one\ntwo\n");
+});
+
+test("an archive whose answer gets lost leaves the session open here", async () => {
+  const setup = await pair();
+  change(setup.here);
+  let lost = false;
+  setup.a.fail = (call) => { if (call.startsWith("PATCH") && !lost) { lost = true; return "drop"; } };
+  await unmoved(setup, () => setup.a.moves.send(setup.session, "there"), /can't be reached/);
+});
+
+test("the project lock switched on during the move keeps the session here", async () => {
+  const setup = await pair();
+  setup.b.fail = (call) => { if (call.endsWith("move.receive")) setup.a.choice = { auto: null, lock: true }; };
+  await unmoved(setup, () => setup.a.moves.send(setup.session, "there"), /went on while it was being moved/);
+});
+
 test("what is said while it moves keeps it here", async () => {
   const setup = await pair();
   setup.b.fail = (call) => { if (call.endsWith("move.receive")) setup.a.sessions.get(setup.session)!.messages.push(said("wait")); };
@@ -334,6 +373,8 @@ test("the original is deleted once all of it is there, and kept when that isn't 
   const cases: Record<string, (setup: Awaited<ReturnType<typeof pair>>) => void> = {
     "an older version there": ({ b }) => { b.fail = (call) => (call.endsWith("move.holds") ? "deaf" : undefined); },
     "a message missing there": ({ b, session }) => { b.fail = (call) => { if (call.endsWith("move.holds")) b.sessions.get(session)!.messages.pop(); }; },
+    "a message sent after it moved": ({ a, b, session }) => { b.fail = (call) => { if (call.endsWith("move.holds")) a.sessions.get(session)!.messages.push(said("late")); }; },
+    "a message waiting here since": ({ a, b }) => { b.fail = (call) => { if (call.endsWith("move.holds")) a.inbox.push({ type: "user" }); }; },
     "a side thread": ({ a }) => { a.sides.push({ id: "ses_side" }); },
   };
   for (const [what, prepare] of Object.entries(cases)) {
@@ -351,6 +392,29 @@ test("the result of a command the user ran goes along for the agent's next turn"
   assert.deepEqual([open(b), b.news], [[session], [{ sessionID: session, text: "ran it", metadata: { source: "shell" }, resume: false }]]);
 });
 
+test("what waits for a subagent goes along, also under a new id", async () => {
+  const { a, b, session } = await pair();
+  const child = id("ses");
+  a.sessions.set(child, { info: { id: child, parentID: session, time: {}, location: { directory: a.projects[0] } }, messages: [] });
+  a.inbox.push({ sessionID: child, type: "synthetic", payload: { text: "for it" } });
+  b.sessions.set(session, { info: { id: session, time: { archived: 1 }, location: {} }, messages: [said("another")] });
+  const moved = await a.moves.send(session, "there");
+  assert.notEqual(moved.sessionID, session);
+  const arrived = [...b.sessions.values()].find((each) => each.info.parentID === moved.sessionID)!.info.id;
+  assert.deepEqual(b.news, [{ sessionID: arrived, text: "for it", resume: false }]);
+  assert.equal(a.sessions.size, 0);
+});
+
+test("a move that broke off is not finished with a conversation that went on since", async () => {
+  const { a, b, session } = await pair();
+  b.fail = (call) => (call.endsWith("move.finish") ? "drop" : undefined);
+  await assert.rejects(a.moves.send(session, "there"), /Move it again to finish/);
+  a.sessions.get(session)!.messages.push(said("later"));
+  b.fail = () => {};
+  await assert.rejects(a.moves.send(session, "there"), /already moved/);
+  assert.deepEqual(texts(a, session), ["one", "two", "later"]);
+});
+
 test("the project lock goes along, and where it can't be had nothing moves", async () => {
   const setup = await pair();
   const { a, b, session } = setup;
@@ -362,6 +426,33 @@ test("the project lock goes along, and where it can't be had nothing moves", asy
   assert.deepEqual([open(b), b.chosen], [[session], [[session, { auto: true, lock: true }]]]);
 });
 
+test("a session kept to its project doesn't go to a computer that wouldn't keep it there", async () => {
+  const setup = await pair();
+  setup.a.choice = { auto: null, lock: true };
+  const { receive } = setup.b.moves;
+  setup.b.moves.receive = async (parcel: Json) => { const { locked: _, ...old } = await receive.call(setup.b.moves, parcel); return old as Json; };
+  await unmoved(setup, () => setup.a.moves.send(setup.session, "there"), /too old to keep/);
+});
+
+test("a forked session's messages get new ids too", async () => {
+  const { a, b, session } = await pair();
+  const message = { ...said("one"), id: "msg_000000000001ABC_3" };
+  a.sessions.get(session)!.messages = [message];
+  b.sessions.set(session, { info: { id: session, time: { archived: 1 }, location: {} }, messages: [message, said("another")] });
+  const moved = await a.moves.send(session, "there");
+  assert.notEqual(moved.sessionID, session);
+  assert.deepEqual([texts(b, moved.sessionID), a.sessions.size], [["one"], 0]);
+});
+
+test("a git project inside the project doesn't stop a failed move from being undone", async () => {
+  const setup = await pair();
+  change(setup.here);
+  const inner = join(setup.here, "inner");
+  mkdirSync(inner); git(inner, "init", "-q"); put(inner, "a", "a"); git(inner, "add", "-A"); git(inner, "commit", "-qm", "x");
+  setup.b.fail = (call) => { if (call.endsWith("/session/import")) throw new Error("disk full"); };
+  await unmoved(setup, () => setup.a.moves.send(setup.session, "there"), /disk full/);
+});
+
 test("a busy session, a subagent's and one with a message waiting stay", async () => {
   const setup = await pair();
   const { a, session } = setup;
@@ -371,6 +462,9 @@ test("a busy session, a subagent's and one with a message waiting stay", async (
   await unmoved(setup, go(child), /subagent/);
   a.active.add(child); await unmoved(setup, go(), /busy/); a.active.clear();
   a.inbox.push({}); await unmoved(setup, go(), /message waiting/); a.inbox.length = 0;
+  a.inbox.push({ sessionID: child, type: "user" }); await unmoved(setup, go(), /message waiting/); a.inbox.length = 0;
+  a.shells.push({ command: "npm run dev", metadata: { sessionID: child } }); await unmoved(setup, go(), /still runs.*npm run dev/); a.shells.length = 0;
+  a.jobs.push({ kind: "subagent", title: "look" }); await unmoved(setup, go(), /still runs.*look/); a.jobs.length = 0;
   a.sessions.get(session)!.info.revert = { messageID: "x" }; await unmoved(setup, go(), /undo/); delete a.sessions.get(session)!.info.revert;
   put(setup.here, ".git/MERGE_HEAD", git(setup.here, "rev-parse", "HEAD")); await unmoved(setup, go(), /middle of a merge/);
 });

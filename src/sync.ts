@@ -319,9 +319,7 @@ export class Sync {
             continue;
           }
           const joins = first && isConfig && here !== undefined && !item.deleted;
-          // The whole config folder went, which isn't taken for a deletion: what it had comes back.
-          const lost = scan.gone && here === undefined && !item.deleted && item.hash === mine?.hash;
-          if (!newer(item, mine) && !joins && !lost) continue;
+          if (!newer(item, mine) && !joins) continue;
           const why = scan.skipped.get(key) ?? (isConfig && scan.config === null ? "this computer's config can't be read" : undefined);
           if (why !== undefined) { skip(why); continue; }
           if (isConfig && OWN.has(name)) { skip("each computer has its own"); continue; }
@@ -472,13 +470,16 @@ export class Sync {
       delete saved.items[key];
       saved.pending = saved.pending.filter((each) => each !== key);
     }
+    // The whole folder went, which is no deletion. Forgotten, all of it comes back, in however many calls: the first
+    // one makes the folder again, and what is still to come would look deleted.
+    if (gone) for (const [key, old] of Object.entries(saved.items)) if (!old.deleted) delete saved.items[key];
     for (const [key, { hash, mtime, size }] of found) {
       const old = saved.items[key];
       if (saved.pending.includes(key) || (old !== undefined && !old.deleted && (old.seen ?? old.hash) === hash)) continue;
       saved.items[key] = { hash, size, deleted: false, origin: saved.id, time: old === undefined ? Math.min(Math.round(mtime), Date.now()) : after(old.time, Math.round(mtime)) };
     }
     for (const [key, old] of Object.entries(saved.items)) {
-      if (old.deleted || found.has(key) || saved.pending.includes(key) || skipped.has(key) || empty.has(key) || gone || (key.startsWith("config/") && config === null)) continue;
+      if (old.deleted || found.has(key) || saved.pending.includes(key) || skipped.has(key) || empty.has(key) || (key.startsWith("config/") && config === null)) continue;
       saved.items[key] = { hash: "", size: 0, deleted: true, origin: saved.id, time: after(old.time) };
     }
     await this.save(saved);
@@ -598,8 +599,8 @@ export class Sync {
       scan.skipped.set("config", error instanceof SyntaxError ? "the config file has a syntax error" : error instanceof Error ? error.message : String(error));
       return;
     }
-    // With no config file at all, nothing counts as removed.
-    if (files.length === 0 && Object.entries(saved.items).some(([key, item]) => key.startsWith("config/") && !item.deleted)) { scan.skipped.set("config", "the config file is gone"); return; }
+    // With no config file at all, nothing counts as removed. With no folder either, all of it comes back.
+    if (!scan.gone && files.length === 0 && Object.entries(saved.items).some(([key, item]) => key.startsWith("config/") && !item.deleted)) { scan.skipped.set("config", "the config file is gone"); return; }
     scan.config = files;
   }
 

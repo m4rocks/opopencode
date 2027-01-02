@@ -43,6 +43,8 @@ class Clock {
     }
     this.now = until;
   }
+  /** The computer sleeps: time goes on and no timer runs. */
+  sleep(seconds: number) { this.now += seconds; for (const each of this.timers) each.at += seconds; }
 }
 
 class Computer {
@@ -452,6 +454,38 @@ test("5: a session whose window is gone shows in the one that is left", async ()
   assert.equal(again.has("ses_x"), 0);
   await world.run(60);
   assert.equal(again.has("ses_x"), 1);
+});
+
+test("5: two windows that sleep for long don't open each other's sessions when they wake", async () => {
+  const { world, a } = await pair();
+  const two = new Win(world, world.a);
+  await world.run();
+  world.clock.sleep(3600);
+  world.b.create("ses_y");
+  world.b.windows[0]!.userOpens(world.b, "ses_y");
+  await world.run();
+  assert.deepEqual([a.has("ses_x"), two.has("ses_x")], [1, 0]);
+  assert.equal(a.has("ses_y") + two.has("ses_y"), 1);
+});
+
+test("5: two windows that come back with their tabs don't open each other's", async () => {
+  const world = new World();
+  for (const id of ["ses_x", "ses_y"]) { world.b.create(id); await world.b.open.add([], [id]); }
+  const one = new Win(world, world.a, { tabs: [[world.b, "ses_x"]] }), two = new Win(world, world.a, { tabs: [[world.b, "ses_y"]] });
+  await world.run();
+  assert.deepEqual([one.opens, two.opens], [[], []]);
+});
+
+test("5: a tab dragged to another window is that one's, also once the first is closed", async () => {
+  const { world, a } = await pair();
+  const two = new Win(world, world.a), three = new Win(world, world.a);
+  await world.run();
+  two.userOpens(world.b, "ses_x");
+  a.userCloses(world.b, "ses_x");
+  await world.run();
+  a.quit();
+  await world.run(60);
+  assert.deepEqual([two.has("ses_x"), three.has("ses_x")], [1, 0]);
 });
 
 test("a full list takes no new session, and closes no tab for it", async () => {

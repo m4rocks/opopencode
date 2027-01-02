@@ -336,6 +336,8 @@ function monthBefore(resetsAt: number): number {
 
 /** OpenCode Go's allowance, asked with the connection OpenCode hands its plugins, as OpenCode's own usage page asks it. */
 export async function readGo(connections: any, request: typeof fetch = fetch): Promise<Window[]> {
+  // A key that no longer works may stand beside a sign-in that does.
+  let refused = false;
   for (const id of ["opencode-go", "opencode"]) {
     const connection = await connections.active(id);
     const credential = connection && await connections.resolve(connection);
@@ -349,6 +351,7 @@ export async function readGo(connections: any, request: typeof fetch = fetch): P
       redirect: "error", signal: AbortSignal.timeout(15_000),
     }).catch(() => { throw new Error("Could not reach OpenCode"); });
     if (answer.status === 403) continue; // No Go plan in this workspace.
+    if (answer.status === 401) { refused = true; continue; }
     if (!answer.ok) throw new Error(`OpenCode answered ${answer.status}`);
     const usage = ((await answer.json()) as any)?.usage;
     const meter = (label: string, found: any, minutes: number | null) => window(label, found?.status === "rate-limited" ? 100 : found?.percent, found?.resetsAt, minutes);
@@ -359,6 +362,7 @@ export async function readGo(connections: any, request: typeof fetch = fetch): P
       ...meter("Month", usage?.monthly, monthEnd === null ? null : monthBefore(monthEnd)),
     ];
   }
+  if (refused) throw new Error("OpenCode answered 401");
   return [];
 }
 

@@ -57,6 +57,8 @@ function sharer(me, app) {
 	function claim(sessionId, owner) {
 		if ((app.claims.get()[sessionId] || "") !== owner) app.claims.set(Object.assign({}, app.claims.get(), { [sessionId]: owner }));
 	}
+	// A tab is this window's from the start, before any server says it is listed, and when it is dragged here.
+	for (const tab of known.values()) if (!app.claims.get()[tab.sessionId]) claim(tab.sessionId, me);
 	const mine = (server) => app.tabs().filter((tab) => tab.server === server);
 	const unopened = (server) => {
 		const { listed, had } = room(server);
@@ -73,6 +75,7 @@ function sharer(me, app) {
 			for (const [each, tab] of known) {
 				if (was.has(each)) continue;
 				added.push(tab);
+				claim(tab.sessionId, me);
 				// One that is shown was asked for, also a snoozed one. One that only came back was not.
 				if (!ours.delete(each) && (tab.active || !app.away(tab.sessionId))) room(tab.server).fresh.set(tab.sessionId, 0);
 			}

@@ -23,7 +23,7 @@ OpenCode updates it by itself when there is a new release. `opencode plugin remo
 
 To link both ways, each computer must be able to reach the other. Run `opencode service set hostname 0.0.0.0` on both, or share OpenCode's port on your tailnet alone with `tailscale serve`.
 
-**Only write in this project** works on macOS as it is. On Windows 11 24H2 or newer it needs PowerShell as OpenCode's `shell` and Microsoft's MXC: `npm install --prefix ~/.local/share/opopencode/mxc @microsoft/mxc-sdk@1.3.0`. It is not there on Linux. It holds what agents do: your own `!` commands, and schedules you approved before switching it on, run as always.
+**Only write in this project** works on macOS as it is. On Windows 11 24H2 or newer it needs PowerShell as OpenCode's `shell` and Microsoft's MXC: `npm install --prefix "$HOME/.local/share/opopencode/mxc" @microsoft/mxc-sdk@1.3.0`, in PowerShell. It is not there on Linux. It holds what agents do: your own `!` commands, and schedules you approved before switching it on, run as always.
 
 ## Options
 

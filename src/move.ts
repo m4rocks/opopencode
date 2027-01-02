@@ -20,7 +20,7 @@ import { assert, object, text, type Tool } from "./tools.ts";
 type Json = any;
 /** What the agent reads at its next turn without anybody having written it, such as the result of a `!` command. */
 interface News { text: string; description?: string; metadata?: Json }
-/** One session as OpenCode exports it, and the news that waits in the main one. */
+/** One session as OpenCode exports it, and the news that waits in it. */
 interface Copy { info: Json; messages: Json[]; news?: News[] }
 interface Work { head: string; branch: string | null; snapshot: string; bundle: string }
 /** Everything that travels. It is only ever sent to a linked computer, and never logged. */
@@ -32,9 +32,9 @@ export interface Place { directory: string; name: string; remote: string | null 
 export interface Moved { computer: string; directory: string; sessionID: string; note: string }
 
 /** A session sent from here. `finishing` from the moment the other copy may be open. */
-interface Sent { id: string; computer: string; stage: "sending" | "finishing" | "done"; moved?: Moved }
+interface Sent { id: string; computer: string; stage: "sending" | "finishing" | "done"; moved?: Moved; /** What was sent, to tell whether the original is still just that. */ mark?: string }
 /** A session received here, and what has to be taken back when its move falls through. */
-interface Received { sessionID?: string; directory?: string; work?: { root: string; folder: string; worktree: boolean; branch: string | null; head: string; snapshot: string; applied?: boolean; after: Trees | null }; news?: News[]; open?: boolean }
+interface Received { sessionID?: string; directory?: string; work?: { root: string; folder: string; worktree: boolean; branch: string | null; head: string; snapshot: string; applied?: boolean; after: Trees | null; /** Another session that arrived works with these files too. */ shared?: boolean }; news?: (News & { sessionID: string })[]; open?: boolean }
 
 export interface Deps {
   computers: Pick<Computers, "named">;
@@ -84,39 +84,46 @@ export class Moves {
     const { target, known } = await this.place(computer, source, directory);
     const id = randomUUID();
     const packed = source.git === null ? null : await pack(source.git, known, id);
+    const choice = (await this.deps.choice?.(sessionID)) ?? null;
+    const mark = markOf(sessions, choice);
     const parcel: Parcel = {
-      choice: (await this.deps.choice?.(sessionID)) ?? null,
+      choice,
       id, sessions, directory: target, prefix: source.git?.prefix ?? "", work: packed?.work ?? null,
       notes: packed?.notes ?? ["Only the conversation moved: this folder isn't a git project with a commit, so its files stayed."],
     };
     if (JSON.stringify(sessions).length > MOST) throw new Error(`This conversation is over ${MOST / 1024 / 1024} MB, too big to move`);
 
-    const sent: Sent = { id, computer: computer.name, stage: "sending" };
+    const sent: Sent = { id, computer: computer.name, stage: "sending", mark };
     await this.sent(sessionID, sent);
     /** Takes the copy over there back. One that can't be reached now is taken back by the next try; it is archived until then. */
     const cancel = async (error: unknown): Promise<never> => {
       await far(computer, "move.discard", { id }, 60_000).then(() => this.sent(sessionID, null)).catch(() => {});
       throw error;
     };
-    const arrived: Omit<Moved, "computer"> = await far(computer, "move.receive", parcel, SLOW).catch(cancel);
+    const { locked, ...arrived }: Omit<Moved, "computer"> & { locked?: boolean } = await far(computer, "move.receive", parcel, SLOW).catch(cancel);
+    if (choice?.lock && !locked) await cancel(new Error(`OPopencode on ${computer.name} is too old to keep “Only write in this project” on. Update it there`));
     const moved: Moved = { computer: computer.name, ...arrived };
     await this.sent(sessionID, { ...sent, stage: "finishing", moved });
-    await this.archive(sessionID, true).catch(cancel);
+    await this.archive(sessionID, true).catch(async (error) => {
+      // Only the answer may have been lost. When that can't be put right now, the next try does it.
+      try { if ((await this.find(sessionID))?.time?.archived !== undefined) await this.archive(sessionID, false); } catch { throw error; }
+      return cancel(error);
+    });
     // Looked at again once it is closed here: what was said during the move is not in the other copy.
-    const now = await this.ready(sessionID, true).catch((error) => error as Error);
-    if (now instanceof Error || !same(now.map((each) => [each.messages, each.news]), sessions.map((each) => [each.messages, each.news]))) {
+    if ((await this.markNow(sessionID).catch(() => null)) !== mark) {
       await this.archive(sessionID, false);
       return cancel(new Error("The session went on while it was being moved, so it stayed here. Try again once it is done"));
     }
     return (await this.open(sessionID, computer, { ...sent, stage: "finishing", moved })) ?? cancel(new Error(`${computer.name} no longer has the copy, so the session stayed here. Try again`));
   }
 
+  private async markNow(sessionID: string) { return markOf(await this.ready(sessionID, true), (await this.deps.choice?.(sessionID)) ?? null); }
+
   /** Deletes the original of a session that moved, if all that goes with it is over there. */
   private async clear(sessionID: string, moved: Moved) {
-    if ((await this.find(sessionID))?.time?.archived === undefined) return; // Someone took it out of the archive.
+    const sent = ((await this.deps.store.get(SENT)) ?? {})[sessionID] as Sent | undefined;
+    if (sent?.stage !== "done" || sent.mark === undefined) return;
     const here = await this.family(sessionID);
-    // OpenCode deletes side threads along, and those don't move.
-    for (const { info } of here) if ((await this.deps.own("GET", `/api/experimental/session/${info.id}/side`)).data.length > 0) return;
     const there: Held[] = await far(await this.deps.computers.named(moved.computer), "move.holds", { sessionID: moved.sessionID }, 60_000);
     const all = (held: Held[]) => held.reduce((sum, each) => sum + each.messages.length, 0);
     const mine = here.map(({ info, messages }) => ({ id: info.id as string, messages: messages.map((each) => each.id as string) }));
@@ -124,7 +131,13 @@ export class Moves {
     const arrived = moved.sessionID === sessionID
       ? mine.every(({ id, messages }) => { const has = new Set(there.find((each) => each.id === id)?.messages); return there.some((each) => each.id === id) && messages.every((each) => has.has(each)); })
       : there.length >= mine.length && all(there) >= all(mine);
-    if (arrived) await this.deps.own("DELETE", `/api/session/${sessionID}`);
+    if (!arrived) return;
+    // OpenCode deletes side threads along, and those don't move.
+    for (const { info } of here) if ((await this.deps.own("GET", `/api/experimental/session/${info.id}/side`)).data.length > 0) return;
+    // OpenCode takes messages for an archived session too, and can't delete one only if it is unchanged. So this is
+    // looked at last: it is still just what was sent, and nobody took it out of the archive.
+    if ((await this.markNow(sessionID)) !== sent.mark || (await this.find(sessionID))?.time?.archived === undefined) return;
+    await this.deps.own("DELETE", `/api/session/${sessionID}`);
   }
 
   /** What is stored here of an open session and its subagents, for the computer it came from. */
@@ -156,7 +169,8 @@ export class Moves {
     const before = await this.deps.computers.named(last.computer).catch(() => null);
     if (before !== null) {
       const session = await this.find(sessionID);
-      if (last.stage === "finishing" && session?.time?.archived !== undefined && before.name === computer.name) {
+      // One that went on since is not what arrived there.
+      if (last.stage === "finishing" && session?.time?.archived !== undefined && before.name === computer.name && (await this.markNow(sessionID).catch(() => null)) === last.mark) {
         const moved = await this.open(sessionID, before, last);
         if (moved !== null) return moved;
       }
@@ -180,10 +194,23 @@ export class Moves {
     if (session.revert) throw new Error("That session has an undo that isn't finished. Redo it or send a message first");
     const sessions = await this.family(sessionID);
     await this.idle(sessions.map((each) => each.info.id));
-    const waiting: Json[] = (await this.deps.own("GET", `/api/session/${sessionID}/inbox`)).data;
-    if (waiting.some((each) => each.type !== "synthetic")) throw new Error("That session has a message waiting. Move it once that is answered");
-    sessions[0]!.news = waiting.map(({ payload: { text, description, metadata } }) => ({ text, description, metadata }));
+    await this.quiet(sessions);
+    for (const each of sessions) {
+      const waiting: Json[] = (await this.deps.own("GET", `/api/session/${each.info.id}/inbox`)).data;
+      if (waiting.some((item) => item.type !== "synthetic")) throw new Error("That session has a message waiting. Move it once that is answered");
+      each.news = waiting.map(({ payload: { text, description, metadata } }) => ({ text, description, metadata }));
+    }
     return sessions;
+  }
+
+  /** Throws while a command runs for these sessions. It can't move, deleting the session ends it, and an export leaves it out. */
+  private async quiet(sessions: Copy[]) {
+    const ids = new Set(sessions.map((each) => each.info.id));
+    const folders = new Set(sessions.map((each) => each.info.location.directory as string));
+    const shells: Json[] = (await Promise.all([...folders].map(async (folder) => (await this.deps.own("GET", `/api/shell?location[directory]=${encodeURIComponent(folder)}`)).data))).flat();
+    const jobs: Json[] = (await this.deps.own("GET", `/api/experimental/job?sessionID=${sessions[0]!.info.id}&descendants=true&status=running`)).data;
+    const running = shells.find((each) => ids.has(each.metadata?.sessionID)) ?? jobs[0];
+    if (running !== undefined) throw new Error(`Something still runs in the background of that session: ${String(running.command ?? running.title ?? running.kind).slice(0, 200)}. Stop it or wait for it, then move the session`);
   }
 
   private async idle(ids: string[]) {
@@ -263,7 +290,7 @@ export class Moves {
   }
 
   /** Takes in a session from another computer, archived until `finish`. Whatever goes wrong, this computer is as it was. */
-  receive(parcel: Parcel): Promise<Omit<Moved, "computer">> {
+  receive(parcel: Parcel): Promise<Omit<Moved, "computer"> & { locked: boolean }> {
     return alone(async () => {
       const { id, sessions, directory, prefix, work } = parcel;
       if (!/^[\w-]{36}$/.test(id) || !Array.isArray(sessions) || sessions.length === 0 || !sessions.every((each) => /^ses_\w+$/.test(each?.info?.id) && Array.isArray(each.messages))) throw new Error("That isn't a moved session");
@@ -283,15 +310,15 @@ export class Moves {
           if (await isFolder(inside)) folder = inside;
         }
         entry.directory = folder;
-        const { news } = sessions[0]!;
-        if (Array.isArray(news)) entry.news = news.filter((each) => typeof each?.text === "string");
-        await this.admit(sessions, folder, entry, keep, notes);
+        const incoming = await this.admit(sessions, folder, entry, keep, notes);
+        entry.news = incoming.flatMap(({ info, news }) => (Array.isArray(news) ? news : []).flatMap(({ text, description, metadata }) => (typeof text === "string" ? [{ sessionID: info.id, text, description, metadata }] : [])));
+        await keep();
         const { auto, lock } = parcel.choice ?? {};
         // A session held to its project must not arrive free, so where it can't be held it isn't taken in.
         await this.deps.choose?.(entry.sessionID!, { auto: typeof auto === "boolean" ? auto : null, lock: lock === true })
           .catch((error) => { throw new Error(`“Only write in this project” is on, and ${said(error)}. Turn it off to move the session`); });
         notes.push(...(await this.missing(sessions[0]!.info, folder)));
-        return { directory: folder, sessionID: entry.sessionID!, note: notes.join(" ") };
+        return { directory: folder, sessionID: entry.sessionID!, note: notes.join(" "), locked: lock === true && this.deps.choose !== undefined };
       } catch (error) {
         await this.undo(id, entry, true).catch(() => {});
         await this.keep(id, null);
@@ -324,7 +351,11 @@ export class Moves {
     const wanted: Trees = { files: await treeOf(root, snapshot), index: await treeOf(root, index) };
     const clean = await treeOf(root, head);
     const here = (await git(root, ["rev-parse", "HEAD"])) === head && (await branchOf(root)) === branch && (await unfinished(root)) === null ? await treesOf(root).catch(() => null) : null;
-    if (here !== null && same(here, wanted)) return root;
+    if (here !== null && same(here, wanted)) {
+      // If these files came with another session whose move falls through yet, they stay for this one.
+      for (const [other, each] of Object.entries(await this.received())) if (other !== id && each.work?.folder === root) await this.keep(other, { ...each, work: { ...each.work, shared: true } });
+      return root;
+    }
     if (here?.files === clean && here.index === clean && (await isFree(root, changes.filter((each) => each.status === "A").map((each) => each.path)))) {
       entry.work.applied = true;
       await apply(root, head, snapshot);
@@ -355,7 +386,7 @@ export class Moves {
   }
 
   /** Imports the sessions. One that was moved away from here earlier and comes back replaces the copy it left. */
-  private async admit(sessions: Copy[], directory: string, entry: Received, keep: () => Promise<void>, notes: string[]) {
+  private async admit(sessions: Copy[], directory: string, entry: Received, keep: () => Promise<void>, notes: string[]): Promise<Copy[]> {
     const rootID: string = sessions[0]!.info.id;
     const ids = new Set(sessions.map((each) => each.info.id));
     const there = (await Promise.all([...ids].map(async (id) => ((await this.find(id)) === null ? [] : [id])))).flat();
@@ -377,6 +408,7 @@ export class Moves {
       await this.deps.own("POST", "/api/experimental/session/import", { info: index === 0 ? { ...rest, time: { ...rest.time, archived: Date.now() } } : rest, messages, location: { directory } });
     }
     if (entry.work?.worktree) await this.deps.own("POST", "/api/worktree/refresh", { projectID: (await this.find(entry.sessionID!)).projectID }).catch(() => {});
+    return incoming;
   }
 
   /** Whether all that deleting the copy here would lose is in what came back. OpenCode deletes subagents and side threads with it. */
@@ -386,6 +418,7 @@ export class Moves {
     if (there.some((id) => !old.some((each) => each.info.id === id))) return false;
     for (const { info, messages } of old) {
       if ((await this.deps.own("GET", `/api/experimental/session/${info.id}/side`)).data.length > 0) return false;
+      if ((await this.deps.own("GET", `/api/session/${info.id}/inbox`)).data.length > 0) return false;
       const back = sessions.find((each) => each.info.id === info.id);
       if (back === undefined || !same(messages, back.messages.slice(0, messages.length))) return false;
     }
@@ -418,7 +451,8 @@ export class Moves {
       if ((await this.find(entry.sessionID)) === null) return { open: false };
       await this.archive(entry.sessionID, false);
       while (entry.news?.length) {
-        await this.deps.own("POST", `/api/session/${entry.sessionID}/synthetic`, { ...entry.news[0]!, resume: false });
+        const { sessionID, ...news } = entry.news[0]!;
+        await this.deps.own("POST", `/api/session/${sessionID}/synthetic`, { ...news, resume: false });
         // One by one, so that a second try adds none twice.
         entry.news = entry.news.slice(1);
         await this.keep(id, entry);
@@ -447,12 +481,12 @@ export class Moves {
     });
   }
 
-  /** `fresh`: still inside `receive`, so nobody else can have worked in the folder. Later, one that changed is left alone. */
+  /** Files that changed since they were put there are left alone. `fresh`: still inside `receive`, so half of them may be there. */
   private async undo(id: string, entry: Received, fresh: boolean) {
     if (entry.sessionID !== undefined && (await this.find(entry.sessionID)) !== null) await this.deps.own("DELETE", `/api/session/${entry.sessionID}`);
     const work = entry.work;
     if (work === undefined) return;
-    const ours = fresh || (work.after !== null && same(await treesOf(work.folder).catch(() => null), work.after));
+    const ours = work.shared !== true && (work.after === null ? fresh : same(await treesOf(work.folder).catch(() => null), work.after));
     if (ours && work.worktree) {
       // Windows refuses while OpenCode is still letting go of the folder.
       for (let tries = 0; tries < 10 && (await isFolder(work.folder)); tries++) {
@@ -564,13 +598,16 @@ const far = (computer: Computer, method: string, input: Json, timeout?: number):
 const plain = (value: Json): Json => (Array.isArray(value) ? value.map(plain) : value !== null && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().flatMap((key) => (value[key] === undefined ? [] : [[key, plain(value[key])]]))) : value);
 const same = (one: Json, other: Json) => JSON.stringify(plain(one)) === JSON.stringify(plain(other));
 
+/** What of a session may not change between sending and deleting it. */
+const markOf = (sessions: Copy[], choice: Choice | null) => createHash("sha256").update(JSON.stringify(plain([sessions.map((each) => [each.info.id, each.messages, each.news]), choice && { auto: choice.auto, lock: choice.lock }]))).digest("hex");
+
 /** The same sessions under ids of their own, everywhere they name each other. An id starts with its time, which stays. */
 function renamed(sessions: Copy[]): Copy[] {
   const ids = new Map(sessions.flatMap(({ info, messages }) => [info.id, ...messages.map((each) => each.id)]).map((id: string) => {
     const [kind, rest] = [id.slice(0, 4), id.slice(4)];
     return [id, `${kind}${rest.slice(0, 12)}${createHash("sha256").update(id).update(randomBytes(16)).digest("hex")}`.slice(0, 30)];
   }));
-  return JSON.parse(JSON.stringify(sessions).replace(/\b(ses|msg)_[A-Za-z0-9]+/g, (id) => ids.get(id) ?? id));
+  return JSON.parse(JSON.stringify(sessions).replace(/\b(ses|msg)_\w+/g, (id) => ids.get(id) ?? id));
 }
 
 /** A remote's address as one name, however it is reached: git@host:a/b.git and https://me:key@host/a/b are the same. */
@@ -740,8 +777,9 @@ async function apply(folder: string, head: string, snapshot: string) {
 /** Undoes `apply`, touching only the paths it wrote. */
 async function takeBack(folder: string, head: string, snapshot: string) {
   const changes = await changesOf(folder, head, snapshot);
-  for (const { path } of changes.filter((each) => each.status === "A")) {
-    await rm(join(folder, path), { force: true });
+  for (const { path, mode } of changes.filter((each) => each.status === "A")) {
+    // A git project inside this one arrives as an empty folder.
+    await (mode === "160000" ? rmdir(join(folder, path)).catch(() => {}) : rm(join(folder, path), { force: true }));
     for (let parent = dirname(path); parent !== "."; parent = dirname(parent)) if (!(await rmdir(join(folder, parent)).then(() => true, () => false))) break;
   }
   await git(folder, ["read-tree", "-m", head]);

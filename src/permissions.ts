@@ -17,11 +17,12 @@ type Json = any;
 export interface Choice { auto: boolean | null; lock: boolean }
 /** `dir`: the folder that was the project when the lock was switched on, which an agent can't move. */
 type Held = Choice & { dir: string };
-/** `folders`: what a new chat of a folder starts with, from the switches on a draft. */
-interface Stored { sessions: Record<string, Held>; folders: Record<string, Choice & { time: number }> }
+/** `next`: what new chats start with since `time`, in any project, from the switches on a draft. */
+interface Stored { sessions: Record<string, Held>; next: Choice & { time: number } }
 
 interface Shared {
-  stored: Promise<Stored> | null;
+  /** Changes to the stored choices, one after the other. */
+  changes: Promise<unknown>;
   /** The session each one that ran a tool goes by. */
   roots: Map<string, string>;
   /** Which tool made a call, to tell a write from a read of something outside. */
@@ -29,7 +30,7 @@ interface Shared {
   listeners: Set<() => void>;
 }
 // OpenCode loads the plugin once per project folder; the choices are one.
-const shared: Shared = ((globalThis as Json).__opopencode_permissions ??= { stored: null, roots: new Map(), calls: new Map(), listeners: new Set() });
+const shared: Shared = ((globalThis as Json).__opopencode_permissions3 ??= { changes: Promise.resolve(), roots: new Map(), calls: new Map(), listeners: new Set() });
 
 const KEY = "permissions";
 const OFF: Choice = { auto: null, lock: false };
@@ -44,17 +45,24 @@ export const onChange = (listener: () => void) => { shared.listeners.add(listene
 
 export function permissions(ctx: Json) {
   const cwd: string = ctx.location.directory;
-  const load = async (): Promise<Stored> => {
-    try {
-      const found = await ctx.storage.get(KEY);
-      return { sessions: found?.sessions ?? {}, folders: found?.folders ?? {} };
-    } catch (error) { shared.stored = null; throw error; } // Asked again the next time.
+  // Read each time: another OpenCode on this computer, such as one in a terminal, keeps its choices in the same place.
+  const stored = async (): Promise<Stored> => {
+    const found = await ctx.storage.get(KEY);
+    // Earlier versions kept one for each project: the latest counts from now on, for all.
+    const last = Object.values<Json>(found?.folders ?? {}).sort((a, b) => b.time - a.time)[0];
+    const all: Stored = { sessions: { ...found?.sessions }, next: { ...(found?.next ?? { ...(last ? { auto: last.auto, lock: last.lock } : OFF), time: Date.now() }) } };
+    // Kept at once: read anew, a later time would leave out the chats started until then.
+    if (found?.next === undefined && last) await ctx.storage.set(KEY, all);
+    return all;
   };
-  const stored = () => (shared.stored ??= load());
-  const save = async () => { await ctx.storage.set(KEY, await stored()); };
+  const change = <T>(work: (all: Stored) => T): Promise<T> => {
+    const next = shared.changes.catch(() => {}).then(async () => { const all = await stored(); const result = work(all); await ctx.storage.set(KEY, all); return result; });
+    shared.changes = next;
+    return next;
+  };
   const session = async (id: string) => { const found = await ctx.session.get({ sessionID: id }); return found?.data ?? found; };
 
-  /** What holds for a session: its own choice, or what its folder gave it when it was new, from the session it belongs to. */
+  /** What holds for a session: its own choice, or what new ones started with, from the session it belongs to. */
   async function of(sessionID: string): Promise<Held & { root: string; at: string }> {
     const all = await stored();
     // Not caught: a session that can't be looked up must not pass for one without a lock.
@@ -65,17 +73,16 @@ export function permissions(ctx: Json) {
     shared.roots.set(sessionID, root);
     let held = all.sessions[root];
     if (held === undefined && info) {
-      const dir = block.real(info.location?.directory ?? cwd);
-      const folder = all.folders[dir];
-      if (folder && Number(new Date(info.time?.created)) >= folder.time) {
-        held = all.sessions[root] = { auto: folder.auto, lock: folder.lock, dir };
-        await save();
+      const { auto, lock, time } = all.next;
+      if ((auto !== null || lock) && Number(new Date(info.time?.created)) >= time) {
+        const dir = block.real(info.location?.directory ?? cwd);
+        held = await change((now) => (now.sessions[root] ??= { auto, lock, dir }));
       }
     }
     return { ...(held ?? { ...OFF, dir: "" }), root, at };
   }
 
-  const anyLocked = async () => { const all = await stored(); return [...Object.values(all.sessions), ...Object.values(all.folders)].some((each) => each.lock); };
+  const anyLocked = async () => { const all = await stored(); return [...Object.values(all.sessions), all.next].some((each) => each.lock); };
 
   /** The file that says what a session's commands may write, brought up to date. Null when nothing is locked anywhere. */
   async function file(sessionID: string, agent?: { state: string[]; settings: string[] }): Promise<string | null> {
@@ -94,6 +101,8 @@ export function permissions(ctx: Json) {
   /** Why the lock refuses a request, or null. */
   function refusal(event: Json, dir: string, at: string): string | null {
     const no = (why: string) => `${why}. "Only write in this project" is on for this chat.`;
+    // File tools then take paths from a folder this can't see.
+    if (event.metadata?.cd) return no("That folder is outside this project");
     if (event.metadata?.automation) return no("Scheduled commands run outside the project lock");
     if (event.action === "opencode_api") return no("OpenCode's own API runs commands outside the project lock");
     if (event.action === "external_directory" && WRITERS.has(shared.calls.get(event.source?.id) ?? "")) return no("That file is outside this project");
@@ -139,7 +148,8 @@ export function permissions(ctx: Json) {
       await answer;
     } catch (error) {
       // A plain refusal is thrown on, which ends the step as it does when OpenCode asks. One with words is for the agent.
-      const words = (error as Json)?.feedback;
+      // OpenCode hands a plugin the reason inside an error of its own.
+      const words = (error as Json)?.error?.feedback ?? (error as Json)?.feedback;
       if (typeof words !== "string" || words === "") throw error;
       event.effect = "deny";
       event.message = words;
@@ -172,19 +182,17 @@ export function permissions(ctx: Json) {
   /** A deleted session can't be locked, and as long as any is, every command goes through the launcher. */
   async function forget(sessionID: string) {
     shared.roots.delete(sessionID);
-    const all = await stored();
-    if (all.sessions[sessionID] === undefined) return;
-    delete all.sessions[sessionID];
-    await save();
+    if ((await stored()).sessions[sessionID] === undefined) return;
+    await change((all) => { delete all.sessions[sessionID]; });
     if (!(await anyLocked())) block.release();
   }
 
   let looked = 0;
   const folderOf = (input: Json) => block.real(typeof input.directory === "string" ? input.directory : cwd);
 
-  /** What the message box shows, for a session or for a new chat of a folder. `problem`: why the lock can't be had. */
+  /** What the message box shows, for a session or for a new chat in a folder. `problem`: why the lock can't be had. */
   async function get(input: { sessionID?: string; directory?: string }) {
-    const held = input.sessionID ? await of(input.sessionID) : (await stored()).folders[folderOf(input)] ?? OFF;
+    const held = input.sessionID ? await of(input.sessionID) : (await stored()).next;
     const directory = input.sessionID ? (await session(input.sessionID)).location?.directory ?? cwd : folderOf(input);
     // What was missing may have been installed since. Looking starts a program, so not at every question.
     if (block.unavailable() !== null && Date.now() - looked > 30_000) { looked = Date.now(); block.recheck(); }
@@ -192,25 +200,25 @@ export function permissions(ctx: Json) {
   }
 
   async function set({ sessionID, directory, auto, lock }: { sessionID?: string; directory?: string } & Partial<Choice>) {
-    const all = await stored();
     const held = sessionID ? await of(sessionID) : null;
     const dir = held ? block.real((await session(held.root)).location?.directory ?? cwd) : folderOf({ directory });
-    const was = held ?? all.folders[dir] ?? OFF;
-    const next = { auto: auto === undefined ? was.auto : auto, lock: lock ?? was.lock };
     if (lock === true) {
       block.recheck();
       const why = block.useless(dir);
       if (why !== null) throw new Error(why);
-      // A command that waits for an answer has its shell already, without the launcher.
+      // A command that waits for an answer has its shell already, without the launcher. It asks for the folder first.
       const ids = held ? [held.root, ...[...shared.roots].filter(([, root]) => root === held.root).map(([id]) => id)] : [];
       for (const id of new Set(ids)) {
         const found = await ctx.permission.list({ sessionID: id });
-        if ((found?.data ?? found).some((each: Json) => each.action === "shell")) throw new Error("A command is waiting for your answer. Answer it first, then switch this on");
+        if ((found?.data ?? found).some((each: Json) => each.action === "shell" || each.action === "external_directory")) throw new Error("This session is waiting for your answer. Answer it first, then switch this on");
       }
     }
-    if (held) all.sessions[held.root] = { ...next, dir };
-    else all.folders[dir] = { ...next, time: Date.now() };
-    await save();
+    await change((all) => {
+      const was = held ? all.sessions[held.root] ?? held : all.next;
+      const next = { auto: auto === undefined ? was.auto : auto, lock: lock ?? was.lock };
+      if (held) all.sessions[held.root] = { ...next, dir };
+      else all.next = { ...next, time: Date.now() };
+    });
     // Subagents at work go by the new choice from their next command on. With the first lock, other sessions' commands
     // that are about to start need a file that says they are open.
     if (await anyLocked()) await Promise.all([...shared.roots].filter(([, root]) => lock === true || root === held?.root).map(([id]) => file(id).catch(() => {})));
@@ -219,9 +227,21 @@ export function permissions(ctx: Json) {
     return get({ ...(sessionID ? { sessionID } : { directory: dir }) });
   }
 
+  /** A schedule may send a prompt to any session of the project, and OpenCode asks nobody about that. */
+  async function refuseSchedule(event: Json) {
+    if (!/^automation\W?_?(create|update)$/.test(event.tool)) return;
+    let action = event.input?.action;
+    if (typeof action === "string") try { action = JSON.parse(action); } catch { return; }
+    const to = action?.to?.session;
+    if (typeof to !== "string" || to === event.sessionID) return;
+    const held = await of(event.sessionID);
+    if (held.lock && (await of(to)).root !== held.root) throw new Error('That session is not held to this project. "Only write in this project" is on for this chat.');
+  }
+
   async function register() {
     await stored();
     await ctx.tool.hook("execute.before", async (event: Json) => {
+      await refuseSchedule(event);
       shared.calls.set(event.id, event.tool);
       if (shared.calls.size > 500) shared.calls.delete(shared.calls.keys().next().value!);
       // Ahead of the command, which the launcher holds by this file. Failing removes it, and then nothing runs.

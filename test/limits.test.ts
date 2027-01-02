@@ -216,6 +216,10 @@ test("OpenCode Go's limits are asked with OpenCode's own connection", async () =
   await readGo(connections({ "opencode-go": { type: "key", key: "own" }, opencode: account }), answer(200));
   assert.equal(asked.at(-1)![1].authorization, "Bearer own");
   await assert.rejects(readGo(connections({ opencode: account }), answer(500)), /OpenCode answered 500/);
+  await assert.rejects(readGo(connections({ opencode: account }), answer(401)), /OpenCode answered 401/);
+  const both = connections({ "opencode-go": { type: "key", key: "old" }, opencode: account });
+  const oldKey = (async (url: any, init: any) => answer(init.headers.authorization === "Bearer old" ? 401 : 200)(url, init)) as typeof fetch;
+  assert.equal((await readGo(both, oldKey)).length, 3);
 });
 
 test("a reset is told by the clock, with its day when that isn't today", () => {

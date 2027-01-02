@@ -241,6 +241,19 @@ test("what may not arrive doesn't, and a config folder that went comes back", as
   assert.deepEqual([await a.text("agents/mine.md"), await b.text("agents/mine.md"), await b.text("agents/one.md")], ["me", "me", "one"]);
 });
 
+test("a config folder that went comes back whole when it takes several calls", async () => {
+  const [a, b] = await pair();
+  await a.put("opencode.jsonc", json({ model: "x/one" }));
+  const names = Array.from({ length: 12 }, (_, at) => `agents/big${at}.md`);
+  for (const name of names) await a.put(name, `${name} ${"words ".repeat(160_000)}`);
+  await a.run();
+  await rm(b.config, { recursive: true });
+  await a.run();
+  await a.run();
+  assert.deepEqual(await b.settings(), { model: "x/one" });
+  for (const name of names) assert.deepEqual([(await a.text(name))?.length, await b.text(name)], [(await a.text(name))!.length, await a.text(name)], name);
+});
+
 test("a server only this computer can have doesn't clear the other's", async () => {
   const [a, b] = await pair();
   await a.run();

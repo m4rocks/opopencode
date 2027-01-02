@@ -1,5 +1,5 @@
 // The message box's permission button: Auto-accept permissions and Only write in this project, for the session shown. The
-// server the session lives on holds both; a draft's choice is what new sessions of its folder start with. Auto-accept is
+// server the session lives on holds both; a draft's choice is what new sessions start with, in every project. Auto-accept is
 // OpenCode's own setting until a session is switched, and again once it is switched back to the same.
 
 /**
@@ -16,7 +16,7 @@ function setup(ctx, shared) {
 	/** What each session or draft was last told. */
 	const known = new Map();
 
-	const keyOf = (at) => `${at.server || ""}\n${at.sessionId || `draft:${at.directory}`}`;
+	const keyOf = (at) => `${at.server || ""}\n${at.sessionId || "draft"}`;
 	const inputOf = (at) => (at.sessionId ? { sessionID: at.sessionId } : { directory: at.directory });
 	// A question sent while the server loads the plugin anew is never answered, so none waits long.
 	const whereOf = (at) => ({ server: at.server, directory: at.directory, timeout: 4 });
@@ -25,7 +25,9 @@ function setup(ctx, shared) {
 	function current(at) {
 		const key = keyOf(at);
 		let state = known.get(key);
-		if (!state) known.set(key, (state = { value: null, asked: 0, turned: 0 }));
+		if (!state) known.set(key, (state = { value: null, asked: 0, turned: 0, folder: at.directory }));
+		// Drafts share one choice. Whether the lock can be had depends on the folder, so another one is asked about.
+		if (state.folder !== at.directory) { state.folder = at.directory; state.asked = 0; }
 		if (Date.now() - state.asked > 5000) {
 			state.asked = Date.now();
 			task.spawn(async () => {
@@ -35,7 +37,7 @@ function setup(ctx, shared) {
 						const { turned } = state;
 						const value = await call("permissions.get", inputOf(at), whereOf(at));
 						// Switched meanwhile: this answer is from before.
-						if (state.turned !== turned) return;
+						if (state.turned !== turned || state.folder !== at.directory) return;
 						state.value = value;
 						redraw();
 						return;
@@ -90,7 +92,7 @@ function setup(ctx, shared) {
 			nativeOf(at);
 			const on = labelOf(at, value);
 			return ui.row({ gap: 0, shrink: true }, [ui.iconButton({
-				key: TRIGGER, icon: value.lock ? "lock" : "shield", variant: "ghost-muted", label: on ? `Permissions: ${on}` : "Permissions",
+				key: TRIGGER, icon: "shield", variant: "ghost-muted", label: on ? `Permissions: ${on}` : "Permissions",
 				help: on || "Permissions", helpSide: "top", expanded: Popover.IsOpen(KEY),
 				onPress: view.Handler(() => { known.get(keyOf(at)).asked = 0; Popover.Toggle({ id: KEY, anchorKey: TRIGGER, triggerKey: TRIGGER, side: "top", align: "start", gap: 6, data: at }); }),
 			})]);
@@ -113,11 +115,11 @@ function setup(ctx, shared) {
 			if (!value) return null;
 			return ui.col({ key: "permissions-card", w: 320, pad: 4, radius: 10, fill: "surface-1", shadow: "floating" }, [
 				row(view, at, "auto", "Auto-accept permissions", `Approve permission requests without asking. ${value.auto === null ? "Set in OpenCode's settings." : at.sessionId ? "Only for this session." : ""}`.trim(),
-					autoOf(at, value), false, (on) => (on === nativeOf(at) ? null : on)),
+					autoOf(at, value), false, (on) => (at.sessionId && on === nativeOf(at) ? null : on)),
 				row(view, at, "lock", "Only write in this project",
 					value.problem ? `${value.problem}.` : "Commands and edits can't change anything outside this folder.",
 					value.lock, !!value.problem && !value.lock),
-				at.sessionId ? null : ui.text("Also what new sessions in this project start with.", { size: 11, color: "text-muted", px: 10, pb: 8, wrap: true }),
+				at.sessionId ? null : ui.text("New sessions start with this, in every project.", { size: 11, color: "text-muted", px: 10, pb: 8, wrap: true }),
 			].filter(Boolean));
 		},
 	});

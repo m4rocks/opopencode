@@ -21,7 +21,7 @@ const block = await import("../src/write-block.ts");
 after(() => { block.release(); return rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
 
 type Json = any;
-const stored = new Map<string, Json>([["permissions", { sessions: {}, folders: {} }]]);
+const stored = new Map<string, Json>([["permissions", { sessions: {}, next: { auto: null, lock: false, time: 0 } }]]);
 const infos = new Map<string, Json>();
 const session = (id: string, more: Json = {}) => { infos.set(id, { id, location: { directory: project }, time: { created: Date.now() }, ...more }); return id; };
 const pending: Json[] = [];
@@ -86,6 +86,21 @@ test("a draft's choice carries to the chat it becomes, and older chats keep thei
   assert.equal((await switches.get({ sessionID: "ses_old" })).auto, null);
   await switches.set({ directory: project, auto: false });
   assert.equal((await switches.get({ sessionID: "ses_new" })).auto, true);
+});
+
+test("a draft's choice holds in every project, and one kept for a project by an earlier version counts for all", async () => {
+  await switches.set({ directory: project, auto: true });
+  assert.equal((await switches.get({ directory: outside })).auto, true);
+  session("ses_elsewhere", { location: { directory: outside }, time: { created: Date.now() + 1 } });
+  assert.equal((await switches.get({ sessionID: "ses_elsewhere" })).auto, true);
+  await switches.set({ directory: outside, auto: null });
+  assert.equal((await switches.get({ directory: project })).auto, null);
+
+  const kept = stored.get("permissions");
+  stored.set("permissions", { sessions: {}, folders: { a: { auto: null, lock: false, time: 1 }, b: { auto: true, lock: false, time: 2 } } });
+  assert.equal((await switches.get({ directory: outside })).auto, true);
+  assert.equal(stored.get("permissions").next.auto, true);
+  stored.set("permissions", kept);
 });
 
 test("locked to the project, file tools can't leave it and what runs outside it asks", async () => {
@@ -221,6 +236,35 @@ test("a command reaches its shell exactly as it was written, also through the la
   }
 });
 
+test("another OpenCode on this computer, which shares the choices, doesn't undo a lock", async () => {
+  await lockIt("ses_first");
+  // As a second program has it: nothing in common but what is stored.
+  stored.set("permissions", structuredClone(stored.get("permissions")));
+  session("ses_second");
+  await permissions(ctx).set({ sessionID: "ses_second", auto: true });
+  try {
+    assert.equal(stored.get("permissions").sessions.ses_first.lock, true);
+    assert.equal((await ask("ses_first", "edit", [join(outside, "a")], "allow")).effect, "deny");
+    // And one it locks holds here at once.
+    stored.get("permissions").sessions.ses_second.lock = true;
+    assert.equal(await switches.locked("ses_second") !== null, true);
+  } finally { unlockIt("ses_first"); unlockIt("ses_second"); }
+});
+
+test("a locked session can't leave the project by `cd`, or have a schedule write to another session", async () => {
+  await lockIt("ses_way");
+  session("ses_free"); session("ses_sub", { parentID: "ses_way" });
+  let before: Json;
+  await permissions({ ...ctx, tool: { hook: async (name: string, run: Json) => { if (name === "execute.before") before = run; } }, shell: { hook: async () => {} } }).register();
+  const schedule = (to: string, from = "ses_way", wrap = (value: Json) => value) => before({ id: "c", tool: "automation_create", sessionID: from, input: { action: wrap({ type: "prompt", prompt: "x", to: { session: to } }) } });
+  try {
+    assert.equal((await ask("ses_way", "external_directory", [`${outside}/*`], "ask", { metadata: { cd: true } })).effect, "deny");
+    await assert.rejects(schedule("ses_free"), /not held to this project/);
+    await assert.rejects(schedule("ses_free", "ses_way", JSON.stringify), /not held to this project/);
+    await schedule("ses_way"); await schedule("ses_sub"); await schedule("ses_way", "ses_free");
+  } finally { unlockIt("ses_way"); }
+});
+
 test("a session that can't be looked up is not taken for an unlocked one", async () => {
   await lockIt("ses_gone", false);
   infos.delete("ses_gone");
@@ -245,8 +289,10 @@ test("a lookup that fails doesn't leave an earlier unlocked file behind", async 
 
 test("the lock isn't switched on under a command that waits for an answer", { skip: cannot ?? false }, async () => {
   session("ses_wait");
-  pending.push({ sessionID: "ses_wait", action: "shell" });
-  await assert.rejects(switches.set({ sessionID: "ses_wait", lock: true }), /Answer it first/);
+  for (const action of ["external_directory", "shell"]) {
+    pending.splice(0, pending.length, { sessionID: "ses_wait", action });
+    await assert.rejects(switches.set({ sessionID: "ses_wait", lock: true }), /Answer it first/, action);
+  }
   assert.equal((await switches.get({ sessionID: "ses_wait" })).lock, false);
   pending.length = 0;
   await switches.set({ sessionID: "ses_wait", lock: true });
@@ -322,7 +368,8 @@ test("without a choice of its own a session is left to OpenCode's auto-accept, a
   assert.equal(made[1].save, undefined);
   answer = async () => { throw new Error("declined"); };
   await assert.rejects(call("call_3", "echo no"), /declined/);
-  answer = async () => { throw Object.assign(new Error("use ls"), { feedback: "use ls" }); };
+  // As OpenCode hands it to a plugin: the refusal inside an error of its own.
+  answer = async () => { throw Object.assign(new Error("use ls"), { _tag: "Tool.Error", error: { _tag: "Permission.CorrectedError", feedback: "use ls" } }); };
   const told = await call("call_4", "echo no");
   assert.deepEqual([told.effect, told.message], ["deny", "use ls"]);
 

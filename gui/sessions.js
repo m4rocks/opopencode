@@ -67,7 +67,12 @@ function setup(ctx, parts) {
 	/** When each window last said it is there. One that was closed or reloaded holds no sessions from the others. */
 	const seen = Store.Memory("seen", {});
 	const sayHere = () => seen.Set(Object.assign(Object.fromEntries(Object.entries(seen.Get()).filter(([, at]) => Date.now() - at < 60000)), { [me]: Date.now() }));
-	const isThere = (owner) => owner === me || Date.now() - (seen.Get()[owner] || 0) < 30000;
+	// After the computer slept every window looks long gone, so each gets the time to say it is there again.
+	let lastTurn = Date.now();
+	let wokeAt = 0;
+	const justWoke = () => { if (Date.now() - lastTurn > 10000) wokeAt = Date.now(); return Date.now() - wokeAt < 30000; };
+	const isThere = (owner) => owner === me || Date.now() - (seen.Get()[owner] || 0) < 30000 || (justWoke() && !!seen.Get()[owner]);
+	sayHere();
 	const sharing = sharer(me, {
 		tabs: sessionTabs,
 		open: (server, sessionId) => { Tabs.Open({ server, sessionId, focus: false }); },
@@ -219,6 +224,8 @@ function setup(ctx, parts) {
 		await savedTabs();
 		started = true;
 		for (let turn = 0; ; turn++) {
+			justWoke();
+			lastTurn = Date.now();
 			if (turn % 10 === 0) { sayHere(); shareAll(); }
 			else for (const server of shared()) if (sharing.waiting(server)) task.spawn(() => share(server));
 			await task.wait(1);
