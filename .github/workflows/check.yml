@@ -26,6 +26,8 @@ jobs:
       - run: npm run check:core
       - run: npm run test:core
       - run: node scripts/core.mjs
+      - name: The types are those of this core
+        run: git diff --exit-code src/core-types.ts
       - uses: actions/upload-artifact@v7
         with:
           name: core

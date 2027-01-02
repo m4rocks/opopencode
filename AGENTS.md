@@ -1,6 +1,6 @@
 # OPopencode
 
-An OpenCode 2.7 plugin with two halves. `src/` is the server half, whose decisions are written in Blood in `core/`, and `gui/` is the desktop half. `web/` is the GitHub page, which the build bundles into `gui/github.page.js`. The table at the end of `README.md` says what each file holds.
+An OpenCode 2.7 plugin with two halves. `src/` is the server half, whose safety rules are written in Blood in `core/`, and `gui/` is the desktop half. `web/` is the GitHub page, which the build bundles into `gui/github.page.js`. The table at the end of `README.md` says what each file holds.
 
 ## The OpenCode you run in is the user's own
 
@@ -34,10 +34,11 @@ Never do these to the user's own OpenCode:
 
 ## Code
 
-- A rule, a decision or a sentence the user reads belongs in `core/logic/`. `src/` holds what needs JavaScript: files, programs, OpenCode's API, locks and shared state.
-- To add something to the core, write it in `core/logic/`, name it in `dispatch` in `main.blood`, and run `node scripts/core.mjs`, which writes `src/core-names.ts`. A wrong name then fails `npm run check`.
-- `blood(name, args)` answers at once. `flow(name, args, hands)` may wait, and `hands` are the things the core may ask JavaScript to do.
-- In the core, patterns go through `re`, which reads them as JavaScript does, and white space through `trim`. Blood's own count other characters. For something dangerous use `danger`, which counts a search that took too long as found.
+- `core/logic/` holds the rules whose mistakes cost a user work or secrets: what a permission request gets, how risky a command is, what may leave this computer, what a sync or a moved session may change. Everything else is TypeScript in `src/`.
+- The core only answers. It can't wait, read a file or ask OpenCode, so `src/` looks up the facts and hands them over. A fact that is missing must lead to a refusal.
+- To add a rule: write a function of one argument in `core/logic/`, name it in `answer` in `main.blood`, and run `node scripts/core.mjs`. That writes its types to `src/core-types.ts`, and `core("name", input)` in `src/` is checked against them.
+- Patterns in the core are `const`s made with `re`. That engine takes time in proportion to the text, whatever is in it, and knows no lookaround but `(?!x)` of one character. Only ASCII counts as `\w` and `\s`, so text from outside goes through `spaced` first.
+- Test a rule in `core/logic/tests.blood`, with random input (`seed: u64, mut random: std.Tape`) where it has a promise to keep. `test/core-answers.json` holds what the rules answered when they were TypeScript. Change an answer there only when the rule is meant to change.
 - All files of `core/logic/` share one namespace, so names must be unique. Read Blood's skill (`skills/blood/SKILL.md` in its repository) before writing it.
 - Node runs the `.ts` files directly. Import with the `.ts` ending, and use only syntax that can be erased: no enums, namespaces or parameter properties.
 - `gui/*.js` is plain CommonJS with JSDoc types, and is not bundled.

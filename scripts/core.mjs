@@ -1,5 +1,5 @@
 // Builds core/ into dist/core.wasm. Used by build.mjs, and by itself as `node scripts/core.mjs`.
-// `node scripts/core.mjs check` checks it, and `test` runs the tests written in Blood.
+// `check` after that checks it and `test` runs the tests written in Blood.
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -26,27 +26,38 @@ function blood(args, options) {
   return ran;
 }
 
-/** What the core answers to, as a type, so that a wrong name is found by `npm run check`. Says whether it was up to date. */
-async function names(write) {
-  const file = join(root, "src", "core-names.ts");
-  const found = [...(await readFile(join(root, "core", "logic", "main.blood"), "utf8")).matchAll(/^ +"([\w.]+)" =>/gm)].map((match) => match[1]).sort();
-  const text = `// Written by scripts/core.mjs from core/logic/main.blood.\nexport type CoreName =\n${found.map((name) => `  | "${name}"`).join("\n")};\n`;
-  const same = text === (await readFile(file, "utf8").catch(() => ""));
-  if (!same && write) await writeFile(file, text);
-  return same;
+/** A JSON Schema as a TypeScript type. What the core may leave out of its input is optional there; in an answer it is null. */
+function type(schema, given) {
+  const one = (each) => type(each, given);
+  if (schema.anyOf) return schema.anyOf.map(one).join(" | ");
+  if (schema.enum) return schema.enum.map((each) => JSON.stringify(each)).join(" | ");
+  if (schema.type === "array") return schema.items.anyOf || schema.items.enum ? `(${one(schema.items)})[]` : `${one(schema.items)}[]`;
+  if (schema.type === "object" && schema.properties === undefined) return `Record<string, ${one(schema.additionalProperties)}>`;
+  if (schema.type === "object") return `{ ${Object.entries(schema.properties).map(([name, each]) => `${name}${(schema.required ?? []).includes(name) ? "" : "?"}: ${one(each)}`).join("; ")} }`;
+  if (Array.isArray(schema.type)) return schema.type.map((each) => one({ ...schema, type: each })).join(" | ");
+  return { string: "string", integer: "number", number: "number", boolean: "boolean", null: "null" }[schema.type] ?? "any";
+}
+
+/** Writes what each rule takes and answers as types, from the built core itself. */
+async function types() {
+  const { told } = await import("../src/core.ts");
+  const file = join(root, "src", "core-types.ts");
+  const names = [...(await readFile(join(root, "core", "logic", "main.blood"), "utf8")).matchAll(/^ +"([\w.]+)" =>/gm)].map((match) => match[1]);
+  const lines = names.map((name) => { const { in: input, out } = JSON.parse(told(name, null, true)); return `  "${name}": { in: ${type(input, true)}; out: ${type(out, false)} };`; });
+  const text = `// Written by scripts/core.mjs from the functions named in core/logic/main.blood.\nexport interface Core {\n${lines.join("\n")}\n}\n`;
+  if (text !== (await readFile(file, "utf8").catch(() => ""))) await writeFile(file, text);
 }
 
 export async function core() {
-  await names(true);
   const out = join(root, "dist", "core.wasm");
   await mkdir(dirname(out), { recursive: true });
   const ran = blood(["build", "op.wasm.root", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", out]);
   if (ran.status !== 0) throw new Error(`Blood could not build core/:\n${ran.stdout}${ran.stderr}`);
+  await types();
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [what] = process.argv.slice(2);
-  if (what === "check" && !(await names(false))) throw new Error("src/core-names.ts is not what core/logic/main.blood answers to. Run `node scripts/core.mjs`");
   if (what === "check" || what === "test") process.exitCode = blood([what], { stdio: "inherit" }).status ?? 1;
   else await core();
 }

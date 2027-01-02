@@ -35,61 +35,43 @@ priv fn blank(text: str) -> Vec<u8> {
     }
     out
 }
-priv fn space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
 
-/// A key given twice counts as its last, as in JavaScript.
-priv fn tidy(v: Json) -> Json {
-    match v {
-        .Obj(all) => {
-            let out: Vec<(str, Json)> = []
-            for each in all {
-                let value = tidy(each.1)
-                let known = false
-                for i in 0..out.len() { if out[i].0 == each.0 {
-                    out[i] = (each.0.clone(), value.clone())
-                    known = true
-                } }
-                if !known { out.push((each.0.clone(), value)) }
-            }
-            .Obj(move out)
-        }
-        .List(all) => .List([tidy(each) for each in all]),
-        _ => v.clone(),
-    }
-}
-pub fn parse_jsonc(text: str) -> Json fails { Threw } {
-    let clean = blank(text)
+/// The same text as plain JSON, for `JSON.parse`: no comments, and no comma with nothing after it.
+pub fn clean(text: str) -> str {
+    let out = blank(text)
     let i: u64 = 0
-    while i < clean.len() {
-        if clean[i] == 34 {
-            let end = string_end(clean, i)
+    while i < out.len() {
+        if out[i] == '"' {
+            let end = string_end(out, i)
             i = if end > i { end } else { i + 1 }
             continue
         }
-        // A comma with nothing after it.
-        if clean[i] == 44 {
+        if out[i] == ',' {
             let next = i + 1
-            while next < clean.len() && space(clean[next]) { next += 1 }
-            if next < clean.len() && (clean[next] == 93 || clean[next] == 125) { clean[i] = 32 }
+            while next < out.len() && std.json.is_ws(out[next]) { next += 1 }
+            if next < out.len() && (out[next] == ']' || out[next] == '}') { out[i] = ' ' }
         }
         i += 1
     }
-    match Json.read(std.text.from_utf8_lossy(clean)) {
-        .Some(v) => if v.is_obj() { tidy(v) } else { fail threw("The config is not an object") },
-        .None => fail Threw { message: "The config isn't valid JSON", code: "syntax" },
-    }
+    std.text.from_utf8_lossy(out)
+}
+priv fn parsed(text: str) -> std.json.Value fails { Threw } {
+    let found = try { std.json.Value.parse(clean(text))? } catch { std.json.Bad { .. } => fail threw("The config isn't valid JSON") }
+    if found is .Object { .. } { found } else { fail threw("The config is not an object") }
 }
 
+priv fn named(text: str) -> str { try { std.json.decode<str>(text)? } catch { std.json.Bad { .. } => "" } }
+
 /// Where a top-level key is: its name, its value, and the comma after it (the text's length when there is none).
-struct Place { name: str, start: u64, value: u64, end: u64, comma: u64 }
-priv fn places(text: str) -> (Vec<Place>, u64) {
+struct Span { name: str, start: u64, value: u64, end: u64, comma: u64 }
+priv fn places(text: str) -> (Vec<Span>, u64) {
     let clean = blank(text)
     let none = clean.len()
-    let all: Vec<Place> = []
+    let all: Vec<Span> = []
     let depth: u64 = 0
     let close = none
     let open = false
-    let now = Place { name: "", start: 0, value: 0, end: 0, comma: none }
+    let now = Span { name: "", start: 0, value: 0, end: 0, comma: none }
     let i: u64 = 0
     while i < clean.len() {
         let c = clean[i]
@@ -99,21 +81,21 @@ priv fn places(text: str) -> (Vec<Place>, u64) {
             if next <= i { next = i + 1 }
             if depth == 1 && !open {
                 open = true
-                now = Place { name: parse(std.text.from_utf8_lossy(clean[i..next])).text(), start: i, value: 0, end: 0, comma: none }
+                now = Span { name: named(std.text.from_utf8_lossy(clean[i..next])), start: i, value: 0, end: 0, comma: none }
             }
         } else if c == 123 || c == 91 { depth += 1 }
         else if (c == 125 || c == 93) && depth > 0 { depth -= 1 }
         else if c == 58 && depth == 1 && open && now.value == 0 {
             now.value = next
-            while now.value < clean.len() && space(clean[now.value]) { now.value += 1 }
+            while now.value < clean.len() && std.json.is_ws(clean[now.value]) { now.value += 1 }
         }
         let over = (c == 125 || c == 93) && depth == 0
         if open && (over || (c == 44 && depth == 1)) {
             let end = i
-            while end > now.value && space(clean[end - 1]) { end -= 1 }
+            while end > now.value && std.json.is_ws(clean[end - 1]) { end -= 1 }
             now.end = end
             now.comma = if over { none } else { i }
-            all.push(Place { name: now.name.clone(), start: now.start, value: now.value, end: now.end, comma: now.comma })
+            all.push(Span { name: now.name.clone(), start: now.start, value: now.value, end: now.end, comma: now.comma })
             open = false
         }
         if over { close = i }
@@ -122,53 +104,49 @@ priv fn places(text: str) -> (Vec<Place>, u64) {
     (all, close)
 }
 
-/// JSON.stringify with an indent.
-priv fn pretty(v: Json, indent: str, from: str, mut out: str) {
-    let inner = "$from$indent"
-    match v {
-        .List(all) => if all.len() == 0 { out.push("[]") } else {
-            out.push("[")
-            for i in 0..all.len() {
-                out.push(if i == 0 { inner } else { ",$inner" })
-                pretty(all[i], indent, inner, mut out)
-            }
-            out.push("$from]")
-        },
-        .Obj(all) => if all.len() == 0 { out.push("{}") } else {
-            out.push("{")
-            for i in 0..all.len() {
-                out.push(if i == 0 { inner } else { ",$inner" })
-                out.push("${s(all[i].0).encode()}: ")
-                pretty(all[i].1, indent, inner, mut out)
-            }
-            out.push("$from}")
-        },
-        _ => out.push(v.encode()),
+/// JSON over several lines, each below the first starting with `line`.
+priv fn pretty(value: std.json.Value, indent: str, line: str) -> str {
+    let out = ""
+    // One space a level, which then becomes the file's own indent. A text in JSON has no line break of its own.
+    for each in std.json.encode_pretty_with(value, std.json.PrettyOptions { indent: 1 }).split("\n") {
+        if out != "" { out.push(line) }
+        let text = std.text.trim_start(each)
+        for _ in 0..each.len() - text.len() { out.push(indent) }
+        out.push(text)
     }
+    out
 }
 
-/// Whether two values are the same, whatever the order of their keys.
-pub fn alike(a: Json, other: Json) -> bool {
+/// Whether two values are the same, whatever the order of their keys. Of a key given twice the last counts, as in JavaScript.
+pub fn alike(a: std.json.Value, other: std.json.Value) -> bool {
     match a {
-        .Obj(mine) => {
-            if !other.is_obj() || other.len() != mine.len() { return false }
-            for each in mine { if !other.has(each.0) || !alike(each.1, other.at(each.0)) { return false } }
-            true
+        .Object { keys, .. } => {
+            if other is .Object { .. } && other.len() == a.len() {
+                for i in 0..keys.len() { if !alike(a.get_view(keys[i]) ?? .Null, other.get_view(keys[i]) ?? return false) { return false } }
+                true
+            } else { false }
         }
-        .List(mine) => {
-            if !other.is_list() || other.len() != mine.len() { return false }
-            for i in 0..mine.len() { if !alike(mine[i], other.nth(i)) { return false } }
-            true
+        .List { items } => {
+            if other is .List { items: others } && others.len() == items.len() {
+                for i in 0..items.len() { if !alike(items[i], others[i]) { return false } }
+                true
+            } else { false }
         }
-        _ => a.encode() == other.encode(),
+        _ => a == other,
     }
 }
 
-/// Sets one top-level key, or removes it with no value. Comments outside that key's value stay.
-pub fn edit_jsonc(text: str, key: str, value: Option<Json>) -> str fails { Threw } {
-    let expected = parse_jsonc(text)?
-    let line = if text.contains("\r\n") { "\r\n" } else { "\n" }
-    let indent = if caught("\\n([ \\t]+)\"", text) is .Some(found) { found[1].clone() } else { "  " }
+/// `gone` takes the key out, and there is no value then.
+@derive(std.Json, std.JsonSchema)
+pub struct Edit { text: str, key: str, gone: bool, value: std.json.Value }
+
+const INDENT: regex.Matcher = re("\\n[ \\t]+\"")
+/// Sets or removes one top-level key. Comments outside that key's value stay. What comes out is read again, and is
+/// refused unless it says the same but for that key.
+pub fn edit_jsonc(given: Edit) -> str fails { Threw } {
+    let text = given.text
+    let key = given.key
+    let expected = parsed(text)?
     let (all, close) = places(text)
     let at = all.len()
     let same: u64 = 0
@@ -176,28 +154,38 @@ pub fn edit_jsonc(text: str, key: str, value: Option<Json>) -> str fails { Threw
         at = i
         same += 1
     } }
-    let result = ""
-    if value is .Some(given) {
-        let body = ""
-        pretty(given, first(indent, 10), "$line$indent", mut body)
-        if at < all.len() { result = "${text[0..all[at].value]}$body${text[all[at].end..]}" } else {
-            let from = if all.len() == 0 { close } else { all[all.len() - 1].end }
-            let comma = all.len() > 0 && all[all.len() - 1].comma >= text.len()
-            result = "${text[0..from]}${if comma { "," } else { "" }}${std.text.trim_end(text[from..close])}$line$indent${s(key).encode()}: $body$line${text[close..]}"
+    if given.gone && same == 0 { return text.clone() }
+    let result = if given.gone { without(text, all, at) } else {
+        let line = if text.contains("\r\n") { "\r\n" } else { "\n" }
+        let indent = if INDENT.find_bytes_at(text, 0) is .Some(found) { text[found.lo + 1..found.hi - 1].clone() } else { "  " }
+        let body = pretty(given.value, indent, "$line$indent")
+        if same > 0 { "${text[0..all[at].value]}$body${text[all[at].end..]}" } else {
+            let from = if at == 0 { close } else { all[at - 1].end }
+            let comma = if at > 0 && all[at - 1].comma >= text.len() { "," } else { "" }
+            "${text[0..from]}$comma${std.text.trim_end(text[from..close])}$line$indent${std.json.encode(key)}: $body$line${text[close..]}"
         }
-        expected = expected.with(key, given.clone())
-    } else {
-        if at == all.len() { return text.clone() }
-        let last = all[at].comma >= text.len()
-        let end = if last { all[at].end } else { all[at].comma + 1 }
-        let head = if last && at > 0 { "${text[0..all[at - 1].comma]}${text[all[at - 1].comma + 1..all[at].start]}" } else { text[0..all[at].start].clone() }
-        let tail = text[end..].clone()
-        if hit(r"\n[ \t]*\z", head) && hit(r"^[ \t]*\r?\n", tail) {
-            result = "${swap(re(r"[ \t]+\z"), head, "")}${tail[(tail.find("\n") ?? 0) + 1..]}"
-        } else { result = "$head$tail" }
-        expected = expected.without(key)
-        if same > 1 { return edit_jsonc(result, key, .None)? }
     }
-    if !alike(parse_jsonc(result)?, expected) { fail threw("Couldn't change $key in the config safely") }
+    if given.gone && same > 1 { return edit_jsonc(Edit { text: result, key: key.clone(), gone: true, value: .Null })? }
+    let found = parsed(result)?
+    if !(if given.gone { found.get_view(key) is .None } else { alike(found.get_view(key) ?? given.value, given.value) && found.get_view(key) is .Some(_) }) || !alike(lacking(found, key), lacking(expected, key)) { fail threw("Couldn't change $key in the config safely") }
     result
 }
+priv fn lacking(value: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if value is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } } }
+    out.finish()
+}
+/// The text without one key, and without its line where it stood alone on one.
+priv fn without(text: str, all: Vec<Span>, at: u64) -> str {
+    let last = all[at].comma >= text.len()
+    let end = if last { all[at].end } else { all[at].comma + 1 }
+    let head = if last && at > 0 { "${text[0..all[at - 1].comma]}${text[all[at - 1].comma + 1..all[at].start]}" } else { text[0..all[at].start].clone() }
+    let from = head.len()
+    while from > 0 && blank_at(head, from - 1) { from -= 1 }
+    let to = end
+    while to < text.len() && blank_at(text, to) { to += 1 }
+    if to + 1 < text.len() && text.byte(to) == '\r' && text.byte(to + 1) == '\n' { to += 1 }
+    let alone = from > 0 && head.byte(from - 1) == '\n' && to < text.len() && text.byte(to) == '\n'
+    if alone { "${head[0..from]}${text[to + 1..]}" } else { "$head${text[end..]}" }
+}
+priv fn blank_at(text: str, at: u64) -> bool { text.byte(at) == ' ' || text.byte(at) == '\t' }

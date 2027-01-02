@@ -1,11 +1,28 @@
 // The Auto-compact limit. OpenCode compacts once a conversation reaches a model's input limit less a buffer, and Antigravity
 // and Vibe are models of its own too, so a lower input limit holds for every provider, and also in the middle of a turn.
-import { blood } from "./core.ts";
-
 type Json = any;
 
+/** In thousands of tokens. Below the least, the instructions and tools alone would fill it. */
+export const COMPACT_K = { least: 20, most: 10_000, usual: 400 };
+
+const ROOM = 16_000;
+/** Where OpenCode compacts a window, with the `compaction.buffer` of its config. */
+function startOf(window: number, buffer: unknown): number {
+  const share = typeof buffer === "string" ? Number.parseFloat(buffer) : NaN;
+  if (share >= 0 && share < 100) return window - Math.round((window * share) / 100);
+  if (typeof buffer === "number" && buffer >= 0 && buffer < window) return window - buffer;
+  return window - Math.max(Math.floor(window * 0.15), window >= 2 * ROOM ? ROOM : 0);
+}
+
 /** The input limit that makes OpenCode compact at `tokens`, or nothing when the model gets there earlier by itself. */
-export const inputFor = (tokens: number, limit: { context?: number; input?: number }, buffer?: unknown): number | undefined => blood("chat.inputFor", [tokens, limit, buffer ?? null]) ?? undefined;
+export function inputFor(tokens: number, limit: { context?: number; input?: number }, buffer?: unknown): number | undefined {
+  const { context, input } = limit;
+  const window = context && input ? Math.min(context, input) : input || context || Infinity;
+  if (window !== Infinity && startOf(window, buffer) <= tokens) return undefined;
+  let [low, high] = [tokens, Math.min(window, tokens * 100)];
+  while (high - low > 1) { const middle = Math.floor((low + high) / 2); if (startOf(middle, buffer) < tokens) low = middle; else high = middle; }
+  return high;
+}
 
 /** A value in OpenCode's answer about its config: one entry per file, and a later one wins. */
 export const lastOf = (config: Json, pick: (info: Json) => unknown): unknown => (Array.isArray(config) ? config : []).map((each) => pick(each?.info ?? {})).findLast((each) => each !== undefined);

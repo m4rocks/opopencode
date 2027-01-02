@@ -7,7 +7,7 @@ import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "no
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { blood, flow, type Of } from "./core.ts";
+import { core } from "./core.ts";
 import type { Offered } from "./mcp.ts";
 import { must } from "./run.ts";
 import { editJsonc, META, parseJsonc } from "./sync.ts";
@@ -16,8 +16,12 @@ type Json = any;
 export const MAX_FILES_PER_SKILL = 100;
 export const MAX_BYTES_PER_FILE = 1024 * 1024;
 export const MAX_BYTES_PER_SKILL = 4 * 1024 * 1024;
+const CATALOG_LIMIT = 2 * 1024 * 1024;
+const TREE_LIMIT = 4 * 1024 * 1024;
 const REFS_LIMIT = 256 * 1024;
+const MAX_TREE_ENTRIES = 20_000;
 const TIMEOUT_MS = 20_000;
+const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const USER_AGENT = "opopencode/0.0.1";
 const FOLDERS = /^(\.git|node_modules|__pycache__|\.venv)$/i;
 
@@ -58,10 +62,15 @@ export interface SkillOptions {
 
 /** A failure a person can act on: what happened, and what to try. */
 class Trouble extends Error {
-  /** Blood reads the two apart. */
-  readonly code: string;
-  constructor(title: string, hint: string, retry = false) { super(`${title}. ${hint}`); this.code = JSON.stringify({ title, hint, retry }); }
+  readonly title: string;
+  readonly hint: string;
+  readonly retry: boolean;
+  constructor(title: string, hint: string, retry = false) { super(`${title}. ${hint}`); this.title = title; this.hint = hint; this.retry = retry; }
 }
+class NoRepository extends Trouble {
+  constructor(source: string) { super(`Can't open ${source}`, "Check the spelling. For a private repository, sign in with gh auth login on this computer."); }
+}
+
 function rateLimit(response: Response): Trouble {
   const reset = Number(response.headers.get("x-ratelimit-reset")) * 1000;
   const wait = Number(response.headers.get("retry-after")) * 1000 || reset - Date.now();
@@ -77,28 +86,358 @@ const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 const plain = (value: unknown): value is Record<string, Json> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** A name that means the same single file or folder on every system, including Windows' reserved names. */
-export const safeName = (name: string): boolean => blood("names.safe", [name]);
+export const safeName = (name: string): boolean => core("names.safe", name);
+
 /** Safe skill folder name: ASCII alphanumeric plus `-`, `_`, `.`, starting with alphanumeric, no `..`. */
-export const validSkillName = (name: string): boolean => blood("names.skill", [name]);
+export const validSkillName = (name: string): boolean => core("names.skill", name);
+
+function validRepoSegment(part: string): boolean {
+  return part.length > 0 && part.length <= 100 && part !== "." && part !== ".." && !part.includes("..") && /^[A-Za-z0-9._-]+$/.test(part);
+}
+
 /** Safe GitHub `owner/repo` string. */
-export const validSource = (source: string): boolean => blood("names.source", [source]);
+export function validSource(source: string): boolean {
+  const slash = source.indexOf("/");
+  if (slash < 0) return false;
+  return validRepoSegment(source.slice(0, slash)) && validRepoSegment(source.slice(slash + 1));
+}
+
+function validRef(ref: string): boolean {
+  return ref.length > 0 && ref.length <= 200 && !/[~^:?*\[\]\\\s\u0000-\u001f\u007f]/.test(ref) && !ref.includes("..") && !ref.includes("@{") && !ref.startsWith("/") && !ref.endsWith("/") && !ref.endsWith(".lock");
+}
+
+function decodeSegment(raw: string): string | null {
+  let value: string;
+  try { value = decodeURIComponent(raw); } catch { return null; }
+  if (value === "" || value === "." || value === ".." || value.includes("/") || value.includes("\\") || /[\u0000-\u001f\u007f]/.test(value)) return null;
+  return value;
+}
+
+const GITHUB_TABS = new Set(["issues", "pulls", "pull", "actions", "releases", "wiki", "commits", "commit", "discussions", "projects", "security", "graphs", "settings", "tags", "branches", "stargazers", "watchers", "network", "blame"]);
+
+/**
+ * Reads the repository from a GitHub URL or `owner/repo`. A tree or blob URL also keeps its ref and folder, so a link
+ * copied from a skill's page installs that skill rather than searching for the whole URL on skills.sh.
+ */
+export function parseGitHubInput(input: string): GitHubInput | null {
+  const raw = input.trim();
+  if (raw === "") return null;
+  if (!raw.includes("://") && !/^(?:www\.)?github\.com\//i.test(raw) && !/^git@github\.com:/i.test(raw)) {
+    const plain = raw.replace(/\.git$/i, "");
+    return validSource(plain) ? { source: plain, path: "", fromUrl: false } : null;
+  }
+  const ssh = /^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(raw);
+  if (ssh) {
+    const source = `${ssh[1]}/${ssh[2]!.replace(/\.git$/i, "")}`;
+    return validSource(source) ? { source, path: "", fromUrl: true } : null;
+  }
+  const sourceText = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  // URL normalizes `.` and `..` before we can see them, so reject those raw path segments first.
+  const pathStart = sourceText.indexOf("/", sourceText.indexOf("//") + 2);
+  if (pathStart >= 0) {
+    const rawPath = sourceText.slice(pathStart).split(/[?#]/, 1)[0]!;
+    for (const part of rawPath.split("/")) {
+      if (part === "") continue;
+      let value: string;
+      try { value = decodeURIComponent(part); } catch { return null; }
+      if (value === "." || value === ".." || value.includes("/") || value.includes("\\")) return null;
+    }
+  }
+  let url: URL;
+  try { url = new URL(sourceText); } catch { return null; }
+  const host = url.hostname.toLowerCase();
+  if (host !== "github.com" && host !== "www.github.com" && host !== "raw.githubusercontent.com") return null;
+  const rawSegments = url.pathname.split("/").slice(1);
+  if (rawSegments.length > 0 && rawSegments[rawSegments.length - 1] === "") rawSegments.pop();
+  const segments: string[] = [];
+  for (const part of rawSegments) {
+    const value = decodeSegment(part);
+    if (value === null) return null;
+    segments.push(value);
+  }
+  if (segments.length < 2) return null;
+  const repo = segments[1]!.replace(/\.git$/i, "");
+  const source = `${segments[0]}/${repo}`;
+  if (!validSource(source)) return null;
+  const rest = segments.slice(2);
+  if (host === "raw.githubusercontent.com") {
+    if (rest.length === 0) return { source, path: "", fromUrl: true };
+    if (!validRef(rest[0]!)) return null;
+    const path = rest.slice(1).join("/");
+    if (path !== "" && !isSafeRelPath(path)) return null;
+    return { source, ref: rest[0]!, path, fromUrl: true };
+  }
+  if (rest.length === 0) return { source, path: "", fromUrl: true };
+  if (rest[0] === "tree" || rest[0] === "blob") {
+    if (rest.length < 2 || !validRef(rest[1]!)) return null;
+    const path = rest.slice(2).join("/");
+    if (path !== "" && !isSafeRelPath(path)) return null;
+    return { source, ref: rest[1]!, path, fromUrl: true };
+  }
+  if (GITHUB_TABS.has(rest[0]!)) return { source, path: "", fromUrl: true };
+  const path = rest.join("/");
+  if (!isSafeRelPath(path)) return null;
+  return { source, path, fromUrl: true };
+}
+
 /** A relative path with no absolute root, no `..`, no backslash and every segment safe everywhere. */
-export const isSafeRelPath = (path: string): boolean => blood("names.safePath", [path]);
-/** Reads the repository from a GitHub URL or `owner/repo`. A tree or blob URL also keeps its ref and folder. */
-export const parseGitHubInput = (input: string): GitHubInput | null => blood("names.github", [input]);
+export const isSafeRelPath = (path: string): boolean => typeof path === "string" && core("names.path", path);
+
+export function folderName(entry: Pick<CatalogEntry, "name" | "skillId">): string | null {
+  for (const candidate of [entry.name, entry.skillId]) if (validSkillName(candidate)) return candidate;
+  return null;
+}
+
+export function percentEncode(input: string): string {
+  const bytes = Buffer.from(input, "utf8");
+  let out = "";
+  for (const byte of bytes) {
+    const safe = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a) || byte === 0x2d || byte === 0x5f || byte === 0x2e || byte === 0x7e;
+    out += safe ? String.fromCharCode(byte) : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return out;
+}
+
+const BLOCK_SCALARS = new Set([">", ">-", ">+", "|", "|-", "|+"]);
+function unquoteYaml(raw: string): string {
+  for (const quote of ['"', "'"]) if (raw.length >= 2 && raw.startsWith(quote) && raw.endsWith(quote)) return raw.slice(1, -1);
+  return raw;
+}
+
 /** `[name, description]` from a `SKILL.md`'s leading YAML frontmatter, including folded or literal blocks. */
-export const parseFrontmatter = (markdown: string): [string | null, string | null] => blood("skills.frontmatter", [markdown]);
+export function parseFrontmatter(markdown: string): [string | null, string | null] {
+  const text = markdown.startsWith("\ufeff") ? markdown.slice(1) : markdown;
+  const lines = text.split(/\r?\n/);
+  if (lines.length === 0 || lines[0]!.trim() !== "---") return [null, null];
+  const rest = lines.slice(1);
+  const end = rest.findIndex((line) => { const trimmed = line.trim(); return trimmed === "---" || trimmed === "..."; });
+  if (end < 0) return [null, null];
+  const frontmatter = rest.slice(0, end);
+  let name: string | null = null;
+  let description: string | null = null;
+  let at = 0;
+  while (at < frontmatter.length) {
+    const line = frontmatter[at++]!;
+    if (/^\s/.test(line) || line.trim() === "" || line.trimStart().startsWith("#")) continue;
+    const colon = line.indexOf(":");
+    if (colon < 0) continue;
+    const key = line.slice(0, colon).trim();
+    const value = line.slice(colon + 1).trim();
+    let parsed: string;
+    if (BLOCK_SCALARS.has(value)) {
+      const parts: string[] = [];
+      while (at < frontmatter.length && (frontmatter[at] === "" || /^\s/.test(frontmatter[at]!))) {
+        const trimmed = frontmatter[at++]!.trim();
+        if (trimmed !== "") parts.push(trimmed);
+      }
+      parsed = parts.join(" ");
+    } else parsed = unquoteYaml(value);
+    if (parsed === "") continue;
+    if (key === "name") name = parsed;
+    else if (key === "description") description = parsed;
+  }
+  return [name, description];
+}
+
+interface Advertisement { head: string | null; refs: Map<string, string> }
+
+function parseAdvertisement(body: Uint8Array): Advertisement {
+  const text = Buffer.from(body).toString("latin1");
+  let pos = 0;
+  const pktLine = (): string | null => {
+    const raw = text.slice(pos, pos + 4);
+    if (raw.length < 4 || !/^[0-9a-fA-F]{4}$/.test(raw)) throw new Error("truncated or malformed pkt-line length");
+    const length = parseInt(raw, 16);
+    pos += 4;
+    if (length <= 2) return null;
+    if (length < 4) throw new Error("malformed pkt-line length");
+    if (pos + length - 4 > text.length) throw new Error("truncated pkt-line payload");
+    const payload = text.slice(pos, pos + length - 4);
+    pos += length - 4;
+    return payload;
+  };
+  const banner = pktLine();
+  if (banner === null || !banner.startsWith("# service=")) throw new Error("missing service banner");
+  if (pktLine() !== null) throw new Error("expected a flush packet after the service banner");
+  let head: string | null = null;
+  const refs = new Map<string, string>();
+  for (;;) {
+    const record = pktLine();
+    if (record === null) break;
+    const space = record.indexOf(" ");
+    if (space < 0) throw new Error("malformed ref record");
+    const oid = record.slice(0, space);
+    const rest = record.slice(space + 1);
+    const end = rest.search(/[\0\n]/);
+    const ref = end < 0 ? rest : rest.slice(0, end);
+    if (ref === "HEAD") {
+      if (!OID.test(oid)) throw new Error(`malformed HEAD oid “${oid}”`);
+      if (/^0+$/.test(oid)) throw new Error("the repository has no commits yet");
+      head = oid;
+    } else if (OID.test(oid) && !/^0+$/.test(oid)) refs.set(ref, oid);
+  }
+  return { head, refs };
+}
+
+/** The commit `HEAD` points at in a git smart-HTTP ref advertisement, as `git ls-remote` parses it. */
+export function headFromRefAdvertisement(body: Uint8Array): string {
+  const { head } = parseAdvertisement(body);
+  if (head === null) throw new Error("the ref advertisement does not name HEAD");
+  return head;
+}
+
+export function decodeCatalogEntries(raw: Uint8Array): CatalogEntry[] {
+  let parsed: unknown;
+  try { parsed = JSON.parse(Buffer.from(raw).toString("utf8")); } catch { throw new Error("skills.sh sent something unexpected."); }
+  if (!plain(parsed)) throw new Error("skills.sh sent something unexpected.");
+  const list = parsed["skills"];
+  if (list === undefined) return [];
+  if (!Array.isArray(list)) throw new Error("skills.sh sent something unexpected.");
+  if (list.length > 500) throw new Error("skills.sh sent too many results.");
+  return list.flatMap((item): CatalogEntry[] => {
+    if (!plain(item)) return [];
+    const { source, skillId, name } = item;
+    if (typeof source !== "string" || typeof skillId !== "string" || typeof name !== "string") return [];
+    if (!validSource(source) || !validSkillName(skillId)) return [];
+    const installs = typeof item["installs"] === "number" && Number.isFinite(item["installs"]) && item["installs"] >= 0 ? Math.floor(item["installs"]) : 0;
+    return [{ source, skillId, name, installs, isOfficial: item["isOfficial"] === true }];
+  });
+}
+
+export function decodeTree(raw: Uint8Array): TreeEntry[] {
+  let parsed: unknown;
+  try { parsed = JSON.parse(Buffer.from(raw).toString("utf8")); } catch { throw new Error("GitHub sent something unexpected."); }
+  if (!plain(parsed)) throw new Error("GitHub sent something unexpected.");
+  if (parsed["truncated"] === true) throw new Error("That repository is too large to list.");
+  const tree = parsed["tree"];
+  if (!Array.isArray(tree)) throw new Error("GitHub sent something unexpected.");
+  if (tree.length > MAX_TREE_ENTRIES) throw new Error("That repository has too many files to list.");
+  return tree.map((item): TreeEntry => {
+    if (!plain(item) || typeof item["path"] !== "string" || typeof item["type"] !== "string") throw new Error("GitHub sent something unexpected.");
+    return { path: item["path"], type: item["type"], mode: typeof item["mode"] === "string" ? item["mode"] : "100644", ...(typeof item["sha"] === "string" ? { sha: item["sha"] } : {}) };
+  });
+}
+
+function packageDir(path: string): string | null {
+  if (path === "SKILL.md") return "";
+  return path.endsWith("/SKILL.md") ? path.slice(0, -"/SKILL.md".length) : null;
+}
+
+function repoName(source: string): string {
+  const slash = source.indexOf("/");
+  return slash < 0 ? source : source.slice(slash + 1);
+}
+
+function slashCount(text: string): number {
+  let count = 0;
+  for (const letter of text) if (letter === "/") count++;
+  return count;
+}
 
 interface FoundRepoSkill { entry: CatalogEntry; dir: string }
-interface Located { prefix: string; files: string[] }
-export const entriesFromTree = (source: string, entries: TreeEntry[]): CatalogEntry[] => blood("skills.ofTree", [source, entries]);
-/** The folder holding `skillId`'s `SKILL.md` and every file under it. Throws on a link or an unsafe path. */
-export const locateSkillFiles = (source: string, entries: TreeEntry[], skillId: string, folder?: string): Located | null => blood("skills.locate", [source, entries, skillId, folder ?? null]);
+
+/** Every `SKILL.md` package in a repository tree, one per folder name, as catalog entries. */
+function findRepoSkills(source: string, entries: TreeEntry[]): FoundRepoSkill[] {
+  const found: FoundRepoSkill[] = [];
+  for (const entry of entries) {
+    if (entry.type !== "blob" || entry.mode === "120000") continue;
+    const dir = packageDir(entry.path);
+    if (dir === null) continue;
+    if (dir !== "" && !isSafeRelPath(dir)) continue;
+    const id = dir === "" ? repoName(source) : dir.slice(dir.lastIndexOf("/") + 1);
+    if (!validSkillName(id)) continue;
+    found.push({ entry: { source, skillId: id, name: id, installs: 0, isOfficial: false }, dir });
+  }
+  found.sort((a, b) => compareLex(a.entry.name, b.entry.name) || compareLex(a.dir, b.dir));
+  const seen = new Set<string>();
+  return found.filter(({ entry }) => {
+    if (seen.has(entry.name)) return false;
+    seen.add(entry.name);
+    return true;
+  });
+}
+
+export function entriesFromTree(source: string, entries: TreeEntry[]): CatalogEntry[] {
+  return findRepoSkills(source, entries).map(({ entry }) => entry);
+}
+
+/** Whether a skill folder is what a tree/blob URL points at: the folder itself, a parent, or a file inside it. */
+function matchesRepoPath(dir: string, path: string, all: FoundRepoSkill[]): boolean {
+  if (path === "") return true;
+  const skillDir = packageDir(path);
+  if (skillDir !== null) return dir === skillDir;
+  if (dir === path) return true;
+  if (dir !== "" && (dir.startsWith(`${path}/`) || path.startsWith(`${dir}/`))) return true;
+  if (dir === "") return !all.some((other) => other.dir !== "" && (other.dir === path || other.dir.startsWith(`${path}/`) || path.startsWith(`${other.dir}/`)));
+  return false;
+}
+
+/**
+ * The folder holding `skillId`'s `SKILL.md` and every file under it. Throws on a link or an unsafe path instead of
+ * silently dropping it. A root-level `SKILL.md` goes by the repository's name, like m4code.
+ */
+export function locateSkillFiles(source: string, entries: TreeEntry[], skillId: string, folder?: string): { prefix: string; files: string[] } | null {
+  const candidates: string[] = [];
+  for (const entry of entries) {
+    if (entry.type !== "blob" || entry.mode === "120000") continue;
+    const dir = packageDir(entry.path);
+    if (dir !== null) candidates.push(dir);
+  }
+  if (candidates.length === 0) return null;
+  const named = (dir: string) => eqIgnoreAsciiCase(dir === "" ? repoName(source) : dir.slice(dir.lastIndexOf("/") + 1), skillId);
+  const isStandard = (dir: string) => dir.startsWith("skills/") || dir.startsWith(".agents/skills/") || dir.includes("/skills/");
+  let chosen: string;
+  if (folder !== undefined) {
+    if (folder !== "" && !isSafeRelPath(folder)) return null;
+    if (!candidates.includes(folder)) return null;
+    chosen = folder;
+  } else {
+    candidates.sort((a, b) => {
+      const exact = Number(!named(a)) - Number(!named(b));
+      if (exact !== 0) return exact;
+      const standard = Number(!isStandard(a)) - Number(!isStandard(b));
+      if (standard !== 0) return standard;
+      const depth = slashCount(a) - slashCount(b);
+      if (depth !== 0) return depth;
+      return Buffer.byteLength(a) - Buffer.byteLength(b);
+    });
+    chosen = candidates[0]!;
+    if (!named(chosen) && candidates.length > 1) return null;
+  }
+  const elsewhere = (path: string) => chosen === "" && candidates.some((dir) => dir !== "" && path.startsWith(`${dir}/`));
+  const files: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (entry.type !== "blob" || elsewhere(entry.path)) continue;
+    let rel: string;
+    if (chosen === "") rel = entry.path;
+    else if (entry.path.startsWith(`${chosen}/`)) rel = entry.path.slice(chosen.length + 1);
+    else continue;
+    if (entry.mode === "120000") throw new Error(`Skill “${skillId}” contains a symbolic link: ${rel}.`);
+    if (!isSafeRelPath(rel)) throw new Error(`Refusing unsafe file path “${rel}” in ${source}.`);
+    if (seen.has(rel)) throw new Error(`Skill “${skillId}” lists “${rel}” twice.`);
+    seen.add(rel);
+    files.push(rel);
+    if (files.length > MAX_FILES_PER_SKILL) throw new Error(`Skill “${skillId}” has more than ${MAX_FILES_PER_SKILL} files.`);
+  }
+  if (!seen.has("SKILL.md")) return null;
+  return { prefix: chosen, files };
+}
 
 const isRule = (value: unknown): value is Rule => plain(value) && typeof value.action === "string" && typeof value.resource === "string" && typeof value.effect === "string";
 
+function wildcard(pattern: string, value: string): boolean {
+  if (!pattern.includes("*")) return eqIgnoreAsciiCase(pattern, value);
+  const source = pattern.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+  return new RegExp(`^${source}$`, "i").test(value);
+}
+
 /** Whether the last matching rule denies it. */
-const isSkillOff = (policies: unknown[], id: string): boolean => blood("skills.off", [policies, id]);
+function isSkillOff(policies: unknown[], id: string): boolean {
+  let off = false;
+  for (const rule of policies) if (isRule(rule) && rule.action === "skill.use" && wildcard(rule.resource, id)) off = rule.effect === "deny";
+  return off;
+}
 
 function within(root: string, path: string): boolean {
   const rel = relative(root, path);
@@ -117,7 +456,7 @@ const GLOBAL_CONFIGS = ["config.json", "opencode.json", "opencode.jsonc"];
 interface Doc { path: string; text: string; policies: unknown[] }
 
 /** OpenCode's order: the global config outranks the project's, and inside a file the later rule wins. */
-const ruled = (global: Doc[], project: Doc[]): unknown[] => blood("skills.rules", [global.map((doc) => doc.policies), project.map((doc) => doc.policies)]);
+const ruled = (global: Doc[], project: Doc[]) => [...[...project].reverse(), ...[...global].reverse()].flatMap((doc) => doc.policies);
 
 async function configDocs(folder: string, names: string[], strict: boolean): Promise<Doc[]> {
   const docs: Doc[] = [];
@@ -174,6 +513,16 @@ async function upward(folder: string, home: string): Promise<string[]> {
   return out.reverse();
 }
 
+function parseEntry(value: unknown): CatalogEntry {
+  if (!plain(value) || typeof value.source !== "string" || typeof value.skillId !== "string" || typeof value.name !== "string") throw new Error("Pick a skill from the catalog.");
+  const entry: CatalogEntry = { source: value.source, skillId: value.skillId, name: value.name, installs: 0, isOfficial: false };
+  if (value.ref !== undefined) {
+    if (typeof value.ref !== "string" || !validRef(value.ref)) throw new Error("Invalid GitHub ref.");
+    entry.ref = value.ref;
+  }
+  return entry;
+}
+
 async function readTextFile(path: string, limit: number): Promise<string | null> {
   const info = await lstat(path).catch(() => null);
   if (info === null || info.isSymbolicLink() || !info.isFile() || info.size > limit) return null;
@@ -182,7 +531,19 @@ async function readTextFile(path: string, limit: number): Promise<string | null>
 
 async function readMeta(dir: string): Promise<Meta | null> {
   const text = await readTextFile(join(dir, META), 64 * 1024);
-  return text === null ? null : blood("skills.record", [text]);
+  if (text === null) return null;
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return null; }
+  if (!plain(value)) return null;
+  const { source, skillId, name, commit, ref, folder, files, installedAt } = value;
+  if (typeof source !== "string" || !validSource(source) || typeof skillId !== "string" || !validSkillName(skillId) || typeof name !== "string" || !validSkillName(name) || typeof commit !== "string" || !OID.test(commit) || !plain(files)) return null;
+  if (ref !== undefined && (typeof ref !== "string" || !validRef(ref))) return null;
+  const hashes: Record<string, string> = {};
+  for (const [path, hash] of Object.entries(files)) {
+    if (!isSafeRelPath(path) || typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) return null;
+    hashes[path] = hash;
+  }
+  return { source, skillId, name, commit, ...(ref === undefined ? {} : { ref }), ...(typeof folder === "string" ? { folder } : {}), files: hashes, installedAt: typeof installedAt === "number" ? installedAt : 0 };
 }
 
 /** Tells whether anything at `path` was changed between two looks. */
@@ -272,25 +633,74 @@ export class Skills {
    * Search skills.sh, or list the skills in a GitHub link or `owner/repo`; an empty query lists popular skills.
    * A search never fails: finding nothing says why.
    */
-  catalog(input: { query?: string } = {}): Promise<Search> { return this.ask("catalog", input.query ?? ""); }
+  async catalog(input: { query?: string } = {}): Promise<Search> {
+    const query = typeof input.query === "string" ? input.query.trim() : "";
+    try {
+      return await this.search(query);
+    } catch (error) {
+      const empty = error instanceof Trouble ? { title: error.title, hint: error.hint, retry: error.retry } : { title: messageOf(error).replace(/\.$/, ""), hint: "Try again in a moment.", retry: true };
+      return { entries: [], empty };
+    }
+  }
+
+  private async search(query: string): Promise<Search> {
+    const github = parseGitHubInput(query);
+    if (github !== null) {
+      let discovered: Awaited<ReturnType<Skills["repoSkills"]>>;
+      try {
+        discovered = await this.repoSkills(github.source, github.ref, github.path);
+      } catch (error) {
+        // "word/word" may have been a search rather than a repository.
+        const found = !github.fromUrl && error instanceof NoRepository ? await this.skillsSh(query).catch(() => []) : [];
+        if (found.length > 0) return { entries: found };
+        throw error;
+      }
+      if (discovered.skills.length === 0) {
+        if (discovered.all.length > 0) throw new Trouble(`No skills at ${github.path} in ${github.source}`, "Paste the link to the repository itself to see all of its skills.");
+        throw new Trouble(`${github.source} has no skills`, "A skill is a folder with a SKILL.md file. Try another repository, or search for what you need.");
+      }
+      return { repo: github.source, entries: discovered.skills.map(({ entry }) => (github.ref === undefined ? entry : { ...entry, ref: github.ref })) };
+    }
+    if (query.includes("://")) throw new Trouble("Only GitHub links work here", "Paste a github.com link, or search for what you need.");
+    if ([...query].length === 1) throw new Trouble("Type at least 2 characters", "skills.sh can't search for less.");
+    const entries = await this.skillsSh(query);
+    if (entries.length === 0) throw new Trouble(query === "" ? "skills.sh lists nothing right now" : `Nothing on skills.sh for “${query}”`, "Try fewer or other words, or paste a GitHub link.");
+    return { entries };
+  }
+
+  private async skillsSh(query: string): Promise<CatalogEntry[]> {
+    const path = query === "" ? "/api/skills/all-time/0" : `/api/search?q=${percentEncode(query)}&limit=30`;
+    const { status, body } = await this.get(`${this.roots.skillsSh}${path}`, "skills.sh", CATALOG_LIMIT);
+    if (status !== 200) throw new Trouble(`skills.sh answered HTTP ${status}`, "Try again in a moment.", true);
+    return decodeCatalogEntries(body);
+  }
 
   /** Shows SKILL.md and the file list of a catalog skill without writing anything. */
-  async preview(input: { entry?: unknown } = {}): Promise<Preview> { return this.ask("preview", input.entry ?? null); }
-
-  /** Has Blood look something up on GitHub or skills.sh. */
-  private ask(name: Of<"skills">, ...args: Json[]): Promise<Json> {
-    return flow(`skills.${name}`, args, {
-      gh: this.gh, root: (name) => this.roots[name as keyof Roots], closed: (source) => this.closed.has(source), close: (source) => { this.closed.add(source); },
-      get: async (url, label, limit) => { const { status, body } = await this.get(url, label, limit); return { status, text: Buffer.from(body).toString("utf8") }; },
-      // The lengths in it count bytes, so each goes as a character of its own.
-      refs: async (url) => { const { status, body } = await this.get(url, "GitHub", REFS_LIMIT); return { status, text: Buffer.from(body).toString("latin1") }; },
-      file: async (source, commit, path) => { const { status, body } = await this.file(source, commit, path); return { status, text: Buffer.from(body).toString("utf8") }; },
-    });
+  async preview(input: { entry?: unknown } = {}): Promise<Preview> {
+    const entry = parseEntry(input.entry);
+    if (!validSource(entry.source)) throw new Error(`Invalid skill source “${entry.source}”.`);
+    if (!validSkillName(entry.skillId)) throw new Error(`Invalid skill id “${entry.skillId}”.`);
+    const name = folderName(entry);
+    if (name === null) throw new Error(`Invalid skill name “${entry.name}”.`);
+    const commit = await this.resolveRevision(entry.source, entry.ref);
+    const entries = await this.tree(entry.source, commit);
+    const located = locateSkillFiles(entry.source, entries, entry.skillId);
+    if (located === null) throw new Error(`Couldn't find SKILL.md for “${entry.skillId}” in ${entry.source}.`);
+    const repoPath = located.prefix === "" ? "SKILL.md" : `${located.prefix}/SKILL.md`;
+    const { status, body } = await this.file(entry.source, commit, repoPath);
+    if (status !== 200) throw new Error(`Downloading SKILL.md from GitHub answered HTTP ${status}.`);
+    const skillMd = Buffer.from(body).toString("utf8");
+    const files = ["SKILL.md", ...located.files.filter((file) => file !== "SKILL.md").sort(compareLex)];
+    return { name, skillId: entry.skillId, source: entry.source, commit, description: parseFrontmatter(skillMd)[1] ?? "", skillMd, files };
   }
 
   /** Downloads into a hidden staging folder and moves it into place. An existing skill is only overwritten when told to. */
   async install(input: { entry?: unknown; scope?: string; project?: string | null; /** Also over a skill by that name whose source isn't known. */ replace?: boolean } = {}): Promise<InstalledSkill> {
-    const { entry, name }: { entry: CatalogEntry; name: string } = blood("skills.picked", [input.entry ?? null]);
+    const entry = parseEntry(input.entry);
+    if (!validSource(entry.source)) throw new Error(`Invalid skill source “${entry.source}”.`);
+    if (!validSkillName(entry.skillId)) throw new Error(`Invalid skill id “${entry.skillId}”.`);
+    const name = folderName(entry);
+    if (name === null) throw new Error(`Invalid skill name “${entry.name}”.`);
     const scope = input.scope === "global" || input.scope === "project" ? input.scope : null;
     if (scope === null) throw new Error("Choose whether to install the skill for everyone or for this project.");
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
@@ -302,7 +712,8 @@ export class Skills {
     await mkdir(root, { recursive: true }).catch((error) => { throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`); });
     if (old?.path !== join(root, name) && (await lstat(join(root, name)).catch(() => null)) !== null) throw new Error(`A skill named “${name}” is already installed. Update it or remove it first.`);
     const commit = await this.resolveRevision(entry.source, entry.ref);
-    const located = locateSkillFiles(entry.source, await this.tree(entry.source, commit), entry.skillId);
+    const entries = await this.tree(entry.source, commit);
+    const located = locateSkillFiles(entry.source, entries, entry.skillId);
     if (located === null) throw new Error(`Couldn't find SKILL.md for “${entry.skillId}” in ${entry.source}.`);
     return this.writeSkill(entry, name, scope, project, root, commit, located, before);
   }
@@ -320,7 +731,7 @@ export class Skills {
     await mkdir(root, { recursive: true }).catch((error) => { throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`); });
     const discovered = await this.repoSkills(parsed.source, parsed.ref, parsed.path);
     if (discovered.skills.length === 0) {
-      if (discovered.total === 0) throw new Error(`No SKILL.md packages found in ${parsed.source}.`);
+      if (discovered.all.length === 0) throw new Error(`No SKILL.md packages found in ${parsed.source}.`);
       throw new Error(`No SKILL.md packages found at ${parsed.path} in ${parsed.source}.`);
     }
     type Target = { entry: CatalogEntry; name: string; dir: string };
@@ -328,7 +739,8 @@ export class Skills {
     const names = new Set<string>();
     let already = 0;
     for (const found of discovered.skills) {
-      const name = found.entry.name;
+      const name = folderName(found.entry);
+      if (name === null) continue;
       const key = asciiLower(name);
       if (names.has(key)) throw new Error(`Several packages in ${parsed.source} would install to ${name}.`);
       names.add(key);
@@ -350,9 +762,8 @@ export class Skills {
     }
     const prepared: { target: Target; staging: string; files: Record<string, string>; skillMd: string }[] = [];
     try {
-      const all: (Located | null)[] = blood("skills.locateAll", [parsed.source, discovered.entries, targets.map(({ entry, dir }) => ({ id: entry.skillId, dir }))]);
-      for (const [at, target] of targets.entries()) {
-        const located = all[at]!;
+      for (const target of targets) {
+        const located = locateSkillFiles(parsed.source, discovered.entries, target.entry.skillId, target.dir);
         if (located === null) throw new Error(`Couldn't find SKILL.md for “${target.entry.skillId}” in ${parsed.source}.`);
         const staged = await this.stage(parsed.source, discovered.commit, target.name, target.entry.skillId, located, root);
         prepared.push({ target, staging: staged.staging, files: staged.files, skillMd: staged.skillMd });
@@ -492,8 +903,17 @@ export class Skills {
 
   /** Sources that `npx skills` wrote down, for skills that were copied here without a record. Their `commit` is empty: what is installed isn't known. */
   private async named(): Promise<Map<string, Meta>> {
-    const text = await readTextFile(join(this.home, ".agents", ".skill-lock.json"), MAX_BYTES_PER_FILE);
-    return new Map(text === null ? [] : Object.entries<Meta>(blood("skills.lock", [text])));
+    const out = new Map<string, Meta>();
+    let lock: unknown;
+    try { lock = JSON.parse(await readTextFile(join(this.home, ".agents", ".skill-lock.json"), MAX_BYTES_PER_FILE) ?? "null"); } catch { return out; }
+    for (const [name, each] of Object.entries(plain(lock) && plain(lock["skills"]) ? lock["skills"] : {})) {
+      if (!plain(each) || each["sourceType"] !== "github" || typeof each["source"] !== "string" || !validSource(each["source"]) || !validSkillName(name) || typeof each["skillPath"] !== "string") continue;
+      const folder = packageDir(each["skillPath"]);
+      const skillId = folder ? folder.slice(folder.lastIndexOf("/") + 1) : name;
+      const ref = each["ref"];
+      if (validSkillName(skillId)) out.set(name, { source: each["source"], skillId, name, commit: "", ...(typeof ref === "string" && validRef(ref) ? { ref } : {}), ...(folder === null ? {} : { folder }), files: {}, installedAt: 0 });
+    }
+    return out;
   }
 
   /** Records the source of a skill that is the same, file for file, as the one there at `commit`. False when it isn't. */
@@ -639,10 +1059,15 @@ export class Skills {
     if (global.length === 0) global.push(fresh(this.config));
     if (project !== null && local.length === 0) local.push(fresh(project));
     const docs = [...global, ...local];
-    const policies = (all: Doc[]) => all.map((doc) => doc.policies);
-    const next: unknown[][] = blood("skills.flip", [policies(global), policies(local), name, on, input.scope === "project"]);
+    const before = docs.map((doc) => JSON.stringify(doc.policies));
+    for (const doc of docs) doc.policies = doc.policies.filter((rule) => !(isRule(rule) && rule.action === "skill.use" && eqIgnoreAsciiCase(rule.resource, name)));
+    const rule = { action: "skill.use", resource: name, effect: on ? "allow" : "deny" };
+    const target = (input.scope === "project" ? local : global).at(-1)!;
+    // Turning on needs a rule only when a wildcard still denies. The global config has the last word.
+    if (!on || isSkillOff(ruled(global, local), name)) target.policies.push(rule);
+    if (isSkillOff(ruled(global, local), name) === on && target !== global.at(-1)) global.at(-1)!.policies.push(rule);
     for (const [at, doc] of docs.entries()) {
-      if (JSON.stringify(doc.policies) !== JSON.stringify(next[at])) await writeAtomic(doc.path, editJsonc(doc.text, "policies", next[at]!.length === 0 ? undefined : next[at]));
+      if (JSON.stringify(doc.policies) !== before[at]) await writeAtomic(doc.path, editJsonc(doc.text, "policies", doc.policies.length === 0 ? undefined : doc.policies));
     }
     return { name, off: !on };
   }
@@ -691,7 +1116,7 @@ export class Skills {
   }
 
   private async file(source: string, commit: string, repoPath: string): Promise<{ status: number; body: Uint8Array }> {
-    const path = repoPath.split("/").map(encodeURIComponent).join("/");
+    const path = repoPath.split("/").map(percentEncode).join("/");
     if (!this.closed.has(source)) return this.get(`${this.roots.raw}/${source}/${commit}/${path}`, "GitHub", MAX_BYTES_PER_FILE);
     const found = await this.gh(`repos/${source}/contents/${path}?ref=${commit}`);
     // GitHub leaves the content out of a file over 1 MiB, the largest a skill may have.
@@ -699,7 +1124,13 @@ export class Skills {
     return { status: 200, body: Buffer.from(found.content, "base64") };
   }
 
-  private repoSkills(source: string, ref: string | undefined, path: string): Promise<{ commit: string; entries: TreeEntry[]; total: number; skills: FoundRepoSkill[] }> { return this.ask("look", source, ref ?? null, path); }
+  private async repoSkills(source: string, ref: string | undefined, path: string): Promise<{ commit: string; entries: TreeEntry[]; all: FoundRepoSkill[]; skills: FoundRepoSkill[] }> {
+    const commit = await this.resolveRevision(source, ref);
+    const entries = await this.tree(source, commit);
+    const all = findRepoSkills(source, entries);
+    const skills = path === "" ? all : all.filter(({ dir }) => matchesRepoPath(dir, path, all));
+    return { commit, entries, all, skills };
+  }
 
   private async writeSkill(entry: CatalogEntry, name: string, scope: "global" | "project", project: string | null, root: string, commit: string, located: { prefix: string; files: string[] }, old?: Old): Promise<InstalledSkill> {
     const staged = await this.stage(entry.source, commit, name, entry.skillId, located, root);
@@ -718,9 +1149,43 @@ export class Skills {
     }
   }
 
-  private resolveRevision(source: string, ref?: string): Promise<string> { return this.ask("revision", source, ref ?? null); }
+  private async resolveRevision(source: string, ref?: string): Promise<string> {
+    if (!validSource(source)) throw new Error(`Invalid skill source “${source}”.`);
+    if (ref !== undefined && !validRef(ref)) throw new Error("Invalid GitHub ref.");
+    if (ref !== undefined && OID.test(ref)) return ref;
+    const url = `${this.roots.github}/${source}/info/refs?service=git-upload-pack`;
+    const { status, body } = await this.get(url, "GitHub", REFS_LIMIT);
+    // GitHub asks for a password for a repository that isn't there or isn't public.
+    if (status === 401 || status === 403 || status === 404) {
+      const repository = await this.gh(`repos/${source}`).catch(() => null);
+      if (repository === null) throw new NoRepository(source);
+      const found = await this.gh(`repos/${source}/commits/${percentEncode(ref ?? repository.default_branch)}`).catch(() => null);
+      if (!OID.test(found?.sha ?? "")) throw new Error(ref === undefined ? `GitHub's ${source} is empty.` : `GitHub's ${source} has no ${ref}.`);
+      this.closed.add(source);
+      return found.sha;
+    }
+    if (status !== 200) throw new Trouble(`GitHub answered HTTP ${status} for ${source}`, "Try again in a moment.", true);
+    let advertisement: Advertisement;
+    try { advertisement = parseAdvertisement(body); } catch (error) { throw new Error(`GitHub sent something unexpected for ${source}: ${messageOf(error)}`); }
+    if (ref === undefined) {
+      if (advertisement.head === null) throw new Error(`GitHub sent something unexpected for ${source}: the ref advertisement does not name HEAD`);
+      return advertisement.head;
+    }
+    const candidates = [`refs/heads/${ref}`, `refs/tags/${ref}^{}`, `refs/tags/${ref}`, ref.startsWith("refs/") ? ref : `refs/${ref}`];
+    for (const candidate of candidates) {
+      const found = advertisement.refs.get(candidate);
+      if (found !== undefined) return found;
+    }
+    throw new Error(`GitHub's ${source} has no ${ref}.`);
+  }
 
-  private tree(source: string, commit: string): Promise<TreeEntry[]> { return this.ask("tree", source, commit); }
+  private async tree(source: string, commit: string): Promise<TreeEntry[]> {
+    const path = `repos/${source}/git/trees/${commit}?recursive=1`;
+    if (this.closed.has(source)) return decodeTree(Buffer.from(JSON.stringify(await this.gh(path))));
+    const { status, body } = await this.get(`${this.roots.api}/${path}`, "GitHub", TREE_LIMIT);
+    if (status !== 200) throw new Error(`GitHub answered HTTP ${status} for ${source}.`);
+    return decodeTree(body);
+  }
 
   /** Downloads every file into a hidden temporary folder next to its final place. */
   private async stage(source: string, commit: string, name: string, skillId: string, located: { prefix: string; files: string[] }, root: string): Promise<{ staging: string; files: Record<string, string>; skillMd: string }> {
@@ -821,8 +1286,10 @@ export class Skills {
   }
 }
 
+const LINE = 200;
+
 /** What one agent's rules say about an action, by OpenCode's wildcards: the last that fits counts. */
-export const effectOf = (rules: unknown, action: string, resource: string): string | undefined => blood("skills.effect", [Array.isArray(rules) ? rules : [], action, resource]) ?? undefined;
+export const effectOf = (rules: unknown, action: string, resource: string): string | undefined => (Array.isArray(rules) ? rules : []).findLast((rule: Json) => wildcard(rule.action, action) && wildcard(rule.resource, resource))?.effect;
 
 /**
  * OpenCode's `skill` tool for the agents that don't have OpenCode's tools. The list is OpenCode's own, so a skill that
@@ -839,7 +1306,14 @@ export function skillTool(ctx: Json): Offered {
     name: "skill", reads: true, description: load,
     async describe(agent) {
       const rules = await rulesOf(agent);
-      return blood("skills.menu", [(await all()).map(({ id, description, autoinvoke }) => ({ id, description, autoinvoke })), Array.isArray(rules) ? rules : []]);
+      const lines = (await all())
+        .filter((skill) => skill.description !== undefined && skill.autoinvoke !== false && effectOf(rules, "skill", skill.id) !== "deny")
+        .sort((a, b) => compareLex(a.id, b.id))
+        .map((skill) => {
+          const text = skill.description!.replace(/\s+/g, " ").trim();
+          return `- ${skill.id}: ${text.length > LINE ? `${text.slice(0, LINE).trimEnd()}…` : text}`;
+        });
+      return lines.length === 0 ? `${load}\nNo skills are listed right now.` : `${load}\nSkills:\n${lines.join("\n")}`;
     },
     input: { type: "object", properties: { id: { type: "string", description: "The skill's id" } }, required: ["id"], additionalProperties: false },
     async execute(input: Json, call: Json) {

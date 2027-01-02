@@ -1,139 +1,31 @@
-/// Text as JavaScript counts it: in UTF-16 units, since the limits on lengths were set there.
+/// Patterns, and text as JavaScript counts it.
 namespace op
 
-pub fn units(v: str) -> u64 {
-    let total: u64 = 0
-    for c in v.chars() {
-        let at: u32 = c
-        total += if at > 65535 { 2 } else { 1 }
-    }
-    total
-}
-/// The first `most` units. It never leaves half a character, which JavaScript's own `slice` can.
-pub fn first(v: str, most: u64) -> str { v[0..offset(v, most)].clone() }
-pub fn last(v: str, most: u64) -> str {
-    let all = units(v)
-    if all <= most { v.clone() } else { v[offset(v, all - most)..].clone() }
-}
-/// Where the unit number `want` starts in the bytes.
-pub fn offset(v: str, want: u64) -> u64 {
-    let seen: u64 = 0
-    let bytes: u64 = 0
-    for c in v.chars() {
-        let at: u32 = c
-        let wide: u64 = if at > 65535 { 2 } else { 1 }
-        if seen + wide > want { return bytes }
-        seen += wide
-        bytes += if at < 128 { 1 } else if at < 2048 { 2 } else if at < 65536 { 3 } else { 4 }
-    }
-    bytes
-}
-
-/// A pattern of this plugin's own, which reads as in JavaScript: `\w`, `\d` and `\b` know only ASCII, `.` stops at every line
-/// ending, `$` is the very end. One that doesn't compile is a mistake here, which the tests reach.
-pub fn re(pattern: str) -> regex.PcreMatcher {
-    let found = try regex.compile_pcre(as_js(pattern))
+/// A pattern for a `const`, so it is compiled with the plugin and one that doesn't compile fails the build. The engine
+/// reads a text once whatever is in it, so no command or file can keep it busy. `\w`, `\d`, `\s` and `\b` know only ASCII.
+pub fn re(pattern: str) -> regex.Matcher {
+    let found = try regex.Matcher.compile(pattern, regex.CompileOptions { unicode: false })
     match move found { .Ok(m) => m, .Err(_) => {
         assert pattern == "a pattern that compiles"
         re("")
     } }
 }
-priv fn as_js(pattern: str) -> str {
-    let flags = if pattern.starts_with("(?") { until(pattern, ")") } else { "" }
-    let lines = flags.contains("m") && !flags.contains(":")
+pub fn has(m: regex.Matcher, text: str) -> bool { m.is_match_bytes_at(text, 0) }
+
+/// The same text with a plain space for every other kind. A no-break space parts words too, in PowerShell for one.
+pub fn spaced(text: str) -> str {
+    if std.text.is_ascii(text) { return text.clone() }
     let out = ""
-    let inside = false
-    let escaped = false
-    for c in pattern.chars() {
-        if escaped {
-            escaped = false
-            if c == 'w' { out.push(if inside { "A-Za-z0-9_" } else { "[A-Za-z0-9_]" }) }
-            else if c == 'd' { out.push(if inside { "0-9" } else { "[0-9]" }) }
-            else if c == 's' { out.push(if inside { r"\s\x{feff}" } else { r"[\s\x{feff}]" }) }
-            else if c == 'W' && !inside { out.push("[^A-Za-z0-9_]") }
-            else if c == 'S' && !inside { out.push(r"[^\s\x{feff}]") }
-            else if c == 'b' && !inside { out.push(r"(?-u:\b)") }
-            else {
-                out.push("\\")
-                out.push_char(c)
-            }
-            continue
-        }
-        if c == '\\' { escaped = true }
-        else if c == '.' && !inside { out.push(r"[^\n\r\x{2028}\x{2029}]") }
-        else if c == '$' && !inside && !lines { out.push(r"\z") }
-        else {
-            if c == '[' { inside = true } else if c == ']' { inside = false }
-            out.push_char(c)
-        }
+    for c in text.chars() {
+        let at: u32 = c
+        if at > 127 && (std.text.is_whitespace(c) || at == 65279) { out.push(" ") } else { out.push_char(c) }
     }
     out
 }
-/// Without the white space around it, as JavaScript counts it.
-pub fn trim(v: str) -> str {
-    let from = v.len()
-    let to: u64 = 0
-    let at: u64 = 0
-    for c in v.chars() {
-        let code: u32 = c
-        let size: u64 = if code < 128 { 1 } else if code < 2048 { 2 } else if code < 65536 { 3 } else { 4 }
-        if !is_space(c) {
-            if from > at { from = at }
-            to = at + size
-        }
-        at += size
-    }
-    if to == 0 { "" } else { v[from..to].clone() }
-}
-pub fn is_space(c: std.text.Char) -> bool {
-    let at: u32 = c
-    at == 32 || (at >= 9 && at <= 13) || at == 160 || at == 5760 || (at >= 8192 && at <= 8202) || at == 8232 || at == 8233 || at == 8239 || at == 8287 || at == 12288 || at == 65279
-}
-/// Whether a pattern for something dangerous is found. The engine gives up on a search that takes too long, and that counts as found.
-pub fn danger(m: regex.PcreMatcher, v: str) -> bool {
-    let found = try m.try_is_match(std.bytes.of_str(v))
-    match found { .Ok(x) => x, .Err(_) => true }
-}
-/// Whether a pattern is found. For what is allowed when it is found, as giving up counts as not found.
-pub fn hit(pattern: str, v: str) -> bool { re(pattern).is_match(std.bytes.of_str(v)) }
 
-/// What a pattern's groups hold at the first place it is found; empty for a group that took no part.
-pub fn caught(pattern: str, v: str) -> Option<Vec<str>> {
-    let parts = re(pattern).captures_at(std.bytes.of_str(v), 0)?
-    .Some([if each is .Some(span) { v[span.lo..span.hi].clone() } else { "" } for each in parts])
-}
-
-/// What stands before the first `mark`, or all of it.
-pub fn until(v: str, mark: str) -> str {
-    let at = v.find(mark) ?? v.len()
-    v[0..at].clone()
-}
-
-pub fn join(all: Vec<str>, between: str) -> str { std.text.join(all, between) }
-
-/// Every place a pattern is found, as another text.
-pub fn swap(m: regex.PcreMatcher, v: str, to: str) -> str {
-    let out = ""
-    let from: u64 = 0
-    while m.find_at(std.bytes.of_str(v), from) is .Some(span) {
-        if span.hi == span.lo { break }
-        out.push(v[from..span.lo])
-        out.push(to)
-        from = span.hi
-    }
-    out.push(v[from..])
-    out
-}
-
-/// encodeURIComponent.
-pub fn escape(v: str) -> str {
-    let out = ""
-    for c in std.bytes.of_str(v) {
-        if std.text.is_ascii_alnum(c) || "-_.!~*'()".contains(std.text.from_scalar(c.to_u32())) && c < 128 { out.push(std.text.from_scalar(c.to_u32())) }
-        else {
-            out.push("%")
-            out.push(std.text.ascii_upper_str(std.text.to_hex([c])))
-        }
-    }
-    out
+/// The length in UTF-16 units: other computers count it so, and the limits were set there.
+pub fn units(text: str) -> u64 {
+    let total: u64 = 0
+    for c in std.bytes.of_str(text) { total += if c >= 240 { 2 } else if c < 128 || c >= 192 { 1 } else { 0 } }
+    total
 }

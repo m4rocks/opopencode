@@ -7,9 +7,9 @@ import { checkBeforeDone } from "./check.ts";
 import { lastOf, limitModels, relimit } from "./compact.ts";
 import { Computers } from "./computers.ts";
 import * as remote from "./computers.ts";
-import { blood } from "./core.ts";
+import { core } from "./core.ts";
 import * as github from "./github.ts";
-import { claudeEnv, claudeRateLimitOf, clock, isLimitError, limitWarning, knownLimits, limits as limitsFor, limitsOf, readGo, READERS, rememberClaude, resetOf, restoreClaude, windowsOf } from "./limits.ts";
+import { claudeEnv, claudeRateLimitOf, clock, inWords, isLimitError, knownLimits, limits as limitsFor, limitsOf, readGo, READERS, rememberClaude, resetOf, restoreClaude, windowsOf } from "./limits.ts";
 import { languageTools, stopLsp } from "./lsp-tools.ts";
 import { ownScheme, publishScheme, syncScheme } from "./appearance.ts";
 import { OpenSessions, servesWindows } from "./open.ts";
@@ -29,8 +29,6 @@ import { nameSession, titleOf } from "./title.ts";
 import { addTodo } from "./todo.ts";
 import { addTools, announcers, asked, baseTools, waiting } from "./tools.ts";
 
-export { limitWarning };
-
 type Json = any;
 
 const GUIDANCE = `Never add co-author trailers, "generated with" footers or other agent credits to commits or pull requests.`;
@@ -39,10 +37,17 @@ const GUIDANCE = `Never add co-author trailers, "generated with" footers or othe
 const KEEP_ALIVE = "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK";
 
 /** What is dangerous about a command, or nothing. */
-export const riskOf = (command: string): string | undefined => blood("agents.risk", [command]) ?? undefined;
+export const riskOf = (command: string): string | undefined => core("risk", command) ?? undefined;
+
+/** One paragraph for an agent that is spending too fast, or nothing. */
+export function limitWarning(providerID: string, all = knownLimits(), model?: string | null): string | null {
+  const windows = windowsOf(limitsOf(providerID, all), model).filter((window) => window.used >= 90 || (window.used >= 20 && (window.ahead ?? 0) >= 10));
+  if (windows.length === 0) return null;
+  return `Usage limit notice: ${windows.map((window) => inWords(window)).join("; ")}. Keep doing the task fully, but prefer focused reads over large dumps and avoid repeated retries.`;
+}
 
 /** The sessions a message mentions, each once: `@session:ses_…`, as the composer writes them. */
-export const mentioned = (text: string): string[] => blood("agents.mentioned", [text]);
+export const mentioned = (text: string): string[] => [...new Set([...text.matchAll(/@session:(ses_[A-Za-z0-9]{26})(?![\w/-])/g)].map((match) => match[1]!))];
 
 const any = {} as const;
 const SKILLS = ["list", "catalog", "preview", "install", "installRepo", "updates", "update", "remove", "toggle", "read"] as const;
@@ -168,7 +173,7 @@ export default {
     const own = commands({ ask: askUser, limits, showLeft: async () => (await settings.read()).showLeft, switches, computers, moves });
     await ctx.command.transform((editor: Json) => { for (const each of own) editor.add(each); });
 
-    await ctx.permission.hook("evaluate", (event: Json) => switches.evaluate(event, riskOf));
+    await ctx.permission.hook("evaluate", (event: Json) => switches.evaluate(event));
 
     // Their own agent loops have neither of these; OpenCode's models and Claude Agent already do.
     const lent = [...tools, skillTool(ctx), subagentTool(ctx)];

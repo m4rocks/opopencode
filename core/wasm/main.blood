@@ -1,31 +1,13 @@
-/// The one door between JavaScript and the plugin's logic. JSON goes both ways.
+/// The one door between JavaScript and the core. It asks JavaScript for nothing but to take the answer.
 namespace op.wasm
 
-pub extern service Js {
-    /// Answers with the length of what `op_host_take` then copies.
-    fn ask(request: [u8]) -> u32 = "op_host_ask"
-    fn take(mut into: [u8]) -> u32 = "op_host_take"
-    fn answer(result: [u8]) = "op_host_answer"
-}
-
-pub layer Live: op.Host needs { Js } {
-    fn ask(request: str) -> str {
-        let n: u64 = Js.ask(std.bytes.of_str(request)).to_u64()
-        let into: Vec<u8> = Vec.filled(n, 0)
-        let _ = Js.take(mut into)
-        std.text.from_utf8_lossy(into)
-    }
-}
+pub extern service Js { fn answer(ok: u32, text: [u8]) = "op_answer" }
 
 @export("op_call")
-pub fn root(input: [u8]) needs { Js } {
-    let call = op.parse(std.text.from_utf8_lossy(input))
-    provide { Live } {
-        let found = try op.dispatch(call.at("name").text(), call.at("args"))
-        let out = match found {
-            .Ok(value) => op.obj([("value", value.clone())]),
-            .Err(e) => op.obj([("error", op.s(e.message)), ("code", op.s(e.code))]),
-        }
-        Js.answer(std.bytes.of_str(out.encode()))
+pub fn root(name: [u8], input: [u8], describe: u32) needs { Js } {
+    let found = try op.answer(std.text.from_utf8_lossy(name), input, describe == 1)
+    match found {
+        .Ok(text) => Js.answer(1, std.bytes.of_str(text)),
+        .Err(op.Threw { message }) => Js.answer(0, std.bytes.of_str(message)),
     }
 }

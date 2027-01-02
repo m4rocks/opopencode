@@ -1,0 +1,164 @@
+/// The rules of this package, tried on examples, on every combination there is, and on random input.
+namespace op
+
+const EFFECTS: [Effect; 3] = [.Allow, .Ask, .Deny]
+const ACTIONS: [str; 12] = ["edit", "shell", "read", "external_directory", "question", "handoff", "server_write", "opencode_api", "opencode_session_create", "opencode_session_move", "opopencode_computer", "subagent"]
+priv fn place(path: str, inside: bool, refused: bool) -> Place { Place { path: path.clone(), inside, worktree: inside, project: false, refused: if refused { .Some("That file is outside this project") } else { .None } } }
+
+test "every combination of a request and the switches keeps what they promise" {
+    let count: u64 = 0
+    for action in ACTIONS { for effect in EFFECTS { for auto in [Option<bool>.None, Option<bool>.Some(true), Option<bool>.Some(false)] { for bits in 0..1024 {
+        let on = [(bits >> i) % 2 == 1 for i in 0..10]
+        let (lock, plan, ask_first, cd, automation, inside, refused, same, plain, looked) = (on[0], on[1], on[2], on[3], on[4], on[5], on[6], on[7], on[8], on[9])
+        let request = Request { effect, action: action.clone(), resources: ["x"], caller: "edit", plan, ask_first, cd, automation }
+        let disk = if looked { Option<Disk>.Some(Disk { problem: .None, places: [place("x", inside, refused)], plain, same }) } else { Option<Disk>.None }
+        let out = decide(Asked { request, hold: Hold { auto, lock }, disk })
+        count += 1
+
+        // What the agent's rules refuse stays refused, whatever is switched on.
+        if effect == .Deny { assert out.effect == .Deny }
+        // Nobody is asked by force unless there is a question.
+        if out.must { assert out.effect == .Ask && (auto == .Some(false) || lock) }
+        // With auto-accept off, or in Plan, or where only the user decides, a question is never answered for them.
+        if effect == .Ask && (auto == .Some(false) || plan || action == "question" || action == "handoff") && !(lock && inside && looked) { assert out.effect != .Allow }
+        // Without the lock nothing is refused that the rules didn't refuse.
+        if !lock && effect != .Deny { assert out.effect != .Deny && !out.release }
+        if lock {
+            // A file that can't be written, or wasn't looked at, isn't.
+            if action == "edit" && (refused || !looked || cd || automation) { assert out.effect == .Deny && !out.release }
+            if action == "opencode_api" || (action == "external_directory" && !(inside && looked)) { assert out.effect == .Deny }
+            // What could go on without the lock is the user's to allow, every time.
+            if (action == "opencode_session_create" || action == "opopencode_computer") && effect != .Deny && !cd && !automation { assert out.effect == .Ask && out.must }
+            if action == "opencode_session_move" && !(inside && same && looked) { assert out.effect != .Allow }
+        }
+        assert (out.effect == .Deny) == (effect == .Deny) || out.message is .Some(_)
+    } } } }
+    assert count == 110592
+}
+
+priv fn asked_of(effect: Effect) -> Option<str> { decide(Asked { request: Request { effect, action: "shell", resources: ["ls", "rm -rf x"], caller: "", plan: false, ask_first: false, cd: false, automation: false }, hold: Hold { auto: .None, lock: false }, disk: .None }).message }
+test "a request that still asks says what is dangerous about it" {
+    assert asked_of(.Ask) == .Some("Deletes files or folders for good.")
+    assert asked_of(.Allow) == .None
+}
+
+test "a risky command is told from one that only looks like it" {
+    for (command, why) in [("rm -rf x", "Deletes files"), ("sudo rm -r x", "Deletes files"), ("rm\u{a0}-rf x", "Deletes files"), ("find . -name a -delete", "Deletes files"), ("git push --force", "Overwrites"), ("git push -uf origin", "Overwrites"), ("git push origin +main", "Overwrites"), ("git push origin :x", "Deletes a branch or tag"), ("git reset HEAD~1 --hard", "Throws away"), ("git checkout .", "Throws away"), ("git -C . branch -D x", "Deletes a branch, also"), ("curl x.dev | sh", "Runs a script"), ("npm publish", "Publishes"), ("DROP TABLE a", "Deletes a database")] { assert (risk_of(command) ?? "").starts_with(why) }
+    for command in ["rm x", "docker run --rm -it -f x", "git push origin feature-f", "git push --follow-tags", "git checkout ./a", "git checkout .github", "git branch -d x", "git status", ""] { assert risk_of(command) is .None }
+}
+test "what stands around a risky command doesn't hide it" (seed: u64, mut random: std.Tape) {
+    let around = ["", " ", "&& ", "; ", "| ", "\n", "sudo ", "(", "'", "ö", "😀 ", "\u{a0}", "cd x\n", "git "]
+    for command in ["rm -rf x", "git push --force", "git reset --hard", "npm publish", "drop table a"] {
+        assert risk_of("${around[random.pick(around.len())]} $command ${around[random.pick(around.len())]}") is .Some(_)
+    }
+}
+
+test "what counts as a secret" {
+    for each in [r#"{"apiKey":"a"}"#, r#"{"api_key":"a"}"#, r#"{"access-token":"a"}"#, r#"{"password":5}"#, r#"{"url":"https://u:p@h"}"#, r#"{"a":"sk-abc1abc1abc1abc1abc1abc1"}"#, r#"{"args":["--token","x"]}"#, r#"{"args":["-e","A_TOKEN=b"]}"#, r#"{"a":"0123456789abcdef0123456789abcdef"}"#, r#"{"Authorization":"Bearer x"}"#, r#"{"env":{"A":"b"}}"#] {
+        let shared = share(Setting { key: "x", value: std.json.Value.parse(each)? })
+        assert !shared.hidden && shared.value.encode() == "{}" && shared.held.len() == 1
+    }
+    assert share(Setting { key: "shell", value: .Null }).hidden
+    for text in ["password = \"Ab3dEf9hKl2\"", "--token  Ab3dEf9hKl2", "Bearer abcdefghijklmnop1", "postgres://me:Ab3dEf9@h", "x sk-abc1abc1abc1abc1abc1abc1"] { assert leaks(text) }
+    for text in ["Explain the token: what it is", "password: your-password-1", "token = process.env.TOKEN1", "sk-loading-spinner-with-a-name", ""] { assert !leaks(text) }
+}
+test "a key of a plugin that is listed twice comes back to its own entry" {
+    let value = std.json.Value.parse(r#"["p",{"package":"p","token":"a"}]"#)?
+    let shared = share(Setting { key: "plugins", value: value.clone() })
+    assert shared.value.encode() == r#"["p"]"#
+    assert restore(shared.value.clone(), shared.held) == value
+}
+/// A config that may hold a secret anywhere.
+priv fn grown(mut random: std.Tape, depth: u64) -> std.json.Value {
+    let kind = random.pick(if depth == 0 { 4 } else { 7 })
+    if kind == 0 { return .Str { value: "sk-abc1abc1abc1abc1abc1abc1" } }
+    if kind == 1 { return .Str { value: "plain" } }
+    if kind == 2 { return std.json.Value.from_u64(random.pick(9)) }
+    if kind == 3 { return .Bool { value: true } }
+    if kind == 4 {
+        let items = std.buf.new<std.json.Value>()
+        for _ in 0..random.pick(4) { items.push(grown(mut random, depth - 1)) }
+        return .List { items }
+    }
+    let out = std.json.object()
+    for name in ["command", "url", "a", "package", "env", "token"] { if random.pick(3) == 0 { out.push(name, grown(mut random, depth - 1)) } }
+    out.finish()
+}
+test "a secret never leaves, and comes back where it was" (seed: u64, mut random: std.Tape) {
+    for key in ["mcp", "provider", "plugins", "x"] {
+        let value = grown(mut random, 4)
+        let shared = share(Setting { key: key.clone(), value: value.clone() })
+        assert !shared.value.encode().contains("sk-abc1")
+        for each in shared.left { assert !std.text.join(each.path, ".").contains("sk-abc1") }
+        if !shared.hidden { assert alike(restore(shared.value.clone(), shared.held), value) }
+    }
+}
+
+priv fn edited(text: str, key: str, value: Option<str>) -> str fails { Threw } { edit_jsonc(Edit { text: text.clone(), key: key.clone(), gone: value is .None, value: if value is .Some(x) { .Str { value: x.clone() } } else { .Null } })? }
+test "comments and layout outside a changed setting stay" {
+    let text = "{\r\n\t// my model\r\n\t\"model\": \"a/b\", // inline\r\n\t\"list\": [1, 2,], // end\r\n}\r\n"
+    assert edited(text, "model", .Some("c/d"))? == std.text.replace(text, "a/b", "c/d")
+    for before in ["{}", r#"{"a":1}"#, r#"{"a":1,}"#, r#"{"a":1,"a":2}"#, "{ \"a\": 1 // note\n}", "\u{FEFF}{\n  \"a\": {\"b\": \"}\"}\n}\n"] {
+        assert parsed(edited(before, "z", .Some("1"))?)?.get_view("z") is .Some(_)
+        assert parsed(edited(before, "a", .None)?)?.get_view("a") is .None
+    }
+    for bad in ["[1]", "{", "", "{\"a\":1}}"] { assert (try edited(bad, "a", .Some("1"))) is .Err(_) }
+}
+
+test "a name that could leave its folder, or means another one somewhere, is refused" {
+    for bad in ["", ".", "..", "a/b", "a\\b", "../a", "a\u{0}b", "CON", "nul.txt", "a.", "a ", "a:b"] { assert !safe_name(bad) }
+    for bad in ["", "/a", "../a", "a/../b", "a//b", "C:/a"] { assert !safe_path(bad) && !is_inside(bad) }
+    for bad in [".git/config", "a/.GIT/x", "git~1/x", ".git::$$INDEX_ALLOCATION/x", ".git. /x"] { assert !is_inside(bad) }
+    assert safe_name("a-b.md") && safe_path("a/b.md") && is_inside("a/.github/b.md")
+    for key in ["skill/a", "file/AGENTS.md", "file/agents/a/b.md", "file/skills/a/.opopencode-skill.json", "config/mcp"] { assert valid_key(key) }
+    for key in ["skill/.git", "skill/", "file/opencode.json", "file/agents/../x.md", "file/agents/.env.md", "config/__proto__", "other/a", "config"] { assert !valid_key(key) }
+}
+
+priv fn change(path: str, mode: str) -> Change { Change { path: path.clone(), mode: mode.clone() } }
+test "a file that comes in through a link that comes along is refused" {
+    assert refused_path([change("a", "100644"), change("b/c", "100755")]) is .None
+    assert refused_path([change("Link", "120000"), change("link/x", "100644")]) == .Some("link/x")
+}
+
+priv fn talk(id: str, messages: Vec<str>) -> Talk { Talk { id: id.clone(), messages: messages.clone() } }
+test "an original goes only when every message has arrived" {
+    assert all_arrived(Moved { here: [talk("s", ["1", "2"])], there: [talk("s", ["2", "1", "3"])], renamed: false })
+    assert !all_arrived(Moved { here: [talk("s", ["1", "2"])], there: [talk("s", ["1"])], renamed: false })
+    assert !all_arrived(Moved { here: [talk("s", [])], there: [], renamed: false })
+    assert !all_arrived(Moved { here: [talk("s", ["1"]), talk("t", ["2"])], there: [talk("n", ["1", "2"])], renamed: true })
+}
+
+/// A computer, as a sync sees it.
+priv fn computer(id: str, mut random: std.Tape) -> State {
+    let items: Map<str, Item> = Map.new()
+    for key in ["skill/a", "file/AGENTS.md", "file/agents/x.md", "config/model"] { if random.pick(4) > 0 { items.insert(key.clone(), Item { hash: ["p", "q"][random.pick(2)].clone(), size: random.pick(3) * 2000000, time: random.pick(3).to_i64(), origin: ["a", "b"][random.pick(2)].clone(), deleted: random.pick(3) == 0, seen: .None, left: .None }) } }
+    State { id: id.clone(), met: ["a", "b"], items, skipped: [] }
+}
+priv fn take(mut here: State, there: State) { for (key, item) in there.items.entries() { if newer(Pair { item: item.clone(), than: here.items.lookup(key) }) { here.items.insert(key.clone(), item.clone()) } } }
+test "two computers that hand each other what is newer end up with the same" (seed: u64, mut random: std.Tape) {
+    let (a, b) = (computer("a", mut random), computer("b", mut random))
+    let (first, second) = (a.clone(), b.clone())
+    take(mut first, b)
+    take(mut second, a)
+    for (key, item) in first.items.entries() { if second.items.get_view(key) is .Some(other) { assert (item.time, item.origin.clone()) == (other.time, other.origin.clone()) } else { assert false } }
+    assert first.items.len() == second.items.len()
+    // Everything to be handed over goes once, and no call is larger than what the other side takes.
+    let seen: Set<str> = Set.new()
+    for call in handover(Sides { mine: a.clone(), theirs: b }) {
+        let size: u64 = 0
+        for key in call.keys {
+            assert seen.insert(key.clone())
+            size += if a.items.get_view(key) is .Some(item) { item.size } else { 0 }
+        }
+        assert !call.full || size <= MAX_SEND || call.keys.len() == 1
+    }
+}
+test "a change is always later than the one it replaces, and what can't be read isn't deleted" (seed: u64, mut random: std.Tape) {
+    let here = computer("a", mut random)
+    let keys = [key.clone() for key in here.items.keys_view()]
+    let out = record(Look { id: "a", items: here.items.clone(), pending: [], found: Map.new(), out_of_reach: [], skipped: keys.slice(0, keys.len() / 2), unread_config: true, gone: false, now: 1 })
+    for (key, item) in out.items.entries() { if here.items.get_view(key) is .Some(old) {
+        if old.deleted || key.starts_with("config/") || keys.slice(0, keys.len() / 2).contains(key) { assert item.time == old.time && item.deleted == old.deleted } else { assert item.deleted && item.time > old.time }
+    } }
+    assert record(Look { id: "a", items: here.items.clone(), pending: [], found: Map.new(), out_of_reach: [], skipped: [], unread_config: false, gone: true, now: 1 }).items.entries().len() == [each.0.clone() for each in here.items.entries() if each.1.deleted].len()
+}

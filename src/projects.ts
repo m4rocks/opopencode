@@ -3,8 +3,6 @@ import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 
-import { flow, type Of } from "./core.ts";
-
 type Json = any;
 type Own = (method: string, path: string, body?: Json) => Promise<Json>;
 type Store = { get(key: string): Promise<Json>; set(key: string, value: Json): Promise<void> };
@@ -22,6 +20,7 @@ export interface ProjectInfo {
 }
 
 const PLAIN_DB = new Set(["latest", "dev", "beta", "next", "prod"]);
+const AUTO = "projects.autoHidden";
 const BUSY = /database is locked|database table is locked|SQLITE_BUSY/i;
 
 /** OpenCode's own database, resolved the way OpenCode resolves it. */
@@ -64,6 +63,7 @@ const get = (database: Json, sql: string, ...params: Json[]): Json => ("query" i
 const run = (database: Json, sql: string, ...params: Json[]): void => { ("query" in database ? database.query(sql) : database.prepare(sql)).run(...params); };
 
 const label = (row: Json): string => row.name || basename(row.worktree) || row.worktree;
+const isInternal = (id: string) => id === "global" || id.startsWith("scratch-");
 const isDir = async (path: string): Promise<boolean> => { try { return (await stat(path)).isDirectory(); } catch { return false; } };
 
 /** One change at a time, however many project folders have the plugin open. */
@@ -91,6 +91,12 @@ export class Projects {
     this.autoHide = autoHide;
   }
 
+  private async apiProjects(): Promise<Json[]> {
+    const found = await this.own("GET", "/api/project?archived=true");
+    const list: Json[] = Array.isArray(found) ? found : Array.isArray(found?.data) ? found.data : [];
+    return list.filter((project) => project && typeof project.id === "string" && !isInternal(project.id));
+  }
+
   private async rows(): Promise<Json[]> {
     return withDatabase(this.dbPath(), (database) => all(database, `
       select p.id, p.worktree, p.name, p.time_archived, p.time_active,
@@ -102,48 +108,178 @@ export class Projects {
     `));
   }
 
-  private do(name: Of<"projects">, ...args: Json[]): Promise<Json> {
-    const open = <T>(work: (database: Json) => T) => withDatabase(this.dbPath(), work);
-    return flow(`projects.${name}`, args, {
-      own: (method, path, body) => this.own(method, path, ...(body === undefined ? [] : [body])),
-      isDir, autoHide: () => this.autoHide(), "store.get": (key) => this.store!.get(key), "store.set": (key, value) => this.store!.set(key, value),
-      "project.label": label, "db.path": () => this.dbPath(), "db.rows": () => this.rows(),
-      "db.sessions": (id) => open((database) => all(database, "select id, parent_id from session_v2 where project_id = ? order by id", id)),
-      "db.automations": (id) => open((database) => Number(get(database, "select count(*) as n from automation where project_id = ?", id)?.n ?? 0)),
-      "db.archive": (updates: Array<{ id: string; value: number | null }>, must: boolean) => open((database) => whole(database, () => {
-        for (const { id, value } of updates) {
-          if (must && !get(database, "select id from project where id = ?", id)) throw new Error("That project isn't in OpenCode's database");
-          run(database, "update project set time_archived = ? where id = ?", value, id);
-        }
-      })),
-      "db.delete": (id) => open((database) => {
-        database.exec("PRAGMA foreign_keys = ON");
-        whole(database, () => {
-          const current = get(database, "select id, name, worktree from project where id = ?", id);
-          if (!current) throw new Error("That project no longer exists");
-          for (const [table, what] of [["session_v2", "session"], ["automation", "automation"]]) {
-            if (all(database, `select id from ${table} where project_id = ? limit 1`, id).length > 0) throw new Error(`A new ${what} appeared in “${label(current)}” while it was being deleted. Try again`);
-          }
-          run(database, "delete from project where id = ?", id);
-        });
-      }),
+  /** The database's rows and OpenCode's list, refusing to go on when they disagree. */
+  private async verified(): Promise<{ api: Json[]; rows: Json[] }> {
+    const [api, rows] = await Promise.all([this.apiProjects(), this.rows()]);
+    const known = new Set(rows.map((row) => String(row.id)));
+    const missing = api.filter((project) => !known.has(String(project.id)));
+    if (missing.length > 0) throw new Error(`OpenCode's project list doesn't match its database at ${this.dbPath()}. Not changing anything`);
+    const listed = new Set(api.map((project) => String(project.id)));
+    return { api, rows: rows.filter((row) => listed.has(String(row.id))) };
+  }
+
+  async list(): Promise<ProjectInfo[]> {
+    const { rows } = await this.verified();
+    return Promise.all(rows.map(async (row) => ({
+      id: String(row.id),
+      path: String(row.worktree),
+      name: row.name ? String(row.name) : "",
+      archived: row.time_archived !== null && row.time_archived !== undefined,
+      sessions: Number(row.sessions ?? 0),
+      active: Number(row.active ?? 0),
+      automations: Number(row.automations ?? 0),
+      missing: !(await isDir(String(row.worktree))),
+      lastUsed: Number(row.time_active ?? 0),
+    })));
+  }
+
+  private notify(id: string): Promise<void> {
+    // A PATCH with no changes still publishes the row to other clients, so their lists update.
+    return this.own("PATCH", `/api/project/${encodeURIComponent(id)}`, {}).then(() => {}, () => {});
+  }
+
+  archive(id: string, archived: boolean): Promise<{ id: string; archived: boolean }> {
+    return alone(async () => {
+      if (typeof id !== "string" || id === "") throw new Error("Give the project's id, as projects.list returns it");
+      const { rows } = await this.verified();
+      if (!rows.some((project) => String(project.id) === id)) throw new Error("That project no longer exists");
+      const now = archived ? Date.now() : null;
+      await withDatabase(this.dbPath(), (database) => {
+        const found = get(database, "select id from project where id = ?", id);
+        if (!found) throw new Error("That project isn't in OpenCode's database");
+        run(database, "update project set time_archived = ? where id = ?", now, id);
+      });
+      await this.notify(id);
+      return { id, archived };
     });
   }
 
-  list(): Promise<ProjectInfo[]> { return this.do("list"); }
-
-  archive(id: string, archived: boolean): Promise<{ id: string; archived: boolean }> { return alone(() => this.do("archive", id ?? null, archived)); }
-
-  remove(id: string, options: { onlyEmpty?: boolean } = {}): Promise<{ id: string; name: string; sessions: number }> { return alone(() => this.do("remove", id ?? null, options.onlyEmpty === true)); }
+  remove(id: string, options: { onlyEmpty?: boolean } = {}): Promise<{ id: string; name: string; sessions: number }> {
+    return alone(async () => {
+      if (typeof id !== "string" || id === "") throw new Error("Give the project's id, as projects.list returns it");
+      const { rows } = await this.verified();
+      const project = rows.find((row) => String(row.id) === id);
+      if (!project) throw new Error("That project no longer exists");
+      const name = label(project);
+      const sessions = await this.sessionIDs(id);
+      const automations = await this.automationCount(id);
+      if (options.onlyEmpty === true && (sessions.all.length > 0 || automations > 0)) {
+        throw new Error(`“${name}” now has ${sessions.all.length} session${sessions.all.length === 1 ? "" : "s"}${automations > 0 ? ` and ${automations} automation${automations === 1 ? "" : "s"}` : ""}. It wasn't deleted`);
+      }
+      if (automations > 0) throw new Error(`“${name}” still has ${automations} automation${automations === 1 ? "" : "s"}. Remove them first`);
+      if (sessions.all.length > 0) {
+        const busyBefore = (await this.own("GET", "/api/session/active")).data ?? {};
+        if (sessions.all.some((sessionID) => sessionID in busyBefore)) throw new Error(`A session in “${name}” is still working. Stop it first`);
+        let done = 0;
+        for (const sessionID of sessions.roots) {
+          const busy = (await this.own("GET", "/api/session/active")).data ?? {};
+          if (sessions.all.some((each) => each in busy)) throw new Error(`A session in “${name}” started working. Deleted ${done} of ${sessions.roots.length} sessions; run Delete again when it stops`);
+          try {
+            await this.own("DELETE", `/api/session/${encodeURIComponent(sessionID)}`);
+            done++;
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (/answered 404\b/.test(message)) { done++; continue; }
+            throw new Error(`Deleted ${done} of ${sessions.roots.length} sessions before failing: ${message}. Run Delete again to finish`);
+          }
+        }
+      }
+      await withDatabase(this.dbPath(), (database) => {
+        database.exec("PRAGMA foreign_keys = ON");
+        database.exec("BEGIN IMMEDIATE");
+        try {
+          const current = get(database, "select id, name, worktree from project where id = ?", id);
+          if (!current) throw new Error("That project no longer exists");
+          const left = all(database, "select id from session_v2 where project_id = ? limit 1", id);
+          if (left.length > 0) throw new Error(`A new session appeared in “${label(current)}” while it was being deleted. Try again`);
+          const dependent = all(database, "select id from automation where project_id = ? limit 1", id);
+          if (dependent.length > 0) throw new Error(`A new automation appeared in “${label(current)}” while it was being deleted. Try again`);
+          run(database, "delete from project where id = ?", id);
+          database.exec("COMMIT");
+        } catch (error) {
+          database.exec("ROLLBACK");
+          throw error;
+        }
+      });
+      return { id, name, sessions: sessions.all.length };
+    });
+  }
 
   /** Hides projects whose folder is gone, and brings them back if the folder returns. Never touches sessions or files. */
   syncMissing(): Promise<{ hidden: string[]; shown: string[] }> {
-    return this.store ? alone(() => this.do("sync")) : Promise.resolve({ hidden: [], shown: [] });
+    if (!this.store) return Promise.resolve({ hidden: [], shown: [] });
+    return alone(async () => {
+      const enabled = await this.autoHide();
+      const { api, rows } = await this.verified();
+      const rowById = new Map(rows.map((row) => [String(row.id), row]));
+      const stored: Json = (await this.store!.get(AUTO)) ?? {};
+      const saved: Record<string, number> = {};
+      if (stored && typeof stored === "object") for (const [id, at] of Object.entries(stored)) if (Number.isFinite(Number(at))) saved[id] = Number(at);
+      const next: Record<string, number> = {};
+      const updates: Array<{ id: string; value: number | null }> = [];
+      const hidden: string[] = [];
+      const shown: string[] = [];
+      for (const [id, at] of Object.entries(saved)) {
+        const row = rowById.get(id);
+        if (!row) continue;
+        const gone = !(await isDir(String(row.worktree)));
+        if (enabled && gone) {
+          if (row.time_archived === null || row.time_archived === undefined) {
+            const now = Date.now();
+            updates.push({ id, value: now });
+            next[id] = now;
+            hidden.push(id);
+          } else if (Number(row.time_archived) === at) {
+            next[id] = at;
+          }
+        } else if (row.time_archived !== null && row.time_archived !== undefined && Number(row.time_archived) === at) {
+          updates.push({ id, value: null });
+          shown.push(id);
+        }
+      }
+      if (enabled) {
+        for (const project of api) {
+          const id = String(project.id);
+          if (next[id]) continue;
+          const row = rowById.get(id);
+          if (!row || (row.time_archived !== null && row.time_archived !== undefined)) continue;
+          if (await isDir(String(row.worktree))) continue;
+          const now = Date.now();
+          updates.push({ id, value: now });
+          next[id] = now;
+          hidden.push(id);
+        }
+      }
+      if (updates.length > 0) {
+        await withDatabase(this.dbPath(), (database) => {
+          database.exec("BEGIN IMMEDIATE");
+          try {
+            for (const update of updates) run(database, "update project set time_archived = ? where id = ?", update.value, update.id);
+            database.exec("COMMIT");
+          } catch (error) {
+            database.exec("ROLLBACK");
+            throw error;
+          }
+        });
+        for (const update of updates) await this.notify(update.id);
+      }
+      const normalized = Object.fromEntries(Object.entries(next).sort(([a], [b]) => a.localeCompare(b)));
+      const was = Object.fromEntries(Object.entries(saved).sort(([a], [b]) => a.localeCompare(b)));
+      if (JSON.stringify(normalized) !== JSON.stringify(was)) await this.store!.set(AUTO, normalized);
+      return { hidden, shown };
+    });
   }
-}
 
-/** All of it or nothing. */
-function whole(database: Json, work: () => void): void {
-  database.exec("BEGIN IMMEDIATE");
-  try { work(); database.exec("COMMIT"); } catch (error) { database.exec("ROLLBACK"); throw error; }
+  private async automationCount(id: string): Promise<number> {
+    return withDatabase(this.dbPath(), (database) => Number(get(database, "select count(*) as n from automation where project_id = ?", id)?.n ?? 0));
+  }
+
+  private async sessionIDs(id: string): Promise<{ all: string[]; roots: string[] }> {
+    return withDatabase(this.dbPath(), (database) => {
+      const rows = all(database, "select id, parent_id from session_v2 where project_id = ? order by id", id);
+      const ids = rows.map((row: Json) => String(row.id));
+      const inProject = new Set(ids);
+      return { all: ids, roots: rows.filter((row: Json) => !row.parent_id || !inProject.has(String(row.parent_id))).map((row: Json) => String(row.id)) };
+    });
+  }
 }

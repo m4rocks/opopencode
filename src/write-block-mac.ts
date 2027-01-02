@@ -4,8 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
-import { blood } from "./core.ts";
-import { real, type Rules } from "./write-block.ts";
+import { real, type Rules, within } from "./write-block.ts";
 
 const SANDBOX = "/usr/bin/sandbox-exec";
 /** What package managers keep between projects. Named one by one: `~/.cache` and `~/Library/Caches` hold anything. */
@@ -37,8 +36,18 @@ unset OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
 exec ${SANDBOX} -f "$spec" "$real" "$@"
 `;
 
+/**
+ * Programs outside the lock that run whatever they are asked over a socket: Docker and its like, and the servers of
+ * tmux, screen and zellij. By name, since each Docker app has a folder of its own. Others, such as the SSH agent's, stay open.
+ */
+export const RUNNERS = ["/(docker|podman|containerd|buildkitd)[^/]*[.]sock$", "/com[.]docker[.]docker/", "/tmux-[0-9]+/", "/([.]screen|uscreens)/", "/zellij-[0-9]+/"];
+
+const quoted = (path: string) => `"${path.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 /** Parents are followed, the last part not, so a link planted there can't widen a rule. */
 const lexical = (path: string) => (dirname(resolve(path)) === resolve(path) ? resolve(path) : join(real(dirname(resolve(path))), basename(path)));
+const subpaths = (paths: string[]) => [...new Set(paths.map((path) => `(subpath ${quoted(path)})`))];
+const rule = (what: string, filters: string[]) => (filters.length === 0 ? [] : [`(${what} ${filters.join(" ")})`]);
+
 function userCache(): string[] {
   try {
     return [execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8", timeout: 5_000 }).trim()].filter(Boolean);
@@ -47,9 +56,33 @@ function userCache(): string[] {
   }
 }
 
-export const rules = (given: Rules, home = homedir()): string => blood("block.macRules", [given, home, [...CACHES.map((path) => join(home, path)), ...userCache()]], {
-  reals: (paths: string[]) => paths.map((path) => real(path)), lexicals: (paths: string[]) => paths.map(lexical),
-});
+/** The last rule that matches decides. */
+export function rules({ project, worktrees, repository, gitDir, scratch, state, kept, secret }: Rules, home = homedir()): string {
+  // A keychain item is replaced by the program that renews a sign-in, through a file of the same start.
+  const keychains = state.length === 0 ? [] : [join(home, "Library", "Keychains", "login.keychain-db"), join(home, "Library", "Keychains", ".fl")].map((path) => `(prefix ${quoted(path)})`);
+  const open = [project, ...worktrees, ...(repository ? [repository] : []), scratch, ...state, ...CACHES.map((path) => join(home, path)), ...userCache()].map(real);
+  // A folder above a protected path must not be renamed away from its rule.
+  const pinned = new Set([...open, ...(gitDir ? [gitDir] : [])]);
+  for (const path of [...kept, ...secret]) {
+    for (let at = dirname(lexical(path)); dirname(at) !== at; at = dirname(at)) if (open.some((root) => within(at, root))) pinned.add(at);
+  }
+  // Both the name (unlinking a link) and what it points to (writing through it).
+  const both = (paths: string[]) => subpaths(paths.flatMap((path) => [lexical(path), real(path)]));
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-write*)",
+    ...rule("allow file-write*", ['(subpath "/dev")', ...subpaths(open), ...keychains]),
+    ...rule("deny file-write*", both(kept)),
+    ...rule("deny file-write-unlink", [...pinned].map((path) => `(literal ${quoted(path)})`)),
+    ...rule("deny file-read* file-write*", both(secret)),
+    // Another program could write for it: an app it opens or scripts, or a job it leaves with the system.
+    ...RUNNERS.map((name) => `(deny network-outbound (remote unix-socket (path-regex #"${name}")))`),
+    "(deny lsopen)",
+    "(deny appleevent-send)",
+    "(deny job-creation)",
+  ].join("\n");
+}
 
 /** Tried for real: a write outside has to fail under the sandbox on this Mac. */
 export function unavailable(): string | null {

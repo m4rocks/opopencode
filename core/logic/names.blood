@@ -1,165 +1,40 @@
-/// Names and paths that come from elsewhere: which are safe on every system, and what a GitHub address points at.
+/// Names and paths that come from elsewhere: which are safe on every system, and which may be synced.
 namespace op
 
-/// One name that means the same single file or folder on every system, including Windows' reserved names.
-pub fn safe_name(v: str) -> bool {
-    if v == "" || units(v) > 200 || v == "." || v == ".." || v.ends_with(".") || v.ends_with(" ") { return false }
-    for c in std.bytes.of_str(v) { if c < 32 || c == 92 || c == 47 || c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124 { return false } }
-    let base = std.text.lower(v.split(".")[0])
-    if ["con", "prn", "aux", "nul"].to_vec().contains(base) { return false }
-    let bytes = std.bytes.of_str(base)
-    !(bytes.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && std.text.is_ascii_digit(bytes[3]))
+/// Also Windows' reserved names, and what it drops from the end of a name.
+const UNSAFE: regex.Matcher = re(r#"(?i)^\.{0,2}$|[\\/:*?"<>|\x00-\x1f]|[. ]$|^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)"#)
+/// One name that means the same single file or folder on every system.
+pub fn safe_name(name: str) -> bool { !has(UNSAFE, name) && units(name) <= 200 }
+/// A relative path that stays below its folder, with every part of it safe.
+pub fn safe_path(path: str) -> bool {
+    for part in path.split("/") { if !safe_name(part) { return false } }
+    units(path) <= 400
 }
+const SKILL: regex.Matcher = re(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+pub fn skill_name(name: str) -> bool { has(SKILL, name) && !name.contains("..") && safe_name(name) }
 
-priv fn plain_name(v: str) -> bool {
-    for c in std.bytes.of_str(v) { if !(std.text.is_ascii_alnum(c) || c == 45 || c == 46 || c == 95) { return false } }
-    v != ""
-}
-/// Safe skill folder name: ASCII alphanumeric plus `-`, `_`, `.`, starting with alphanumeric, no `..`.
-pub fn valid_skill_name(v: str) -> bool {
-    plain_name(v) && v.len() <= 128 && std.text.is_ascii_alnum(std.bytes.of_str(v)[0]) && !v.contains("..") && safe_name(v)
-}
-priv fn valid_repo_part(v: str) -> bool { plain_name(v) && v.len() <= 100 && v != "." && !v.contains("..") }
-/// Safe GitHub `owner/repo` text.
-pub fn valid_source(v: str) -> bool {
-    let parts = v.split("/")
-    parts.len() == 2 && valid_repo_part(parts[0]) && valid_repo_part(parts[1])
-}
-pub fn valid_ref(v: str) -> bool {
-    v != "" && units(v) <= 200 && !hit(r"[~^:?*\[\]\\\s\p{Z}\x00-\x1f\x7f]", v) && !v.contains("..") && !v.contains("@{") && !v.starts_with("/") && !v.ends_with("/") && !v.ends_with(".lock")
-}
-pub fn is_oid(v: str) -> bool {
-    if v.len() != 40 && v.len() != 64 { return false }
-    for c in std.bytes.of_str(v) { if !std.text.is_ascii_digit(c) && !(c >= 97 && c <= 102) { return false } }
-    true
-}
-
-/// A relative path with no absolute root, no `..`, no backslash and every segment safe everywhere.
-pub fn safe_path(v: str) -> bool {
-    if v == "" || units(v) > 400 { return false }
-    for part in v.split("/") { if !safe_name(part) { return false } }
-    true
-}
-
-pub fn private_folder(v: str) -> bool {
-    let name = std.text.lower(v)
-    name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".venv"
-}
-priv fn private_file(v: str) -> bool {
-    let name = std.text.lower(v)
-    for start in [".env", "credential.", "credentials.", "id_rsa", "id_ed25519", "id_ecdsa", ".opopencode-"] { if name.starts_with(start) { return true } }
-    for end in [".pem", ".key", ".p12", ".pfx"] { if name.ends_with(end) { return true } }
-    for whole in ["credential", "credentials", "auth.json", ".npmrc", ".netrc", ".ds_store", "thumbs.db"] { if name == whole { return true } }
-    false
-}
+const PRIVATE_FILE: regex.Matcher = re(r"(?i)^(?:\.env.*|.*\.(?:pem|key|p12|pfx)|credentials?(?:\..*)?|auth\.json|\.npmrc|\.netrc|id_(?:rsa|ed25519|ecdsa).*|\.ds_store|thumbs\.db|\.opopencode-.*)$")
+const PRIVATE_FOLDER: regex.Matcher = re(r"(?i)^(?:\.git|node_modules|__pycache__|\.venv)$")
 /// Where a skill is from, which its updates need. An item of its own: an older OPopencode leaves out a key it doesn't know, but would refuse a skill with this file in it.
-pub fn is_record(path: str) -> bool {
-    let parts = path.split("/")
-    parts.len() == 3 && parts[0] == "skills" && parts[1] != "" && parts[2] == ".opopencode-skill.json"
-}
+const RECORD: regex.Matcher = re(r"^skills/[^/]+/\.opopencode-skill\.json$")
+pub fn is_record(path: str) -> bool { has(RECORD, path) }
+/// What never leaves this computer, by its name.
 pub fn private_path(path: str) -> bool {
     if is_record(path) { return false }
     let parts = path.split("/")
-    for i in 0..parts.len() { if (i + 1 == parts.len() && private_file(parts[i])) || (i + 1 < parts.len() && private_folder(parts[i])) { return true } }
+    for i in 0..parts.len() { if has(if i + 1 == parts.len() { PRIVATE_FILE } else { PRIVATE_FOLDER }, parts[i]) { return true } }
     false
 }
 
+const FILE: regex.Matcher = re(r"^(?:AGENTS\.md|(?:agents?|commands?)/.+\.md|skills/[^/]+\.md|skills/[^/]+/\.opopencode-skill\.json)$")
 /// What may be synced: `skill/<name>`, `file/<path in the config folder>` or `config/<top-level key>`.
 pub fn valid_key(key: str) -> bool {
-    let cut = key.find("/") ?? key.len()
-    if cut == key.len() { return false }
-    let kind = key[0..cut].clone()
+    let cut = key.find("/") ?? return false
     let name = key[cut + 1..].clone()
-    if name == "" { return false }
-    if kind == "skill" { return safe_name(name) && !name.starts_with(".") && !private_folder(name) }
-    if kind == "config" { return units(name) <= 100 && name != "__proto__" }
-    if kind != "file" || !safe_path(name) || private_path(name) { return false }
-    let parts = name.split("/")
-    if is_record(name) { return valid_key("skill/${parts[1]}") }
-    let text = name.ends_with(".md")
-    if name == "AGENTS.md" { return true }
-    if parts.len() == 2 && parts[0] == "skills" { return text && parts[1] != ".md" }
-    let top = parts[0].clone()
-    parts.len() >= 2 && text && name.len() > top.len() + 4 && (top == "agent" || top == "agents" || top == "command" || top == "commands")
-}
-
-priv fn from_hex(c: u8) -> Option<u8> {
-    if c >= 48 && c <= 57 { .Some(c - 48) } else if c >= 97 && c <= 102 { .Some(c - 87) } else if c >= 65 && c <= 70 { .Some(c - 55) } else { .None }
-}
-/// decodeURIComponent, or nothing where that throws.
-pub fn unescape(v: str) -> Option<str> {
-    let raw = std.bytes.of_str(v)
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < raw.len() {
-        if raw[i] != 37 {
-            out.push(raw[i])
-            i += 1
-            continue
-        }
-        if i + 2 >= raw.len() { return .None }
-        if from_hex(raw[i + 1]) is .Some(high) && from_hex(raw[i + 2]) is .Some(low) { out.push(high * 16 + low) } else { return .None }
-        i += 3
+    match key[0..cut] {
+        "skill" => safe_name(name) && !name.starts_with(".") && !has(PRIVATE_FOLDER, name),
+        "file" => has(FILE, name) && safe_path(name) && !private_path(name) && (!is_record(name) || valid_key("skill/${name.split("/")[1]}")),
+        "config" => name != "" && units(name) <= 100 && name != "__proto__",
+        _ => false,
     }
-    let found = try std.text.from_utf8_slice(out)
-    match found { .Ok(x) => .Some(x.clone()), .Err(_) => .None }
-}
-/// As RFC 3986 has it, which leaves less as it is than encodeURIComponent does.
-pub fn percent(v: str) -> str {
-    let out = escape(v)
-    for (from, to) in [("!", "%21"), ("*", "%2A"), ("'", "%27"), ("(", "%28"), (")", "%29")] { out = std.text.replace(out, from, to) }
-    out
-}
-
-priv fn segment(raw: str) -> Option<str> {
-    let value = unescape(raw)?
-    if value == "" || value == "." || value == ".." || value.contains("/") || value.contains("\\") || hit(r"[\x00-\x1f\x7f]", value) { .None } else { .Some(value) }
-}
-/// `.git` at the end is how git names it, not part of the name.
-priv fn repo_part(v: str) -> str { if std.text.lower(v).ends_with(".git") { v[0..v.len() - 4].clone() } else { v.clone() } }
-priv fn points_at(source: str, name: str, path: str, url: bool) -> Option<Json> {
-    if !valid_source(source) || (name != "" && !valid_ref(name)) || (path != "" && !safe_path(path)) { return .None }
-    let out = obj([("source", s(source))])
-    if name != "" { out = out.with("ref", s(name)) }
-    .Some(out.with("path", s(path)).with("fromUrl", b(url)))
-}
-
-const TABS: [str; 19] = ["issues", "pulls", "pull", "actions", "releases", "wiki", "commits", "commit", "discussions", "projects", "security", "graphs", "settings", "tags", "branches", "stargazers", "watchers", "network", "blame"]
-
-/// Reads the repository from a GitHub URL or `owner/repo`. A tree or blob URL also keeps its ref and folder, so a link
-/// copied from a skill's page installs that skill rather than searching for the whole URL on skills.sh.
-pub fn github_input(given: str) -> Option<Json> needs { Host } {
-    let raw = trim(given)
-    if raw == "" { return .None }
-    if !raw.contains("://") && !hit(r"(?i)^(?:www\.)?github\.com/|^git@github\.com:", raw) { return points_at(repo_part(raw), "", "", false) }
-    if caught(r"(?i)^git@github\.com:([^/\s]+)/([^/\s]+?)(?:\.git)?/?\z", raw) is .Some(ssh) { return points_at("${ssh[1]}/${repo_part(ssh[2])}", "", "", true) }
-    let source = if hit("(?i)^https?://", raw) { raw } else { "https://$raw" }
-    // URL normalizes `.` and `..` before we can see them, so reject those raw path segments first.
-    let after = (source.find("//") ?? 0) + 2
-    let rest = source[after..].clone()
-    if (try rest.find("/")) is .Ok(at) {
-        let path = until(until(rest[at..], "?"), "#")
-        for part in path.split("/") {
-            if part == "" { continue }
-            let value = unescape(part)?
-            if value == "." || value == ".." || value.contains("/") || value.contains("\\") { return .None }
-        }
-    }
-    let url = host("url", [s(source)]) catch { Threw { .. } => return .None }
-    let name = std.text.lower(url.at("hostname").text())
-    if name != "github.com" && name != "www.github.com" && name != "raw.githubusercontent.com" { return .None }
-    let parts: Vec<str> = []
-    let raw_parts = url.at("pathname").text().split("/")
-    for i in 1..raw_parts.len() {
-        if i + 1 == raw_parts.len() && raw_parts[i] == "" { break }
-        parts.push(segment(raw_parts[i])?)
-    }
-    if parts.len() < 2 { return .None }
-    let repo = "${parts[0]}/${repo_part(parts[1])}"
-    let more = parts.slice(2, parts.len())
-    if more.len() == 0 { return points_at(repo, "", "", true) }
-    if name == "raw.githubusercontent.com" { return if valid_ref(more[0]) { points_at(repo, more[0], join(more.slice(1, more.len()), "/"), true) } else { .None } }
-    if more[0] == "tree" || more[0] == "blob" { return if more.len() < 2 || !valid_ref(more[1]) { .None } else { points_at(repo, more[1], join(more.slice(2, more.len()), "/"), true) } }
-    if TABS.to_vec().contains(more[0]) { return points_at(repo, "", "", true) }
-    points_at(repo, "", join(more, "/"), true)
 }

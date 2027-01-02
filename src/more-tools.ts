@@ -1,22 +1,71 @@
 import { ask, type Computer, type Computers } from "./computers.ts";
-import { blood, flow } from "./core.ts";
 import { assert, object, text, type Tool } from "./tools.ts";
 
 type Json = any;
 
+const pairs = (word: string) => { const plain = word.toLowerCase().replace(/[^a-z0-9]/g, ""); return new Set([...plain].slice(1).map((letter, index) => plain[index]! + letter)); };
 /** The names most like the wanted one, by the pairs of letters they share. */
-export const closest = (wanted: string, names: string[], count = 5): string[] => blood("agents.closest", [wanted, names, count]);
+export function closest(wanted: string, names: string[], count = 5): string[] {
+  const own = pairs(wanted);
+  return names.map((name) => { const its = pairs(name); return { name, score: (2 * [...own].filter((pair) => its.has(pair)).length) / (own.size + its.size || 1) }; })
+    .filter(({ score }) => score >= 0.35).sort((a, b) => b.score - a.score).slice(0, count).map(({ name }) => name);
+}
 
 /** The model as OpenCode wants it, or an error that names what there is. */
-export const pickModel = (models: Json[], current: Json, wanted?: string, effort?: string): Json => blood("agents.pickModel", [models.map(({ providerID, id, variants }) => ({ providerID, id, variants })), current ?? null, wanted ?? null, effort ?? null]);
+export function pickModel(models: Json[], current: Json, wanted?: string, effort?: string): Json {
+  const name = (model: Json) => `${model.providerID}/${model.id}`;
+  const own = current && name(current);
+  if (wanted === undefined && (effort === undefined || !own)) throw new Error("Give a model as provider/model, an effort, or both");
+  const found = models.find((model) => name(model) === (wanted ?? own));
+  if (found === undefined) {
+    const near = closest(wanted ?? own, models.map(name));
+    throw new Error(`No model is called ${wanted ?? own}. ${near.length > 0 ? `Close matches: ${near.join(", ")}` : `Providers here: ${[...new Set(models.map((model) => model.providerID))].join(", ")}`}`);
+  }
+  const efforts: string[] = (found.variants ?? []).map((each: Json) => each.id);
+  if (effort !== undefined && effort !== "default" && !efforts.includes(effort)) throw new Error(efforts.length > 0 ? `${name(found)} has these efforts: ${efforts.join(", ")}` : `${name(found)} has no efforts to choose from`);
+  return { providerID: found.providerID, id: found.id, ...(effort === undefined || effort === "default" ? {} : { variant: effort }) };
+}
 
-const wordsOf = (query: string): string[] => blood("agents.words", [query]);
+const SCANNED = 60;
+const SHOWN = 15;
+const wordsOf = (query: string) => query.toLowerCase().split(/\s+/).filter(Boolean);
 /** The part of `body` around the first word, or null unless it has them all. */
-export const snippet = (body: string, words: string[]): string | null => blood("agents.snippet", [body, words]);
+export function snippet(body: string, words: string[]): string | null {
+  const plain = body.replace(/\s+/g, " ").trim();
+  const low = plain.toLowerCase();
+  if (words.length === 0 || !words.every((word) => low.includes(word))) return null;
+  const at = low.indexOf(words[0]!);
+  return `${at > 80 ? "…" : ""}${plain.slice(Math.max(0, at - 80), at + 120)}${at + 120 < plain.length ? "…" : ""}`;
+}
 
-/** Sessions on a linked computer whose title, or what the user wrote in them, has all the words. */
-export const searchOn = (computer: Computer, query: string, signal?: AbortSignal): Promise<string[]> =>
-  flow("agents.search", [query], { get: (path) => ask(computer, "GET", path), stopped: () => signal?.aborted === true });
+/**
+ * OpenCode offers other programs only a search of titles; its full search is a tool that is off unless the user turns it on.
+ * So every title is searched there, and the newest sessions' messages from the user are read from here. What agents said is
+ * left out, since it can only be had with the output of every tool they ran.
+ */
+export async function searchOn(computer: Computer, query: string, signal?: AbortSignal): Promise<string[]> {
+  const words = wordsOf(query);
+  const longest = words.toSorted((a, b) => b.length - a.length)[0]!;
+  const list = async (more: string): Promise<Json[]> => (await ask(computer, "GET", `/api/session?parentID=null&order=desc${more}`))?.data ?? [];
+  const [newest, titled] = await Promise.all([list(`&limit=${SCANNED}`), list(`&limit=200&search=${encodeURIComponent(longest)}`)]);
+  const hits = new Map<string, { session: Json; lines: string[] }>();
+  for (const session of [...newest, ...titled]) if (snippet(session.title ?? "", words) !== null) hits.set(session.id, { session, lines: [] });
+  let unread = 0;
+  const queue = [...newest];
+  await Promise.all(Array.from({ length: 8 }, async () => {
+    for (let session = queue.shift(); session !== undefined && !signal?.aborted; session = queue.shift()) {
+      const page = await ask(computer, "GET", `/api/session/${encodeURIComponent(session.id)}/message?type=user&limit=200&order=desc`).catch(() => { unread++; return null; });
+      const lines = (page?.data ?? []).flatMap((message: Json) => snippet(message.text ?? "", words) ?? []).slice(0, 2);
+      if (lines.length > 0) hits.set(session.id, { session, lines });
+    }
+  }));
+  const found = [...hits.values()].sort((a, b) => (b.session.time?.updated ?? 0) - (a.session.time?.updated ?? 0));
+  return [
+    ...found.slice(0, SHOWN).map(({ session, lines }) => [`${session.id}  ${session.title}  (${session.location?.directory})${session.time?.archived ? "  closed" : ""}`, ...lines.map((line) => `    ${line}`)].join("\n")),
+    ...(found.length > SHOWN ? [`${found.length - SHOWN} more; use more words to narrow it`] : []),
+    ...(unread > 0 ? [`${unread} sessions could not be read`] : []),
+  ];
+}
 
 /** Closes or reopens a session on another computer. Returns its title. */
 async function closeThere(computer: Computer, sessionID: string, closed: boolean): Promise<string> {

@@ -1,412 +1,159 @@
-/// What linked computers share of their skills, agents and config, and who wins. `src/sync.ts` reads and writes the files.
+/// Which computer's version of a shared thing wins, and what is sent. `src/sync.ts` reads, hashes and writes the files.
 namespace op
 
-const MAX_ITEM: f64 = 4194304.0
+const MAX_SEND: u64 = 4194304
+/// The last moment JavaScript has a date for.
+const MAX_TIME: i64 = 8640000000000000
 
-priv fn stamp(item: Json) -> f64 { item.at("time").num() ?? 0.0 }
+/// A skill, file or setting, as of its last change. `time` and `origin` say when and on which computer that was. `seen`:
+/// the hash of what is here, where that differs from what was agreed. `left`: what its computer kept back.
+@derive(std.Json, std.JsonSchema)
+pub struct Item {
+    hash: str, size: u64, time: i64, origin: str, deleted: bool,
+    @std.Json(omit_empty: true) seen: Option<str>,
+    @std.Json(omit_empty: true) left: Option<Vec<Left>>,
+}
+/// Something that stays as it is, and why.
+@derive(std.Json, std.JsonSchema)
+pub struct Skipped { key: str, why: str }
+/// What a computer has. `met`: those it was linked with before.
+@derive(std.Json, std.JsonSchema)
+pub struct State { id: str, met: Vec<str>, items: Map<str, Item>, skipped: Vec<Skipped> }
+
 /// The newest change wins; the computer's id settles a tie. Times are kept exactly as their computer wrote them, and a
 /// new change always gets one past the change it replaces (`after`), so an edit made on a slow clock still wins.
-pub fn item_newer(item: Json, than: Json) -> bool {
-    than.is_null() || stamp(item) > stamp(than) || (stamp(item) == stamp(than) && std.text.cmp(item.at("origin").text(), than.at("origin").text()) is .Greater)
-}
-pub fn after(before: f64, time: f64, now: f64) -> f64 {
-    let next = if time > before && time < now { time } else { now }
-    if next > before + 1.0 { next } else { before + 1.0 }
+priv fn wins(item: Item, than: Item) -> bool { item.time > than.time || (item.time == than.time && std.text.cmp(item.origin, than.origin) is .Greater) }
+@derive(std.Json, std.JsonSchema)
+pub struct Pair { item: Item, than: Option<Item> }
+pub fn newer(given: Pair) -> bool { if given.than is .Some(than) { wins(given.item, than) } else { true } }
+
+@derive(std.Json, std.JsonSchema)
+pub struct Since { before: i64, time: i64, now: i64 }
+/// The time of a change made at `time`, which is 0 for one nobody saw.
+pub fn after(given: Since) -> i64 {
+    let next = if given.time > given.before && given.time < given.now { given.time } else { given.now }
+    if next > given.before { next } else { given.before + 1 }
 }
 
-// What stays on this computer
-
-const WORD: str = "(key|token|secret|password|passwd|passphrase|authorization|credentials?|cookie)"
-/// The patterns of a secret, made once for a whole value.
-struct Watch { known: regex.PcreMatcher, bearer: regex.PcreMatcher, url: regex.PcreMatcher, word: regex.PcreMatcher, set: regex.PcreMatcher, run: regex.PcreMatcher, name: regex.PcreMatcher, flag: regex.PcreMatcher }
-priv fn known_key() -> regex.PcreMatcher { re(r"\b(sk-(?=[\w-]*\d)[\w-]{20,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xox[a-z]-[\w-]{10,}|AKIA[A-Z0-9]{16}|AIza[\w-]{30,}|ya29\.[\w-]{20,}|hf_\w{20,}|npm_[A-Za-z\d]{30,}|eyJ[\w-]{10,}\.eyJ[\w-]{10,})|-----BEGIN [A-Z ]*PRIVATE KEY") }
-priv fn watch() -> Watch {
-    Watch {
-        known: known_key(),
-        bearer: re(r"(?i)^(bearer|basic)\s|\b(bearer\s+[\w.-]{16}|authorization:)"),
-        url: re(r"https?://[^/\s@]+@|://[^/\s:@]*:[^/\s@]+@"),
-        word: re("(?i)$WORD\\w*=\\S"),
-        set: re(r"(?i)^--?[\w-]*(auth|header|env)=\S"),
-        run: re(r"[\w+=-]{32,}"),
-        name: re("(?i)(^|[_\\-. ])($WORD|auth|secrets|apikey)\\z"),
-        flag: re("(?i)^--?[\\w-]*($WORD|auth|header|env)\\z|^-[He]\\z"),
-    }
-}
-priv fn looks_secret(w: Watch, v: str) -> bool {
-    if danger(w.known, v) || danger(w.bearer, v) || danger(w.url, v) || danger(w.word, v) || danger(w.set, v) { return true }
-    let from: u64 = 0
-    while w.run.find_at(std.bytes.of_str(v), from) is .Some(span) {
-        let digit = false
-        let low = false
-        let high = false
-        let hex = true
-        for c in std.bytes.of_str(v[span.lo..span.hi]) {
-            if std.text.is_ascii_digit(c) { digit = true }
-            if std.text.is_ascii_lower(c) { low = true }
-            if std.text.is_ascii_upper(c) { high = true }
-            if !std.text.is_ascii_hexdigit(c) && c != 45 { hex = false }
-        }
-        if digit && (hex || (low && high)) { return true }
-        from = span.hi
-    }
-    false
-}
-/// Not a variable, a placeholder, a piece of code or a path.
-priv fn literal(v: str) -> bool {
-    hit("[0-9]", v) && hit("[a-zA-Z]", v)
-        && !hit(r"(?i)^[$<{\[%*~./\\]|[(\[{]|\.\.|x{4}|\*{3}|example|your|change.?me|^(my|test)?(pass(word)?|secret|token)\d{0,4}\z|^[a-z_]\w*(\.[a-z_]\w*)+\z", v)
-}
-/// Whether a file holds a key. It is mostly prose and examples, so on top of known keys only a literal that reads as a real password counts.
-pub fn leaks(text: str) -> bool {
-    if danger(known_key(), text) { return true }
-    for pattern in [
-        r#"(?i)(?:api|access|private|secret)[_-]?key["']?\s*[=:]\s*["']?([^\s"'`,;)]{8,})"#,
-        r#"(?i)(?:token|secret|password|passwd|passphrase)["']?\s*[=:]\s*["']?([^\s"'`,;)]{8,})"#,
-        r#"(?i)--[\w-]*(?:token|secret|password|api-?key)[ =]["']?([^\s"'`,;)]{8,})"#,
-        r"(?i)\bBearer\s+([\w.+/=-]{16,})",
-        r#"(?i)\b[a-z][\w+.-]*://[^/\s:@"'`]+:([^/\s@"'`]{6,})@"#,
-    ] {
-        let m = re(pattern)
-        let from: u64 = 0
-        loop {
-            let found = try m.try_captures_at(std.bytes.of_str(text), from)
-            let parts = match move found {
-                .Err(_) => return true,
-                .Ok(.None) => break,
-                .Ok(.Some(x)) => x,
-            }
-            if parts[1] is .Some(span) { if literal(text[span.lo..span.hi]) { return true } }
-            from = if parts[0] is .Some(span) { span.hi } else { text.len() }
+priv fn read<T: std.Json>(value: std.json.Value) -> Option<T> { try { .Some(std.json.decode<T>(value.encode())?) } catch { std.json.Bad { .. } => .None } }
+@derive(std.Json, std.JsonSchema)
+priv struct Sent { id: str, met: Vec<str>, items: Map<str, std.json.Value>, @std.Json(default: true) skipped: Vec<std.json.Value> }
+/// Another computer's state, without everything that this one doesn't understand.
+pub fn checked(given: std.json.Value) -> State fails { Threw } {
+    let sent = read<Sent>(given) ?? fail threw("That computer's OPopencode sent something this one doesn't understand")
+    if sent.id == "" { fail threw("That computer's OPopencode sent something this one doesn't understand") }
+    let items: Map<str, Item> = Map.new()
+    for (key, value) in sent.items.entries() {
+        if !valid_key(key) { continue }
+        if read<Item>(value) is .Some(found) {
+            // A later change must still be able to go past this one.
+            if found.time < 0 || found.time > MAX_TIME { continue }
+            let item = found.clone()
+            item.seen = .None
+            if item.left is .Some(all) { item.left = .Some([each.clone() for each in all if each.path.len() > 0 && !each.path.contains("__proto__")]) }
+            items.insert(key.clone(), item)
         }
     }
-    false
-}
-/// `apiKey` names a secret as `api_key` does.
-priv fn secret_name(w: Watch, name: str) -> bool {
-    let out = ""
-    let low = false
-    for c in name.chars() {
-        let at: u32 = c
-        if low && at >= 65 && at <= 90 { out.push("_") }
-        low = (at >= 97 && at <= 122) || (at >= 48 && at <= 57)
-        out.push_char(c)
-    }
-    danger(w.name, out)
-}
-
-priv fn is_plugins(path: Vec<str>) -> bool { path.len() == 1 && (path[0] == "plugins" || path[0] == "plugin") }
-priv fn plugin_name(entry: Json) -> str { said(if entry.is_list() { entry.nth(0) } else if entry.is_obj() { entry.at("package") } else { entry.clone() }) }
-priv fn local_plugin(entry: Json) -> bool { hit(r"(?i)^-?(file:|[.~/\\]|[a-z]:[\\/])", plugin_name(entry)) }
-priv fn held_back(path: Vec<str>, value: Json, whole: bool) -> Json { obj([("path", strs(path)), ("value", value.clone()), ("whole", b(whole))]) }
-priv fn under(path: Vec<str>, name: str) -> Vec<str> {
-    let out = path.clone()
-    out.push(name.clone())
-    out
-}
-
-/// What of `node` others may have, or nothing. What stays here goes to `held`.
-priv fn walk(w: Watch, node: Json, path: Vec<str>, mut held: Vec<Json>) -> Option<Json> {
-    let before = held.len()
-    match node {
-        .Str(x) => if looks_secret(w, x) { .None } else { .Some(node.clone()) },
-        .List(all) => {
-            let out: Vec<Json> = []
-            if is_plugins(path) {
-                for at in 0..all.len() {
-                    let inside = under(path, plugin_name(all[at]))
-                    let from = held.len()
-                    let shared = if local_plugin(all[at]) { Option<Json>.None } else { walk(w, all[at], inside, mut held) }
-                    if shared is .Some(x) {
-                        if if all[at].is_obj() { alike(x.at("package"), all[at].at("package")) } else { held.len() == from } {
-                            out.push(x.clone())
-                            continue
-                        }
-                    }
-                    held.truncate(from)
-                    held.push(held_back(inside, all[at], true).with("at", n(at.to_f64())))
-                }
-                return .Some(.List(move out))
-            }
-            // A list with a hole in it means something else, so one secret keeps the whole list back.
-            let hole = false
-            for at in 0..all.len() {
-                if at > 0 { if all[at - 1] is .Str(flag) { if danger(w.flag, flag) { hole = true } } }
-                if !hole { if walk(w, all[at], under(path, "$at"), mut held) is .Some(x) { out.push(x.clone()) } else { hole = true } }
-            }
-            if hole || held.len() > before {
-                held.truncate(before)
-                return .None
-            }
-            .Some(.List(move out))
-        }
-        .Obj(all) => {
-            let out: Vec<(str, Json)> = []
-            for (name, child) in all {
-                let inside = under(path, name)
-                let secret = if child.is_obj() { child.len() > 0 && hit(r"(?i)^(env|environment|headers|auth|credentials?|secrets)\z", name) }
-                    else { secret_name(w, name) && !(child.is_str() && child.text() == "") && !child.is_null() && !child.is_bool() }
-                let shared = if secret { Option<Json>.None } else { walk(w, child, inside, mut held) }
-                if shared is .Some(x) {
-                    out.push((name.clone(), x.clone()))
-                    continue
-                }
-                // An MCP server is useless without its command or address, so it stays here as a whole.
-                if path[0] == "mcp" && path.len() > 1 && (name == "command" || name == "url") {
-                    held.truncate(before)
-                    return .None
-                }
-                held.push(held_back(inside, child, path[0] == "mcp" && (child.has("command") || child.has("url"))))
-            }
-            .Some(.Obj(move out))
-        }
-        _ => .Some(node.clone()),
-    }
-}
-/// Splits a config value into what other computers may have (`value`, absent when that is nothing) and what stays here (`held`).
-pub fn share_out(key: str, value: Json) -> Json {
-    let held: Vec<Json> = []
-    // Settings about the computer itself. The other one may not even have that shell.
-    let shared = if key == "shell" { Option<Json>.None } else { walk(watch(), value, [key.clone()], mut held) }
-    let out = obj([("held", .List(move held))])
-    if shared is .Some(x) { out.with("value", x.clone()) } else { out }
-}
-/// Of what stays here, what the other computer may be told that it lacks.
-pub fn named_left(held: Json) -> Json {
-    let w = watch()
-    let out: Vec<Json> = []
-    for each in held.items() {
-        let path = each.at("path").texts()
-        if path.len() > 0 && is_plugins([path[0].clone()]) && each.at("whole").is_true() && local_plugin(each.at("value")) { continue }
-        let safe = true
-        for name in path { if looks_secret(w, name) || leaks(name) { safe = false } }
-        if safe { out.push(obj([("path", each.at("path")), ("whole", each.at("whole"))])) }
-    }
-    .List(move out)
-}
-
-priv fn index_of(list: Json, name: str) -> Option<u64> {
-    let all = list.items()
-    for i in 0..all.len() { if plugin_name(all[i]) == name { return .Some(i) } }
-    .None
-}
-priv fn child(node: Json, name: str) -> Option<Json> {
-    if node.is_list() { return if index_of(node, name) is .Some(i) { .Some(node.nth(i)) } else { .None } }
-    if node.has(name) { .Some(node.at(name)) } else { .None }
-}
-pub fn find(config: Json, path: Vec<str>) -> Option<Json> {
-    let node = config.clone()
-    for name in path { node = child(node, name)? }
-    .Some(node)
-}
-priv fn put(node: Json, path: Vec<str>, i: u64, held: Json) -> Json {
-    let name = path[i].clone()
-    let whole = held.at("whole").is_true()
-    if i + 1 == path.len() {
-        if node.is_obj() { return node.with(name, held.at("value")) }
-        if !node.is_list() { return node.clone() }
-        let all = node.items()
-        let at = (held.at("at").num() ?? 1e9).to_u64()
-        let out: Vec<Json> = []
-        for j in 0..all.len() {
-            if j == at { out.push(held.at("value")) }
-            out.push(all[j].clone())
-        }
-        if at >= all.len() { out.push(held.at("value")) }
-        return .List(move out)
-    }
-    let here = if whole && node.is_obj() && !node.has(name) { node.with(name, obj([])) } else { node.clone() }
-    if here.is_obj() && here.has(name) { return here.with(name, put(here.at(name), path, i + 1, held)) }
-    if here.is_list() { if index_of(here, name) is .Some(j) {
-        let all = here.items()
-        all[j] = put(all[j], path, i + 1, held)
-        return .List(move all)
-    } }
-    here
-}
-/// Puts what this computer kept back into a shared value. A field whose owner is gone goes with it.
-pub fn restore(value: Json, held: Vec<Json>) -> Json {
-    let out = value.clone()
-    for each in held {
-        let path = each.at("path").texts()
-        if path.len() > 0 { out = put(out, path, if path.len() > 1 { 1 } else { 0 }, each) }
-    }
-    out
-}
-
-/// For a first link, where neither side may lose an entry: both, with the newer one winning what they share.
-pub fn union(older: Json, recent: Json, top: bool) -> Json {
-    if older.is_obj() && recent.is_obj() {
-        let out: Vec<(str, Json)> = []
-        for (name, value) in older.entries() { out.push((name.clone(), if recent.has(name) { union(value, recent.at(name), false) } else { value.clone() })) }
-        for (name, value) in recent.entries() { if !older.has(name) { out.push((name.clone(), value.clone())) } }
-        return .Obj(move out)
-    }
-    if top && older.is_list() && recent.is_list() {
-        let out = recent.items()
-        for entry in older.items() { if index_of(recent, plugin_name(entry)).is_none() { out.push(entry.clone()) } }
-        return .List(move out)
-    }
-    recent.clone()
-}
-pub fn hollow(v: Json) -> bool {
-    if !v.is_list() && !v.is_obj() { return false }
-    for each in v.items() { if !hollow(each) { return false } }
-    for (_, each) in v.entries() { if !hollow(each) { return false } }
-    true
-}
-
-/// Changes one key in the config's files and says what this computer then shares of it. `files` have a text and its
-/// values; `shared` is null within `gone` for a key that goes. Answers with the texts and the shared value.
-pub fn edit_shared(files: Json, key: str, shared: Option<Json>, left: Json) -> Json fails { Threw } {
-    let all = files.items()
-    let at = all.len() - 1
-    for i in 0..all.len() { if all[i].at("values").has(key) { at = i } }
-    let values = all[at].at("values")
-    let held = if values.has(key) { share_out(key, values.at(key)).at("held").items() } else { Vec<Json>.new() }
-    let value = if shared is .Some(given) {
-        // What the other computer keeps back isn't gone there, so this computer's own stays as well.
-        let own = held.clone()
-        for each in left.items() {
-            let known = false
-            for mine in held { if join(mine.at("path").texts(), "\n") == join(each.at("path").texts(), "\n") { known = true } }
-            if !known { if find(values, each.at("path").texts()) is .Some(here) { own.push(each.with("value", here)) } }
-        }
-        Option<Json>.Some(restore(given, own))
-    } else { only_own(key, held) }
-    let texts = [each.at("text").text() for each in all]
-    texts[at] = edit_jsonc(texts[at], key, value.clone())?
-    // Gone from the file that counts, the other one's would count. What it alone has of this computer stays.
-    if shared.is_none() {
-        for i in 0..all.len() { if i != at && all[i].at("values").has(key) { texts[i] = edit_jsonc(texts[i], key, only_own(key, share_out(key, all[i].at("values").at(key)).at("held").items()))? } }
-    }
-    obj([("texts", strs(texts)), ("shared", share_out(key, value ?? .Null))])
-}
-priv fn only_own(key: str, held: Vec<Json>) -> Option<Json> {
-    let own = [each.clone() for each in held if each.at("whole").is_true()]
-    if own.len() == 0 { .None } else { .Some(restore(if is_plugins([key.clone()]) { Json.List([]) } else { obj([]) }, own)) }
-}
-
-// Between computers
-
-/// Another computer's state, with everything left out that this one doesn't understand.
-pub fn checked_state(given: Json) -> Json fails { Threw } {
-    if given.at("id").text() == "" || !given.at("items").is_obj() || !given.at("met").is_list() { fail threw("That computer's OPopencode sent something this one doesn't understand") }
-    let items: Vec<(str, Json)> = []
-    for (key, item) in given.at("items").entries() {
-        if !valid_key(key) || !item.at("hash").is_str() || !item.at("origin").is_str() || !item.at("deleted").is_bool() { continue }
-        // A later change must still be able to go past this one.
-        if !whole(item.at("time"), 0.0, 8.64e15) { continue }
-        let one = obj([("hash", item.at("hash")), ("origin", item.at("origin")), ("deleted", item.at("deleted")), ("time", item.at("time")), ("size", n(item.at("size").num() ?? 0.0))])
-        if item.at("left").is_list() {
-            let left: Vec<Json> = []
-            for each in item.at("left").items() {
-                if !each.at("path").is_list() || each.at("path").texts().contains("__proto__") { continue }
-                left.push(obj([("path", strs([said(name) for name in each.at("path").items()])), ("whole", b(each.at("whole").is_true()))]))
-            }
-            one = one.with("left", .List(move left))
-        }
-        items.push((key.clone(), one))
-    }
-    let skipped = [obj([("key", s(said(each.at("key")))), ("why", s(said(each.at("why"))))]) for each in given.at("skipped").items() if each.is_obj()]
-    obj([("id", given.at("id")), ("met", strs([said(each) for each in given.at("met").items()])), ("items", .Obj(move items)), ("skipped", .List(move skipped))])
+    let skipped: Vec<Skipped> = []
+    for each in sent.skipped { if read<Skipped>(each) is .Some(one) { skipped.push(one.clone()) } }
+    State { id: sent.id.clone(), met: sent.met.clone(), items, skipped }
 }
 
 /// The items whose content `here` needs from `there`.
-pub fn wanted(there: Json, here: Json, first_time: bool) -> Vec<str> {
+priv fn needed(there: Map<str, Item>, here: Map<str, Item>, first: bool) -> Vec<str> {
     let out: Vec<str> = []
     for (key, item) in there.entries() {
-        let mine = here.at(key)
-        if item.at("deleted").is_true() || (mine.at("deleted").is_false() && mine.at("hash").text() == item.at("hash").text()) { continue }
-        if item_newer(item, mine) || (first_time && key.starts_with("config/") && !mine.at("deleted").is_true()) { out.push(key.clone()) }
+        if item.deleted { continue }
+        if here.get_view(key) is .Some(mine) {
+            if !mine.deleted && mine.hash == item.hash { continue }
+            if !wins(item, mine) && !(first && !mine.deleted && key.starts_with("config/")) { continue }
+        }
+        out.push(key.clone())
     }
     out
 }
-pub fn batches(keys: Vec<str>, items: Json) -> Vec<Vec<str>> {
+/// What is sent together, so that no call is too large.
+priv fn batches(keys: Vec<str>, items: Map<str, Item>) -> Vec<Vec<str>> {
     let all: Vec<Vec<str>> = []
-    let size = 0.0
+    let now: Vec<str> = []
+    let size: u64 = 0
     for key in keys {
-        let own = items.at(key).at("size").num() ?? 0.0
-        if all.len() == 0 || size + own > MAX_ITEM {
-            all.push([])
-            size = 0.0
+        let own = if items.get_view(key) is .Some(item) { item.size } else { 0 }
+        if now.len() > 0 && size + own > MAX_SEND {
+            all.push(now)
+            now = []
+            size = 0
         }
-        let at = all.len() - 1
-        all[at].push(key.clone())
+        now.push(key.clone())
         size += own
     }
+    if now.len() > 0 { all.push(now) }
     all
 }
-priv fn taken(key: str, refused: Vec<str>) -> bool { !refused.contains(key) && !(refused.contains("config") && key.starts_with("config/")) }
+
+@derive(std.Json, std.JsonSchema)
+pub struct Sides { mine: State, theirs: State }
+/// What to ask the other computer for, call by call.
+pub fn wanted(given: Sides) -> Vec<Vec<str>> { batches(needed(given.theirs.items, given.mine.items, !given.mine.met.contains(given.theirs.id)), given.theirs.items) }
+
+priv fn open(key: str, refused: Set<str>) -> bool { !refused.contains(key) && !(key.starts_with("config/") && refused.contains("config")) }
+
+/// `full`: with what is in them.
+@derive(std.Json, std.JsonSchema)
+pub struct Call { keys: Vec<str>, full: bool }
 /// What to hand to the other computer, call by call. Deletions go in the first. It counts the first link as made only at the last one.
-pub fn handover(now: Json, theirs: Json) -> Json {
-    let (mine, other) = (now.at("items"), theirs.at("items"))
-    let new_link = !theirs.at("met").texts().contains(now.at("id").text())
-    let refused = [each.at("key").text() for each in theirs.at("skipped").items()]
-    let heavy = [key.clone() for key in wanted(mine, other, new_link) if taken(key, refused)]
-    // Items with something kept back go every time, so the report keeps naming what the other computer lacks.
-    let light = [each.0.clone() for each in mine.entries() if (item_newer(each.1, other.at(each.0)) || each.1.has("left")) && !heavy.contains(each.0) && taken(each.0, refused)]
-    let calls: Vec<Json> = []
-    if light.len() > 0 || new_link { calls.push(obj([("keys", strs(light)), ("full", b(false))])) }
-    for keys in batches(heavy, mine) { calls.push(obj([("keys", strs(keys)), ("full", b(true))])) }
-    .List(move calls)
-}
-/// One report of a round: what the other computer answered as one, and a line per thing that stayed, whichever side it stayed on.
-pub fn round_report(name: str, mine: Json, theirs: Json, received: Json, answers: Json) -> Json {
-    let sent = obj([])
-    for part in ["changed", "deleted", "kept", "skipped", "missing"] {
-        let all: Vec<Json> = []
-        let known: Vec<str> = []
-        for answer in answers.items() { for each in answer.at(part).items() {
-            if part == "missing" && known.contains(each.text()) { continue }
-            known.push(each.text())
-            all.push(each.clone())
-        } }
-        sent = sent.with(part, .List(move all))
+pub fn handover(given: Sides) -> Vec<Call> {
+    let mine = given.mine.items
+    let theirs = given.theirs.items
+    let first = !given.theirs.met.contains(given.mine.id)
+    let refused: Set<str> = Set.new()
+    for each in given.theirs.skipped { refused.insert(each.key.clone()) }
+    let heavy = [key.clone() for key in needed(mine, theirs, first) if open(key, refused)]
+    let light: Vec<str> = []
+    for (key, item) in mine.entries() {
+        // Items with something kept back go every time, so the report keeps naming what the other computer lacks.
+        let news = if theirs.get_view(key) is .Some(than) { wins(item, than) } else { true }
+        if (news || item.left is .Some(_)) && open(key, refused) && !heavy.contains(key) { light.push(key.clone()) }
     }
-    let stayed: Vec<Json> = []
-    let keys: Vec<str> = []
-    for (list, where_at) in [(mine.at("skipped"), ""), (theirs.at("skipped"), " (on $name)"), (received.at("skipped"), ""), (sent.at("skipped"), " (on $name)")] {
-        for each in list.items() {
-            let key = each.at("key").text()
-            if keys.contains(key) { continue }
-            if key.starts_with("file/") { if is_record(key[5..]) && keys.contains("skill/${key.split("/")[2]}") { continue } }
-            keys.push(key.clone())
-            stayed.push(obj([("key", s(key)), ("why", s("${each.at("why").text()}$where_at"))]))
-        }
-    }
-    obj([("received", received.clone()), ("sent", sent), ("skipped", .List(move stayed))])
+    let calls: Vec<Call> = []
+    if light.len() > 0 || first { calls.push(Call { keys: light, full: false }) }
+    for keys in batches(heavy, mine) { calls.push(Call { keys: keys.clone(), full: true }) }
+    calls
 }
 
-/// Notes what the user changed since the last look. `found` has the hash, time and size of what is here.
-pub fn record(saved: Json, found: Json, skipped: Vec<str>, empty: Vec<str>, no_config: bool, gone: bool, now: f64) -> Json {
-    let pending = saved.at("pending").texts()
+/// What is on the disk. `mtime`: when it was last changed, as the disk says.
+@derive(std.Json, std.JsonSchema)
+pub struct Found { hash: str, mtime: f64, size: u64 }
+/// `pending`: changes that were cut short. `out_of_reach`: what can't be read now, which is no deletion. `gone`: the whole folder is.
+@derive(std.Json, std.JsonSchema)
+@std.Json(rename_all: "camelCase")
+pub struct Look { id: str, items: Map<str, Item>, pending: Vec<str>, found: Map<str, Found>, out_of_reach: Vec<str>, skipped: Vec<str>, unread_config: bool, gone: bool, now: i64 }
+@derive(std.Json, std.JsonSchema)
+pub struct Record { items: Map<str, Item>, pending: Vec<str> }
+/// Notes what the user changed since the last look.
+pub fn record(given: Look) -> Record {
+    let found = given.found
+    let now = given.now
     // A change cut short that left nothing behind is forgotten: the other computer's state says again what belongs
     // here, and forgetting can't delete anything there.
-    let lost = [key.clone() for key in pending if !found.has(key) && !skipped.contains(key) && !gone]
-    pending = [key.clone() for key in pending if !lost.contains(key)]
-    let id = saved.at("id").text()
-    let items: Vec<(str, Json)> = []
-    for (key, old) in saved.at("items").entries() {
-        if lost.contains(key) { continue }
-        let dead = old.at("deleted").is_true()
+    let pending = [key.clone() for key in given.pending if found.get_view(key) is .Some(_) || given.skipped.contains(key) || given.gone]
+    let items: Map<str, Item> = Map.new()
+    for (key, old) in given.items.entries() {
         // The whole folder went, which is no deletion. Forgotten, all of it comes back, in however many calls: the first
         // one makes the folder again, and what is still to come would look deleted.
-        if gone && !dead { continue }
-        let out_of_reach = dead || found.has(key) || pending.contains(key) || skipped.contains(key) || empty.contains(key) || (no_config && key.starts_with("config/"))
-        items.push((key.clone(), if out_of_reach { old.clone() } else { obj([("hash", s("")), ("size", n(0.0)), ("deleted", b(true)), ("origin", s(id)), ("time", n(after(stamp(old), 0.0, now)))]) }))
+        if (given.pending.contains(key) && !pending.contains(key)) || (given.gone && !old.deleted) { continue }
+        let kept = old.deleted || found.get_view(key) is .Some(_) || pending.contains(key) || given.skipped.contains(key) || given.out_of_reach.contains(key) || (given.unread_config && key.starts_with("config/"))
+        items.insert(key.clone(), if kept { old.clone() } else { Item { hash: "", size: 0, time: after(Since { before: old.time, time: 0, now }), origin: given.id.clone(), deleted: true, seen: .None, left: .None } })
     }
-    let known = Json.Obj(items.clone())
     for (key, here) in found.entries() {
-        let old = known.at(key)
-        let hash = here.at("hash").text()
-        let was = if old.at("seen").is_str() { old.at("seen").text() } else { old.at("hash").text() }
-        if pending.contains(key) || (!old.is_null() && !old.at("deleted").is_true() && was == hash) { continue }
-        let made = round(here.at("mtime").num() ?? 0.0)
-        let time = if old.is_null() { if made < now { made } else { now } } else { after(stamp(old), made, now) }
-        let one = obj([("hash", s(hash)), ("size", here.at("size")), ("deleted", b(false)), ("origin", s(id)), ("time", n(time))])
-        let at = items.len()
-        for i in 0..items.len() { if items[i].0 == key { at = i } }
-        if at < items.len() { items[at] = (key.clone(), one) } else { items.push((key.clone(), one)) }
+        if pending.contains(key) { continue }
+        let made = std.f64.round(here.mtime).to_i64()
+        let time = if made < now { made } else { now }
+        if items.get_view(key) is .Some(old) {
+            if !old.deleted && (old.seen ?? old.hash) == here.hash { continue }
+            time = after(Since { before: old.time, time: made, now })
+        }
+        items.insert(key.clone(), Item { hash: here.hash.clone(), size: here.size, time, origin: given.id.clone(), deleted: false, seen: .None, left: .None })
     }
-    saved.with("items", .Obj(move items)).with("pending", strs(pending))
+    Record { items, pending }
 }

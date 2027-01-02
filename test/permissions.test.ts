@@ -35,10 +35,9 @@ const ctx = {
   session: { get: async ({ sessionID }: Json) => { const found = infos.get(sessionID); if (!found) throw new Error("no session"); return found; } },
 };
 const switches = permissions(ctx);
-const risk = (command: string) => (command.startsWith("rm -rf") ? "Deletes." : undefined);
 const ask = async (sessionID: string, action: string, resources: string[], effect = "ask", more: Json = {}) => {
   const event: Json = { sessionID, action, resources, effect, ...more };
-  await switches.evaluate(event, risk);
+  await switches.evaluate(event);
   return event;
 };
 
@@ -53,7 +52,7 @@ const unlockIt = (id: string) => { delete stored.get("permissions").sessions[id]
 
 test("with both switches off the agent's own rules decide, and a risky command says why", async () => {
   session("ses_off");
-  assert.equal((await ask("ses_off", "shell", ["rm -rf x"])).message, "Deletes.");
+  assert.equal((await ask("ses_off", "shell", ["rm -rf x"])).message, "Deletes files or folders for good.");
   assert.equal((await ask("ses_off", "shell", ["ls"])).effect, "ask");
   assert.equal((await ask("ses_off", "edit", [join(outside, "a")], "allow")).effect, "allow");
   assert.equal((await ask("ses_off", "shell", ["ls"], "allow", { metadata: { askFirst: true } })).effect, "ask");

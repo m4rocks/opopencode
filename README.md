@@ -40,7 +40,7 @@ To link both ways, each computer must be able to reach the other. Best share Ope
 
 ## Work on it
 
-What the plugin decides is written in [Blood](https://github.com/anomalyco/blood) in `core/`, and built into one WebAssembly file that is the same on every system. `src/` is TypeScript: it reads files, runs programs, talks to OpenCode, and asks the core by name through `src/core.ts`. People who install the plugin don't need Blood.
+The rules whose mistakes would cost you work or secrets are written in [Blood](https://github.com/anomalyco/blood) in `core/`: what a permission request gets, how risky a command is, what a sync may share, and what a moved session may write. They are built into one WebAssembly file that is the same on every system. Everything else is TypeScript in `src/`, which asks the rules through `src/core.ts`. People who install the plugin don't need Blood.
 
 To build it, install Blood 0.0.30 or newer and a Clang and `wasm-ld` that can build WebAssembly. On macOS, `brew install llvm@22 lld@22` is found by itself; on Linux, install `clang` and `lld`. To build without Blood, set `OPOPENCODE_WASM` to a built `core.wasm`, such as the one in `dist/` on the `release` branch from 0.2.0 on.
 
@@ -52,9 +52,9 @@ To release, set the new version in `package.json` and `package-lock.json`. The w
 
 | Path | What it holds |
 |---|---|
-| `core/logic/` | The core: limits, rules, wording, and the order of steps, by topic. `main.blood` lists everything it answers to |
-| `core/wasm/` | The WebAssembly file around the core |
-| `src/core.ts`, `src/core-names.ts` | Asks the core, and does what the core asks for. The names are written by `scripts/core.mjs` |
+| `core/logic/` | The rules, by topic, and their tests. `main.blood` lists everything they answer |
+| `core/wasm/` | The WebAssembly file around the rules |
+| `src/core.ts`, `src/core-types.ts` | Asks the rules. What each takes and answers is written by `scripts/core.mjs` |
 | `src/index.ts` | The server half: hooks, providers and the calls the window makes |
 | `src/agents.ts`, `gui/agents.js` | Antigravity and Vibe as providers, and their slash commands |
 | `src/acp.ts`, `src/cards.ts` | Antigravity and Vibe through their own ACP modes, unmodified |

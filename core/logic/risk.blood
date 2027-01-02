@@ -1,0 +1,32 @@
+/// How risky a command is that an agent wants to run.
+namespace op
+
+/// `git`, with options of its own before the command: `git -C folder push`.
+const GIT: str = r"\bgit\s+(?:-[Cc]\s+\S+\s+|-(?:[^Cc\s]\S*|[Cc]\S+)\s+)*"
+/// The rest of one command, up to an argument.
+const WITH: str = r"\b[^|;&\n]*\s"
+
+/// Not `--rm`. What is before a command is always a space here.
+const DELETES: regex.Matcher = re(r"(?i)[^\w-]rm\s(?:[^|;&\n]*\s)?-(?:\w*[rf]\w*|-recursive|-force)(?![\w-])|\bfind\b[^|;&\n]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|Remove-Item\b.*-Recurse|\brd\s+/s|\brmdir\s+/s")
+const OVERWRITES: regex.Matcher = re("(?i)${GIT}push$WITH(?:--force|--mirror\\b|-\\w*f\\w*(?![\\w-])|\\+\\S)")
+const UNPUBLISHES: regex.Matcher = re("(?i)${GIT}push$WITH(?:--delete\\b|-d\\b|:\\S)")
+const DISCARDS: regex.Matcher = re("(?i)$GIT(?:reset$WITH--hard|clean$WITH-(?:\\w*f|-force)|checkout$WITH(?:--\\s|\\.(?!\\S))|(?:checkout|switch)$WITH(?:-f\\b|--force\\b|--discard-changes\\b)|restore\\s|stash\\s+(?:drop|clear)\\b)")
+/// Not `-d`, which git refuses for work that is nowhere else.
+const DROPS_BRANCH: regex.Matcher = re("${GIT}branch$WITH-(?:\\w*D|-delete\\s+--force|-force\\s+--delete)\\b")
+const PIPES: regex.Matcher = re(r"(?i)\b(?:curl|wget|iwr|irm)\b.*\|\s*(?:ba|z)?sh\b|\biex\b")
+const PUBLISHES: regex.Matcher = re(r"(?i)\b(?:npm|pnpm|yarn|cargo)\s+publish\b")
+const DROPS: regex.Matcher = re(r"(?i)\bdrop\s+(?:table|database)\b")
+
+/// What is dangerous about a command, or nothing.
+pub fn risk_of(given: str) -> Option<str> {
+    let command = spaced(" $given")
+    if has(DELETES, command) { .Some("Deletes files or folders for good.") }
+    else if has(OVERWRITES, command) { .Some("Overwrites history on the remote.") }
+    else if has(UNPUBLISHES, command) { .Some("Deletes a branch or tag on the remote.") }
+    else if has(DISCARDS, command) { .Some("Throws away uncommitted changes.") }
+    else if has(DROPS_BRANCH, command) { .Some("Deletes a branch, also one that isn't merged.") }
+    else if has(PIPES, command) { .Some("Runs a script straight from the internet.") }
+    else if has(PUBLISHES, command) { .Some("Publishes a package for everyone.") }
+    else if has(DROPS, command) { .Some("Deletes a database or table.") }
+    else { .None }
+}
