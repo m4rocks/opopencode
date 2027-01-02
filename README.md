@@ -16,11 +16,12 @@ OpenCode updates it by itself when there is a new release. `opencode plugin remo
 
 ## What you get
 
-- **Plan limits** at the foot of the sidebar, also those of a linked computer while one of its sessions is open, for Claude, OpenAI, OpenCode Go, Antigravity and Mistral Vibe. Choose which ones to show in Settings, **Preferences**.
+- **Plan limits** at the foot of the sidebar, also those of a linked computer while one of its sessions is open, for Claude, OpenAI, OpenCode Go, Antigravity and Mistral Vibe. Choose which ones to show in Settings, **OPopencode**.
 - **On your phone**, whose app shows no plugin windows: type `/limits`, `/permissions` or `/move` in a session. They answer with a form and use no model.
 - **GitHub** issues and pull requests in a pane: type `/github`. It needs the [GitHub CLI](https://cli.github.com), signed in.
 - **Antigravity and Mistral Vibe** as providers, through their own CLIs, which you install and sign in to yourself. Connect them in Settings, **Providers** (under "View all providers") or with `/connect`.
 - **Permissions** behind the shield beside the model, for each session: **Auto-accept permissions** and **Only write in this project**.
+- **OPopencode** in Settings: configure default permissions for new sessions, choose which plan limits show in the sidebar, whether to wait or stop at a limit, toggle usage-limit agent nudges and prompt-cache notices, and hide or delete projects from the new-session picker. Projects whose folder no longer exists are hidden automatically and return if the folder comes back; files on disk are never touched. `/projects` opens the page.
 - **Linked computers** in Settings, **Server**: the same open sessions, skills and settings on each, and sessions that move between them. Closing a session on one closes it on all.
 
 To link both ways, each computer must be able to reach the other. Run `opencode service set hostname 0.0.0.0` on both, or share OpenCode's port on your tailnet alone with `tailscale serve`.
@@ -33,7 +34,7 @@ To link both ways, each computer must be able to reach the other. Run `opencode 
 "plugins": [{ "package": "github:m4rocks/opopencode#release", "options": { "onLimit": "wait" } }]
 ```
 
-`onLimit` is `wait` (the default: go on when the usage limit resets) or `stop`.
+`onLimit` is `wait` (the default: go on when the usage limit resets) or `stop`. You can also change it, and the other OPopencode options, in Settings, **OPopencode**.
 
 ## Work on it
 
@@ -50,6 +51,8 @@ To release, set the new version in `package.json`, `package-lock.json` and `gui/
 | `src/acp.ts`, `src/cards.ts` | Antigravity and Vibe through their own ACP modes, unmodified |
 | `src/tools.ts` | Tools the agents get |
 | `src/more-tools.ts` | The `close_session` tool agents get |
+| `src/projects.ts` | Project listing, hiding, deletion, and auto-hiding projects whose folder is gone |
+| `src/settings.ts`, `gui/settings.js` | The OPopencode page in Settings (new-session defaults, usage limits, and projects) and its saved options |
 | `src/limits.ts`, `github.ts`, `computers.ts` | Plan limits, GitHub and linked computers (`gui/app.js` adds their sessions to the sidebar) |
 | `src/permissions.ts`, `src/write-block*.ts`, `gui/permissions.js` | The two switches of the shield, and what holds a session's writes to its project |
 | `src/open.ts`, `gui/tabs.js` | Keeps the same sessions open on linked computers |

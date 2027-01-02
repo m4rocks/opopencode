@@ -12,7 +12,9 @@ import { OpenSessions, servesWindows } from "./open.ts";
 import { closeSessionTool } from "./more-tools.ts";
 import { moveMethods, Moves, moveTools, ownServer } from "./move.ts";
 import { onChange, permissions } from "./permissions.ts";
+import { databasePath, Projects } from "./projects.ts";
 import { savedAccept, savedTabs } from "./snoozed.ts";
+import { Settings } from "./settings.ts";
 import { installWindow } from "./window.ts";
 import { Skills, skillTool } from "./skills.ts";
 import { wrap } from "./write-block.ts";
@@ -55,6 +57,8 @@ const methods = [
   "scheme.get", "scheme.set", "scheme.sync",
   "secrets.waiting", "secrets.answer", "permissions.get", "permissions.set", "permissions.native",
   "sessions.open", "sessions.close", "sessions.snoozed", "window.install",
+  "projects.list", "projects.archive", "projects.remove",
+  "settings.get", "settings.set",
   "move.send", "move.places", "move.look", "move.receive", "move.finish", "move.discard", "move.holds",
   ...UPDATE_METHODS, ...SKILLS.map((name) => `skills.${name}`),
 ];
@@ -92,7 +96,17 @@ export default {
       const { program, env } = wrap(spec, process.platform === "win32" ? process.env.COMSPEC || "C:\\Windows\\System32\\cmd.exe" : "/bin/sh");
       return { shell: program, env };
     };
-    const moves = new Moves({ computers, store: ctx.storage, own: ownServer(), choice: async (sessionID) => { const { auto, lock } = await switches.get({ sessionID }); return { auto, lock }; }, choose: (sessionID, choice) => switches.set({ sessionID, ...choice }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {}) });
+    const api = ownServer();
+    const settings = new Settings(ctx.storage, ctx.options ?? {});
+    const moves = new Moves({ computers, store: ctx.storage, own: api, choice: async (sessionID) => { const { auto, lock } = await switches.get({ sessionID }); return { auto, lock }; }, choose: (sessionID, choice) => switches.set({ sessionID, ...choice }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {}) });
+    const projects = new Projects({
+      own: api, store: ctx.storage, dbPath: () => databasePath(process.env, ctx.app?.channel ?? "prod"),
+      autoHide: async () => (await settings.read()).autoHideMissing,
+    });
+    const syncProjects = () => { if (ctx.app) void projects.syncMissing().catch(() => {}); };
+    const syncTimer = ctx.app ? setInterval(syncProjects, 60_000) : null;
+    syncTimer?.unref?.();
+    syncProjects();
     const tools = [...baseTools(ctx, computers, limits, held), closeSessionTool(ctx, computers), ...moveTools(ctx, moves), ...lspTools(ctx)];
     await addTools(ctx, tools);
     await addTodo(ctx);
@@ -104,6 +118,7 @@ export default {
     await ctx.session.hook("experimental.step", async (event: Json) => {
       if (!event.first) return;
       void limits().catch(() => {});
+      if (!(await settings.read()).limitNudge) return;
       const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => null);
       const provider = session?.model?.providerID ?? session?.data?.model?.providerID;
       const model = session?.model?.id ?? session?.data?.model?.id;
@@ -119,7 +134,7 @@ export default {
       if (typeof body === "string") {
         try { await rememberClaude(JSON.parse(body)); } catch {}
       }
-      if ((ctx.options?.onLimit ?? "wait") !== "wait" || !isLimitError(event.error.message)) return;
+      if ((await settings.read()).onLimit !== "wait" || !isLimitError(event.error.message)) return;
       const now = Date.now();
       let reset = resetOf(limitsOf(event.model.providerID, await limits(true)), now, event.model.id);
       if (reset === null && event.model.providerID === "claude-agent" && typeof event.error.retryAfterMs === "number") reset = now + event.error.retryAfterMs;
@@ -223,6 +238,15 @@ export default {
       "sessions.open": ({ ids, opened }) => open.add(Array.isArray(ids) ? ids : [], Array.isArray(opened) ? opened : []),
       "sessions.close": ({ id }) => open.remove(id),
       "sessions.snoozed": ({ dir }) => savedTabs(String(dir)),
+      "projects.list": async () => { await projects.syncMissing().catch(() => {}); return projects.list(); },
+      "projects.archive": ({ id, archived }) => projects.archive(id, archived !== false),
+      "projects.remove": ({ id, onlyEmpty }) => projects.remove(id, { onlyEmpty: onlyEmpty === true }),
+      "settings.get": () => settings.read(),
+      "settings.set": async (input) => {
+        const next = await settings.set(input ?? {});
+        if (input && typeof input === "object" && "autoHideMissing" in input) await projects.syncMissing().catch(() => {});
+        return next;
+      },
       // scripts/dev.mjs hands the window its half itself.
       "window.install": async ({ dir }) => process.env.OPOPENCODE_DEV ? null : installWindow(String(dir)),
       ...moveMethods(moves),
@@ -255,8 +279,9 @@ export default {
 
     let live = true;
     void (async () => {
-      for await (const event of ctx.event.subscribe({ types: ["form.replied", "form.cancelled", "session.deleted", "session.archived", "session.inbox.enqueued", "session.execution.interrupted", "session.step.ended", "session.step.failed"] })) {
+      for await (const event of ctx.event.subscribe({ types: ["form.replied", "form.cancelled", "session.deleted", "session.archived", "session.inbox.enqueued", "session.execution.interrupted", "session.step.ended", "session.step.failed", "project.updated"] })) {
         if (!live) return;
+        if (event.type === "project.updated") { syncProjects(); continue; }
         if (event.type === "session.step.ended") {
           const info = claudeRateLimitOf(event.data?.native);
           if (info !== undefined) await rememberClaude(info).catch(() => {});
@@ -297,7 +322,7 @@ export default {
         } else { endChat(event.data?.sessionID); await switches.forget(event.data?.sessionID).catch(() => {}); }
       }
     })().catch(() => {});
-    return () => { stopSync(); void stopLsp(cwd); live = false; stopRelock(); announcers.delete(announce); agents.stop(); };
+    return () => { if (syncTimer) clearInterval(syncTimer); stopSync(); void stopLsp(cwd); live = false; stopRelock(); announcers.delete(announce); agents.stop(); };
   },
 };
 

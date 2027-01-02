@@ -575,7 +575,7 @@ async function findServer(): Promise<Computer> {
   const host = option("--hostname") ?? "127.0.0.1";
   if (password && option("--port")) maybe.push({ name: "OpenCode", url: reach(`http://${host.includes(":") ? `[${host}]` : host}:${option("--port")}`), token: password });
   for (const each of maybe) if ((await ask(each, "GET", "/api/info", undefined, 5_000).catch(() => null))?.pid === process.pid) return each;
-  throw new Error("OPopencode can't reach OpenCode's server on this computer, which moving a session needs. Run it as `opencode service` or with a port and a password");
+  throw new Error("OPopencode can't reach OpenCode's server on this computer. Run it as `opencode service` or with a port and a password");
 }
 
 const moving: { sessions: Set<string>; notes: Promise<unknown>; receiving: Promise<unknown> } = ((globalThis as Json).__opopencode_moving ??= { sessions: new Set(), notes: Promise.resolve(), receiving: Promise.resolve() });

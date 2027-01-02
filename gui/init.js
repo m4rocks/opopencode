@@ -143,6 +143,7 @@ module.exports = plugin.defineWindow((ctx) => {
 	part(require("./sessions.js"));
 	part(require("./limits.js"));
 	part(require("./agents.js"));
+	part(require("./settings.js"));
 	const { sessionOf } = shared;
 	const { appearance, remember, syncAppearance, describe } = appearancePage({ Store: ctx.services.Store, Theme, home, call, changed });
 

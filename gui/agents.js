@@ -5,7 +5,7 @@
  * @param {any} shared What init.js shares with its parts.
  */
 function setup(ctx, shared) {
-	const { ui, attempt, task, changed, state, shown, call, callHome, here, home, events, groupOf, Server, Sessions, Composer, Models, Tabs } = shared;
+	const { ui, attempt, task, changed, call, here, home, events, Server, Sessions, Composer, Models, Tabs } = shared;
 
 	// --- Slash commands --------------------------------------------------------------------------------------------
 
@@ -81,30 +81,6 @@ function setup(ctx, shared) {
 	const keepOne = () => { task.spawn(() => (tidying = tidying.then(tidy).catch(() => {}))); };
 	events("credential.").Connect(keepOne);
 	keepOne();
-
-	// --- Settings › Preferences ----------------------------------------------------------------------------------
-
-	const PLANS = { claude: "Claude", codex: "OpenAI", antigravity: "Antigravity", vibe: "Mistral Vibe", go: "OpenCode Go" };
-	ctx.AddSettingsPage({
-		id: "usage", title: "Usage limits", page: "general",
-		entries: Object.entries(PLANS).map(([id, name]) => ({ id: `usage-${id}`, title: `${name} usage in the sidebar`, keywords: "usage limits quota plan model group hide" })),
-		render: (view) => {
-			const plans = (state.limits || []).filter((plan) => plan.windows.length > 0);
-			if (plans.length === 0) return null;
-			return ui.settingsList({ title: "Usage limits" }, plans.map((plan) => {
-				const groups = [...new Set(plan.windows.map(groupOf))].filter(Boolean);
-				return ui.settingsRow({
-					key: plan.id, id: `usage-${plan.id}`, title: plan.name,
-					description: groups.length > 1 ? "Which model group its line in the sidebar follows" : "Its line in the sidebar",
-				}, ui.row({ justify: "end" }, [ui.select({
-					label: `${plan.name} in the sidebar`,
-					value: shown.Get()[plan.id] || "all",
-					options: [{ value: "all", label: groups.length > 1 ? "Fullest group" : "Shown" }].concat(groups.length > 1 ? groups.map((group) => ({ value: group, label: group })) : [], [{ value: "off", label: "Hidden" }]),
-					onChange: view.Handler((event) => { shown.Set(Object.assign({}, shown.Get(), { [plan.id]: event.value === "all" ? "" : event.value })); changed.Fire(); }),
-				})]));
-			}));
-		},
-	});
 }
 
 module.exports = { setup };
