@@ -364,10 +364,3 @@ export function repoOf(url: string): { host: string; owner: string; name: string
   if (!parsed.host || !owner || !name) throw new Error(`Not a GitHub address: ${url}`);
   return { host: parsed.host, owner, name };
 }
-
-export const list = (cwd: string, kind: Kind, search: string, state?: State, limit?: number) => github(cwd).list(kind, search, state, limit);
-export const item = (cwd: string, kind: Kind, number: number) => github(cwd).item(kind, number);
-export const choices = (cwd: string, kind: Kind) => github(cwd).choices(kind);
-export const diff = (cwd: string, number: number) => github(cwd).diff(number);
-export const comment = (cwd: string, kind: Kind, number: number, body: string) => github(cwd).comment(kind, number, body);
-export const act = (cwd: string, kind: Kind, number: number, what: Act) => github(cwd).act(kind, number, what);

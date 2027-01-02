@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { Agent, initialize } from "./acp-client.ts";
 import type { Store } from "./computers.ts";
 import { must, run } from "./run.ts";
+import { plain, queue, said } from "./shared.ts";
 
 export interface Window { label: string; used: number; resetsAt: number | null; minutes: number | null; ahead: number | null }
 export interface Limits { id: string; name: string; windows: Window[]; error?: string }
@@ -68,27 +69,26 @@ export interface ClaudeUsage { readings: ClaudeReading[]; available: boolean }
 interface StoredClaudeWindow { used: number; resetsAt: number | null }
 interface ClaudeState { at: number; windows: Record<string, StoredClaudeWindow>; store?: Store; loading?: Promise<void> }
 
-const isObject = (value: unknown): value is Record<string, any> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** The finish metadata OpenCode keeps on a Claude Agent step: core stores it under the provider's key. */
 export function claudeRateLimitOf(native: unknown): unknown {
-  if (!isObject(native)) return undefined;
+  if (!plain(native)) return undefined;
   if (native.rateLimit !== undefined) return native.rateLimit;
   const provider = native["claude-agent"];
-  return isObject(provider) ? provider.rateLimit : undefined;
+  return plain(provider) ? provider.rateLimit : undefined;
 }
 
 /** Read the windows in a Claude Code rate_limit_event or refused rate_limit_info. */
 export function claudeReadings(info: unknown): ClaudeReading[] {
-  if (!isObject(info)) return [];
+  if (!plain(info)) return [];
   const type = typeof info.rateLimitType === "string" ? info.rateLimitType : undefined;
   const rejected = info.status === "rejected";
   const percent = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value * 100, 0), 100) : null);
   const top = (): number | null => (rejected && type !== undefined ? 100 : percent(info.utilization));
   const found = new Map<string, ClaudeReading>();
-  if (isObject(info.unifiedWindows)) {
+  if (plain(info.unifiedWindows)) {
     for (const [id, value] of Object.entries(info.unifiedWindows)) {
-      if (!(id in CLAUDE_WINDOWS) || !isObject(value)) continue;
+      if (!(id in CLAUDE_WINDOWS) || !plain(value)) continue;
       const same = id === type;
       const used = same && rejected ? 100 : (percent(value.utilization) ?? (same ? top() : null));
       if (used === null) continue;
@@ -104,11 +104,11 @@ export function claudeReadings(info: unknown): ClaudeReading[] {
 
 /** Read the plan rate-limit rows of Claude Code's get_usage control response (utilization is 0-100). */
 export function claudeUsageAnswer(response: unknown): ClaudeUsage {
-  if (!isObject(response) || !isObject(response.rate_limits)) return { readings: [], available: false };
+  if (!plain(response) || !plain(response.rate_limits)) return { readings: [], available: false };
   const readings: ClaudeReading[] = [];
   for (const id of CLAUDE_ORDER) {
     const bucket = response.rate_limits[id];
-    if (!isObject(bucket)) continue;
+    if (!plain(bucket)) continue;
     const value = typeof bucket.utilization_precise === "number" && Number.isFinite(bucket.utilization_precise) ? bucket.utilization_precise : bucket.utilization;
     if (typeof value !== "number" || !Number.isFinite(value)) continue;
     readings.push({ id, used: Math.min(Math.max(value, 0), 100), resetsAt: time(bucket.resets_at) });
@@ -117,7 +117,7 @@ export function claudeUsageAnswer(response: unknown): ClaudeUsage {
 }
 
 const claudeState = (): ClaudeState => ((globalThis as any).__opopencode_claude_limits ??= { at: 0, windows: {} });
-const claudeWrite: { last: Promise<unknown> } = ((globalThis as any).__opopencode_claude_write ??= { last: Promise.resolve() });
+const claudeWrite = queue("limits.claude");
 
 /** Clears the in-memory reading; the next restore reads what storage kept. Used by tests. */
 export function resetClaude(): void {
@@ -129,10 +129,10 @@ export function resetClaude(): void {
 }
 
 function storedClaude(value: unknown): { at: number; windows: Record<string, StoredClaudeWindow> } | null {
-  if (!isObject(value) || !isObject(value.windows)) return null;
+  if (!plain(value) || !plain(value.windows)) return null;
   const windows: Record<string, StoredClaudeWindow> = {};
   for (const [id, saved] of Object.entries(value.windows)) {
-    if (!(id in CLAUDE_WINDOWS) || !isObject(saved) || typeof saved.used !== "number" || !Number.isFinite(saved.used)) continue;
+    if (!(id in CLAUDE_WINDOWS) || !plain(saved) || typeof saved.used !== "number" || !Number.isFinite(saved.used)) continue;
     if (saved.resetsAt !== null && typeof saved.resetsAt !== "number") continue;
     windows[id] = { used: Math.min(Math.max(saved.used, 0), 100), resetsAt: saved.resetsAt };
   }
@@ -153,9 +153,7 @@ function persistClaude(): Promise<void> {
   const store = state.store;
   if (store === undefined) return Promise.resolve();
   const saved = { at: state.at, windows: Object.fromEntries(Object.entries(state.windows).map(([id, each]) => [id, { ...each }])) };
-  const next = claudeWrite.last.catch(() => {}).then(() => store.set(CLAUDE_KEY, saved));
-  claudeWrite.last = next;
-  return next.then(() => {});
+  return claudeWrite(() => store.set(CLAUDE_KEY, saved));
 }
 
 export function claudeWindows(now = Date.now()): Window[] {
@@ -172,7 +170,10 @@ export function claudeWindows(now = Date.now()): Window[] {
 function publishClaude(now: number): void {
   const windows = claudeWindows(now);
   const entry = shared.get("claude");
-  if (entry !== undefined) entry.last = windows.length === 0 ? undefined : { id: "claude", name: "Claude", windows };
+  if (entry === undefined) return;
+  entry.last = windows.length === 0 ? undefined : { id: "claude", name: "Claude", windows };
+  // The sidebar reads this one, and has to say what the agent is told.
+  if (entry.last !== undefined && !entry.pending) entry.value = Promise.resolve(entry.last);
 }
 
 async function applyClaude(readings: ClaudeReading[], now: number): Promise<boolean> {
@@ -183,10 +184,10 @@ async function applyClaude(readings: ClaudeReading[], now: number): Promise<bool
     if (reading.resetsAt !== null && reading.resetsAt <= now) continue;
     const existing = state.windows[reading.id];
     let used = Math.min(Math.max(reading.used, 0), 100);
-    // The same window's usage only grows; a refused or fuller reading must not fall back to an earlier/lower one.
-    if (existing !== undefined && reading.resetsAt !== null && existing.resetsAt === reading.resetsAt && existing.used > used) used = existing.used;
     let resetsAt = reading.resetsAt;
     if (resetsAt === null && existing !== undefined && existing.resetsAt !== null && existing.resetsAt > now) resetsAt = existing.resetsAt;
+    // The same window's usage only grows; a refused or fuller reading must not fall back to an earlier/lower one.
+    if (existing !== undefined && resetsAt !== null && existing.resetsAt === resetsAt && existing.used > used) used = existing.used;
     if (existing === undefined || existing.used !== used || existing.resetsAt !== resetsAt) {
       state.windows[reading.id] = { used, resetsAt };
       changed = true;
@@ -228,19 +229,19 @@ export async function rememberClaude(info: unknown, now = Date.now()): Promise<b
 
 /** Environment the Claude Agent provider would give Claude Code for this connection. */
 export function claudeEnv(provider: unknown): NodeJS.ProcessEnv | undefined {
-  if (!isObject(provider)) return undefined;
-  const settings = isObject(provider.settings) ? provider.settings : {};
+  if (!plain(provider)) return undefined;
+  const settings = plain(provider.settings) ? provider.settings : {};
   const env: NodeJS.ProcessEnv = {};
   if (typeof settings.baseURL === "string") env.ANTHROPIC_BASE_URL = settings.baseURL;
   if (typeof settings.apiKey === "string") env.ANTHROPIC_API_KEY = settings.apiKey;
   if (typeof settings.authToken === "string") env.ANTHROPIC_AUTH_TOKEN = settings.authToken;
   const dirs = (Array.isArray(settings.configDir) ? settings.configDir : [settings.configDir]).filter((each: unknown): each is string => typeof each === "string");
   if (dirs.length > 0) env.CLAUDE_CONFIG_DIR = resolve(dirs[0]!.replace(/^~\//, `${homedir()}/`));
-  if (isObject(provider.headers)) {
+  if (plain(provider.headers)) {
     const headers = Object.entries(provider.headers).filter(([, value]) => typeof value === "string").map(([name, value]) => `${name}: ${value}`);
     if (headers.length > 0) env.ANTHROPIC_CUSTOM_HEADERS = headers.join("\n");
   }
-  if (isObject(provider.body) && Object.keys(provider.body).length > 0) env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify(provider.body);
+  if (plain(provider.body) && Object.keys(provider.body).length > 0) env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify(provider.body);
   return Object.keys(env).length > 0 ? env : undefined;
 }
 
@@ -378,6 +379,7 @@ export const READERS: [string, string, Reader][] = [
 ];
 
 const FRESH = 5 * 60_000;
+const AGAIN = 60_000;
 // OpenCode loads the plugin once per project folder; the limits belong to the account, so they share one reading.
 interface Reading { at: number; value: Promise<Limits>; last?: Limits; /** Still being read. */ pending?: boolean }
 const shared: Map<string, Reading> = ((globalThis as any).__opopencode_limits2 ??= new Map());
@@ -392,11 +394,13 @@ export function limits(providerIDs: string[], refresh = false, readers = READERS
     const value = read(refresh, env).then(
       (windows): Limits => (entry.last = windows.length === 0 ? { id, name, windows, error: "No plan limits on this account" } : { id, name, windows }),
       (error): Limits => {
-        const failed = { id, name, windows: [], error: error instanceof Error ? error.message : String(error) };
+        const failed = { id, name, windows: [], error: said(error) };
         // What was known holds until it resets: a chat that waits for that must not lose it to one bad answer.
         const kept = entry.last?.windows.filter((window) => window.resetsAt !== null && window.resetsAt > Date.now()) ?? [];
+        // Asked again sooner than after a good answer.
+        entry.at = Date.now() - FRESH + AGAIN;
         entry.last = kept.length > 0 ? { id, name, windows: kept } : failed;
-        return failed;
+        return { ...failed, windows: kept };
       },
     ).finally(() => { entry.pending = false; });
     const entry: Reading = { at: Date.now(), value, pending: true, ...(known?.last ? { last: known.last } : {}) };

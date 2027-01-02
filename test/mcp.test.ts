@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 
 import { AGY, endChat, type Host, interrupt, KINDS, languageModel, left, offerCode } from "../src/acp.ts";
+import { Agent } from "../src/acp-client.ts";
 import { Computers } from "../src/computers.ts";
 import { AGENT } from "./fake-agent.ts";
 import { type Offered, ownCall, problemWith, ToolServer } from "../src/mcp.ts";
@@ -344,4 +345,33 @@ test("a refused script runs nothing, and a stop while OpenCode runs one ends the
     // What the stopped turn still says must not reach the next one.
     assert.deepEqual([(await say("next")).said, (await say(script1)).said], ["next", "fine"]);
   }
+});
+
+test("a request that was stopped before it began starts nothing, and a deleted chat's answer ends", async (t) => {
+  const host = lend([]);
+  let started = 0;
+  const load = host.load;
+  host.load = async (key) => { started++; return load(key); };
+  const ask = (sessionID: string, text: string, abortSignal?: AbortSignal) => languageModel(AGY, "default", host).doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text }] }], headers: { "x-opopencode-session": sessionID, "x-opopencode-kind": "primary" }, abortSignal });
+  t.after(() => { endChat("ses_stopped"); endChat("ses_gone"); });
+  await ask("ses_stopped", "x", AbortSignal.abort());
+  assert.equal(started, 0);
+  let begun = () => {};
+  const began = new Promise<void>((resolve) => { begun = resolve; });
+  host.tools = () => [tool("wait", async () => { begun(); await new Promise(() => {}); return { content: "" }; }, { reads: true })];
+  const answer = ask("ses_gone", '{"call":"wait"}');
+  await began;
+  endChat("ses_gone");
+  await Promise.race([answer, new Promise((_, reject) => setTimeout(() => reject(new Error("still waiting")), 3_000).unref())]);
+});
+
+test("stopping an agent ends what it started too", { skip: process.platform === "win32" }, async () => {
+  const marker = join(folder, "child");
+  const agent = new Agent("/bin/sh", ["-c", `sleep 60 & echo $! > '${marker}'; wait`]);
+  while (!existsSync(marker) || readFileSync(marker, "utf8") === "") await new Promise((resolve) => setTimeout(resolve, 20));
+  const pid = Number(readFileSync(marker, "utf8"));
+  agent.stop();
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  for (let tries = 0; alive() && tries < 100; tries++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(alive(), false);
 });

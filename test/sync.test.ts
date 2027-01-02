@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
@@ -603,4 +603,55 @@ test("the shell stays each computer's own, also where it isn't set", async () =>
   const item = { hash: "h", time: Date.now() + 60_000, origin: "z", deleted: false, size: 1 };
   assert.match((await b.sync.apply({ id: "z", met: [], items: { "config/shell": item } }, { "config/shell": "powershell" })).skipped[0]!.why, /its own/);
   assert.deepEqual(await b.settings(), {});
+});
+
+test("a setting that changes while it is fetched isn't taken for the one the state named", async () => {
+  const [a, b] = await pair();
+  await b.put("opencode.json", json({ model: "p/original" }));
+  const content = b.sync.content.bind(b.sync);
+  b.sync.content = async (keys) => {
+    b.sync.content = content;
+    await b.put("opencode.json", json({ model: "p/passing" }));
+    const found = await content(keys);
+    await b.put("opencode.json", json({ model: "p/original" }));
+    return found;
+  };
+  for (let round = 0; round < 3; round++) await a.run();
+  assert.equal((await a.settings()).model, "p/original");
+  assert.equal((await b.settings("opencode.json")).model, "p/original");
+});
+
+test("a backup that fails leaves later edits visible, and a file made meanwhile stays", async () => {
+  const [a, b] = await pair();
+  await a.put("AGENTS.md", "first");
+  await a.run();
+  await b.put("AGENTS.md", "second");
+  await writeFile(join(a.data, "backups"), "in the way");
+  assert.equal((await a.run()).received.skipped.length, 1);
+  assert.deepEqual((await a.saved()).pending, []);
+  await rm(join(a.data, "backups"));
+  await a.put("AGENTS.md", "edited since");
+  await a.run();
+  assert.deepEqual([await a.text("AGENTS.md"), await b.text("AGENTS.md")], ["edited since", "edited since"]);
+
+  const [c, d] = await pair();
+  await d.put("AGENTS.md", "theirs");
+  const write = (c.sync as any).writeFiles.bind(c.sync);
+  (c.sync as any).writeFiles = async (...given: unknown[]) => { (c.sync as any).writeFiles = write; await c.put("AGENTS.md", "made just now"); return write(...given); };
+  assert.deepEqual((await c.run()).received.changed, []);
+  assert.equal(await c.text("AGENTS.md"), "made just now");
+  assert.deepEqual((await c.saved()).pending, []);
+});
+
+test("a round with nothing new writes nothing, and two OpenCodes that start at once agree on one id", async () => {
+  const [a, b] = await pair();
+  await a.put("skills/one/SKILL.md", "one");
+  await a.run(); await a.run();
+  const file = join(a.data, "sync.json"), before = await stat(file);
+  await a.run();
+  assert.equal((await stat(file)).ino, before.ino);
+  // The queue is shared in one process, so this goes past it, as another process would.
+  const data = join(root, "twins");
+  const ids = await Promise.all([1, 2, 3].map(() => (new Sync(b.config, data) as any).load().then((saved: { id: string }) => saved.id)));
+  assert.equal(new Set(ids).size, 1);
 });

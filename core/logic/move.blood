@@ -30,18 +30,10 @@ pub fn refused_path(changes: Vec<Change>) -> Option<str> {
 /// A session and the ids of its messages.
 @derive(std.Json, std.JsonSchema)
 pub struct Talk { id: str, messages: Vec<str> }
-/// `renamed`: the other computer gave the session a new id.
 @derive(std.Json, std.JsonSchema)
-pub struct Moved { here: Vec<Talk>, there: Vec<Talk>, renamed: bool }
+pub struct Moved { here: Vec<Talk>, there: Vec<Talk> }
 /// Whether the other computer holds every message of a session and its subagents, so that the original may go.
 pub fn all_arrived(given: Moved) -> bool {
-    if given.renamed {
-        // Under a new id its messages have new ids too, so they are counted.
-        let missing: i64 = 0
-        for each in given.here { missing += each.messages.len().to_i64() }
-        for each in given.there { missing -= each.messages.len().to_i64() }
-        return given.there.len() >= given.here.len() && missing <= 0
-    }
     let held: Map<str, Set<str>> = Map.new()
     for each in given.there {
         let ids: Set<str> = Set.new()

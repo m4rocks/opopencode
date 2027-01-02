@@ -74,7 +74,7 @@ export function baseTools(ctx: Json, computers: Computers, limits: () => Promise
       description: "How much of each of the user's plans is used, whether spending is ahead of pace, and when each limit resets.",
       input: object({}),
       async execute() {
-        return { content: (await limits()).map((each) => `${each.name}: ${each.error ?? each.windows.map((window) => inWords(window)).join("; ")}`).join("\n") };
+        return { content: (await limits()).map((each) => `${each.name}: ${[...each.windows.map((window) => inWords(window)), ...(each.error === undefined ? [] : [each.error])].join("; ")}`).join("\n") };
       },
     },
     {

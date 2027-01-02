@@ -66,8 +66,7 @@ async function fakeGit(initial: Json = {}) {
     if (key === "status --porcelain") return { code: 0, stdout: s.status === "" ? "" : `${s.status}\n`, stderr: "" };
     if (key === "rev-parse --abbrev-ref --symbolic-full-name @{u}") return s.upstream === "" ? { code: 128, stdout: "", stderr: "fatal: no upstream configured" } : { code: 0, stdout: `${s.upstream}\n`, stderr: "" };
     if (key === "fetch --quiet") return s.fetchFail ? { code: 128, stdout: "", stderr: "fatal: unable to access remote" } : { code: 0, stdout: "", stderr: "" };
-    if (key === "rev-list --count HEAD..@{u}") return { code: 0, stdout: `${s.behind}\n`, stderr: "" };
-    if (key === "rev-list --count @{u}..HEAD") return { code: 0, stdout: `${s.ahead}\n`, stderr: "" };
+    if (key === "rev-list --left-right --count @{u}...HEAD") return s.broken ? { code: 128, stdout: "", stderr: "fatal: bad object" } : { code: 0, stdout: `${s.behind}\t${s.ahead}\n`, stderr: "" };
     if (key === "pull --ff-only") {
       if (s.pullFail) return { code: 128, stdout: "", stderr: "fatal: Not possible to fast-forward, aborting." };
       s.behind = 0;
@@ -262,6 +261,10 @@ test("updates OpenCode through the fake updater, then polls the version after th
   const [row] = await handlers["updates.list"]({ refresh: true });
   assert.equal(row.opencode.version, "2.7.1");
   assert.equal(row.opencode.available, false);
+  // Until this process ends no second update starts.
+  await remote.handlers["updates.opencode"]({});
+  assert.equal(remote.upgrades, 1);
+  (globalThis as any).__opopencode_updates.remotes.clear();
   // The updater's skipped case keeps the same version but a new process.
   upgradeDone = { code: 0, output: "OpenCode upgrade skipped: 2.7.1 is already installed" };
   await handlers["updates.start"]({ name: "mac", choice: "opencode", confirmed: true });
@@ -460,4 +463,14 @@ test("a copy OpenCode installed itself is updated by OpenCode, and a folder insi
   source = { type: "directory" };
   assert.equal((await handlers["updates.state"]!({ refresh: true })).plugin.git.state, "not-git");
   assert.equal((await handlers["updates.plugin"]!({})).updated, false);
+});
+
+test("a check that fails is no good news", async () => {
+  for (const [given, why] of [[{ broken: true }, /compare/], [{ fetchFail: true }, /git remote/]] as const) {
+    const remote = await fakeComputer(`failing${why.source.length}`, { git: (await fakeGit(given)).git });
+    assert.equal((await remote.handlers["updates.state"]({ refresh: true })).plugin.git.state, "error");
+    const pulled = await remote.handlers["updates.plugin"]({});
+    assert.equal(pulled.ok, false);
+    assert.match(pulled.text, why);
+  }
 });

@@ -169,3 +169,20 @@ test("an edit says at once which errors are its own, and never waits long or fai
   assert.match(await edit("export const a: number = '';\n\n"), /some maybe older than this edit:\n- a\.ts:1:14/);
   assert.equal(await edit("export const a: number = '';\n"), "Edited");
 });
+
+test("files opened together are each looked at once, and an edit is still seen", async () => {
+  const server = await serverFor("a", language, start());
+  const files = Array.from({ length: 20 }, (_, at) => join(root, `many${at}.ts`));
+  for (const file of files) writeFileSync(file, "1");
+  const update = (server as any).update.bind(server);
+  let looks = 0;
+  (server as any).update = (...given: unknown[]) => { looks++; return update(...given); };
+  await Promise.all(files.map((file) => server.open(file)));
+  looks = 0;
+  await Promise.all(files.map((file) => server.open(file)));
+  assert.ok(looks <= 3 * files.length, String(looks));
+  writeFileSync(files[3]!, "22");
+  await server.open(files[0]!);
+  assert.equal([...(server as any).docs.values()].find((doc: any) => doc.file === files[3]).text, "22");
+  await stopLsp("a");
+});

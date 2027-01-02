@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
@@ -213,6 +213,31 @@ test("no worktree is made through a link a command planted", async () => {
     writeFileSync(join(planted, ".git"), `gitdir: ${join(other, ".git")}\n`);
     assert.equal(block.plainWorktrees(planted), false);
   } finally { unlockIt("ses_fresh"); }
+});
+
+test("under the lock only Plan writes its plans, a one-letter machine is another one, and a worktree elsewhere keeps its pointers", async () => {
+  await lockIt("ses_lock");
+  const away = join(outside, "by-hand");
+  worktree("any");
+  git("worktree", "add", "--detach", away);
+  try {
+    const plan = join(homedir(), ".opencode", "plan", "x.md");
+    assert.equal((await ask("ses_lock", "edit", [plan], "allow", { agent: "build" })).effect, "deny");
+    assert.equal((await ask("ses_lock", "edit", [plan], "allow", { agent: "plan" })).effect, "allow");
+    if (process.platform !== "win32") assert.equal((await ask("ses_lock", "edit", ["x:/etc/passwd"], "allow")).effect, "deny");
+    assert.equal((await ask("ses_lock", "edit", [join(project, ".git", "worktrees", "by-hand", "commondir")], "allow")).effect, "deny");
+  } finally { unlockIt("ses_lock"); git("worktree", "remove", "--force", away); }
+});
+
+test("a session id can't lead the launcher to another file", { skip: process.platform === "win32" }, () => {
+  writeFileSync(join(block.base, "planted"), "open\n");
+  block.write("ses_plain", null);
+  const through = (id: string) => {
+    const event = { shell: "/bin/sh", env: { ...process.env, OPENCODE_SESSION_ID: id } as Record<string, string | undefined> };
+    block.wrapShell(event);
+    return spawnSync(event.shell, ["-c", "echo ran"], { env: event.env, encoding: "utf8" }).stdout.trim();
+  };
+  assert.deepEqual(["ses_plain", "../planted", "ses_none"].map(through), ["ran", "", ""]);
 });
 
 test("a locked project gets no repository that a command made", () => {

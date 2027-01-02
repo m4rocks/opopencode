@@ -62,3 +62,20 @@ test("a window half borrowed from another computer does nothing but say so", () 
   start(ctx); start(ctx);
   assert.deepEqual(toasts, ["OPopencode is off in this session"]);
 });
+
+test("the GitHub panel keeps the project shown last, however long an earlier one took", async () => {
+  let where = { directory: "a", server: "s" }, open = () => {};
+  const closed: string[] = [], made: ((id: string) => void)[] = [], signal = { Connect: () => {} };
+  const shared = {
+    ui: { col: () => null, embed: ({ embed }: any) => embed }, call: async () => [], here: () => where, attempt: (work: any) => work, weak: () => null,
+    Embeds: { Available: () => true, Close: (id: string) => closed.push(id), CreateAsync: () => new Promise((done) => made.push(done as any)), Message: signal, PostMessage: () => {} }, Theme: { Changed: signal }, System: {}, Layout: {},
+  };
+  const module: any = {};
+  new Function("module", "require", "task", readFileSync(new URL("../gui/github.js", import.meta.url), "utf8"))(module, () => "", { delay: () => {} });
+  let render = () => null as any;
+  shared.ui.col = ((_: any, inside: any[]) => inside[0]) as any;
+  module.exports.setup({ AddCommand: () => {}, AddPanel: (panel: any) => { open = panel.onFocus; render = panel.render; } }, shared);
+  open(); where = { directory: "b", server: "s" }; open();
+  made[1]!("B"); await new Promise(setImmediate); made[0]!("A"); await new Promise(setImmediate);
+  assert.deepEqual([render(), closed], ["B", ["A"]]);
+});

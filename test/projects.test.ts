@@ -276,3 +276,28 @@ test("the server database is found where OpenCode keeps it, per channel and over
   assert.equal(databasePath({ ...env, OPENCODE_DB: "/custom/db.sqlite" }, "latest"), resolve("/custom/db.sqlite"));
   assert.throws(() => databasePath({ ...env, OPENCODE_DB: ":memory:" }, "latest"), /in-memory/);
 });
+
+test("a project shown by hand stays, a failed note loses none, and a newer choice of the user's wins", async () => {
+  const f = fixture();
+  f.insertProject("p5", join(f.dir, "retired"), null);
+  await f.projects.syncMissing();
+  await f.projects.archive("p5", false);
+  for (let times = 0; times < 2; times++) assert.deepEqual(await f.projects.syncMissing(), { hidden: [], shown: [] });
+  assert.equal(f.project("p5").time_archived, null);
+  // Back and gone again, it is like any other.
+  mkdirSync(join(f.dir, "retired"));
+  await f.projects.syncMissing();
+  rmSync(join(f.dir, "retired"), { recursive: true });
+
+  const { set } = f.store;
+  f.store.set = async () => { throw new Error("disk full"); };
+  await assert.rejects(f.projects.syncMissing(), /disk full/);
+  assert.equal(f.project("p5").time_archived, null);
+  f.store.set = set;
+  assert.deepEqual((await f.projects.syncMissing()).hidden, ["p5"]);
+
+  mkdirSync(join(f.dir, "retired"));
+  f.store.set = async (key, value) => { await set(key, value); f.query("update project set time_archived = 999 where id = 'p5'"); };
+  await f.projects.syncMissing();
+  assert.equal(f.project("p5").time_archived, 999);
+});

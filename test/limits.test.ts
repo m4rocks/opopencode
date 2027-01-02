@@ -230,3 +230,16 @@ test("a reset is told by the clock, with its day when that isn't today", () => {
   assert.equal(at(4, 2), `${new Date(2027, 0, 4).toLocaleDateString(undefined, { weekday: "short" })} ${time(2)}`);
   assert.equal(at(24, 2), `${new Date(2027, 0, 24).toLocaleDateString(undefined, { month: "short", day: "numeric" })} ${time(2)}`);
 });
+
+test("the sidebar shows what the agent is told, and a reading without a reset doesn't undo a refusal", async () => {
+  resetClaude();
+  const resetsAt = Math.ceil(Date.now() / 1000) + 3600;
+  const shown = async () => (await limits(["claude-agent"], false, [["claude", "Claude", async () => claudeWindows()]]))[0]!.windows[0]!.used;
+  await rememberClaude({ rateLimitType: "five_hour", resetsAt, utilization: 0.1 });
+  assert.equal(await shown(), 10);
+  await rememberClaude({ rateLimitType: "five_hour", resetsAt, status: "rejected" });
+  assert.equal(await shown(), 100);
+  await rememberClaude({ rateLimitType: "five_hour", utilization: 0.3 });
+  assert.equal(await shown(), 100);
+  resetClaude();
+});

@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 
 import { entriesFromTree, isSafeRelPath, locateSkillFiles, MAX_BYTES_PER_FILE, MAX_BYTES_PER_SKILL, MAX_FILES_PER_SKILL, parseFrontmatter, parseGitHubInput, Skills, type TreeEntry, validSource, validSkillName, skillTool } from "../src/skills.ts";
@@ -704,4 +704,41 @@ test("a private repository opens with the user's own gh sign-in, byte for byte",
   await skills.install({ entry: found.entries[0]!, scope: "global" });
   const [folder] = (await readdir(config)).filter((name) => name.startsWith("skill"));
   assert.deepEqual(await readFile(join(config, folder!, "demo", "a b.png")), image);
+});
+
+test("a skill that is a git project of its own is never replaced", async (t) => {
+  const { fixture, config, skills, entry } = await setup();
+  t.after(() => fixture.close());
+  fixture.publish("demo", {}, { commit: "a".repeat(40) });
+  await skills.install({ entry: entry("demo"), scope: "global" });
+  const head = join(config, "skills", "demo", ".git", "HEAD");
+  await mkdir(dirname(head));
+  await writeFile(head, "mine");
+  fixture.publish("demo", { "new.md": "new" }, { commit: "b".repeat(40) });
+  for (const force of [false, true]) {
+    const result = await skills.update({ names: ["demo"], scope: "global", force });
+    assert.deepEqual([result.updated, result.failures.length], [[], 1]);
+    assert.match(result.failures[0]!.error, /git project of its own/);
+  }
+  assert.equal(await readFile(head, "utf8"), "mine");
+});
+
+test("of two skills by one name, the one that is listed is removed", async (t) => {
+  const { fixture, config, skills } = await setup();
+  t.after(() => fixture.close());
+  for (const folder of ["skills", "skill"]) { await mkdir(join(config, folder, "notes"), { recursive: true }); await writeFile(join(config, folder, "notes", "SKILL.md"), folder); }
+  const shown = (await skills.read({ name: "notes" })).markdown.trim();
+  await skills.remove({ name: "notes", scope: "global" });
+  const left = (await skills.read({ name: "notes" })).markdown.trim();
+  assert.deepEqual([shown, left].sort(), ["skill", "skills"]);
+  await skills.remove({ name: "notes", scope: "global" });
+  await assert.rejects(skills.remove({ name: "notes", scope: "global" }), /No skill named/);
+});
+
+test("switches from two project windows at once are both kept", async (t) => {
+  const { fixture, config, home } = await setup();
+  t.after(() => fixture.close());
+  const names = ["a", "b", "c", "d"];
+  await Promise.all(names.map((name) => new Skills({ config, home }).toggle({ name, scope: "global", on: false })));
+  assert.deepEqual(JSON.parse(await readFile(join(config, "opencode.json"), "utf8")).policies.map((each: { resource: string }) => each.resource).sort(), names);
 });

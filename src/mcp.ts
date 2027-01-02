@@ -3,6 +3,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
+import { said } from "./shared.ts";
 import type { Tool } from "./tools.ts";
 
 type Json = any;
@@ -63,8 +64,11 @@ export function problemWith(schema: Json, value: Json, at = "input"): string | n
   return null;
 }
 
-const said = (text: string, isError = false) => ({ content: [{ type: "text", text }], ...(isError ? { isError } : {}) });
+const answered = (text: string, isError = false) => ({ content: [{ type: "text", text }], ...(isError ? { isError } : {}) });
 const digest = (text: string) => createHash("sha256").update(text).digest();
+
+/** How long the result of a tool waits to be asked for. */
+const KEPT = 30 * 60_000;
 
 class Refused extends Error {
   readonly code: number;
@@ -143,7 +147,7 @@ export class ToolServer {
       const result = await this.answer(message.method, message.params ?? {}, gone.signal);
       answer(200, { jsonrpc: "2.0", id: message.id, result }, message.method === "initialize" ? { "mcp-session-id": randomUUID() } : {});
     } catch (error) {
-      fail(200, error instanceof Refused ? error.code : -32603, error instanceof Error ? error.message : String(error), message.id);
+      fail(200, error instanceof Refused ? error.code : -32603, said(error), message.id);
     } finally { if (this.asked.get(key) === gone) this.asked.delete(key); }
   }
 
@@ -156,9 +160,9 @@ export class ToolServer {
     if (tool === undefined) throw new Refused(-32602, `No tool is called ${params.name}`);
     const input = params.arguments ?? {};
     const problem = problemWith(tool.input, input);
-    if (problem !== null) return said(problem, true);
+    if (problem !== null) return answered(problem, true);
     if (tool !== WAIT) return this.wait(this.begin(tool, input), gone, true);
-    if (!this.jobs.has(input.id)) return said(`Nothing is running with the id ${input.id}. Its result was already given, or it was stopped.`, true);
+    if (!this.jobs.has(input.id)) return answered(`Nothing is running with the id ${input.id}. Its result was already given, or it was stopped.`, true);
     return this.wait(input.id, gone, false);
   }
 
@@ -169,10 +173,13 @@ export class ToolServer {
       try {
         const call = await this.lender.context(tool);
         if (stop.signal.aborted) throw new Error("Stopped");
-        return said((await tool.execute(input, { ...call, signal: stop.signal })).content);
-      } catch (error) { return said((error instanceof Error ? error.message : String(error)) || "It failed without saying why", true); }
+        return answered((await tool.execute(input, { ...call, signal: stop.signal })).content);
+      } catch (error) { return answered(said(error) || "It failed without saying why", true); }
     };
-    this.jobs.set(id, { stop, done: run() });
+    const done = run();
+    this.jobs.set(id, { stop, done });
+    // An agent that forgot about it would leave its result here for good.
+    void done.then(() => setTimeout(() => this.jobs.delete(id), KEPT).unref());
     return id;
   }
 
@@ -191,10 +198,10 @@ export class ToolServer {
     clearTimeout(timer);
     gone.removeEventListener("abort", leave);
     job.stop.signal.removeEventListener("abort", leave);
-    if (job.stop.signal.aborted) return said("Stopped", true);
+    if (job.stop.signal.aborted) return answered("Stopped", true);
     // Nobody heard the answer. A tool whose own call was cancelled ends; one that is only waited for goes on.
-    if (gone.aborted) { if (first) { job.stop.abort(); this.jobs.delete(id); } return said("Cancelled", true); }
-    if (result === null) return said(`Not finished yet, and still going: it may be working, or waiting for the user. Call ${WAIT.name} with id "${id}" for its result. Don't start it again.`);
+    if (gone.aborted) { if (first) { job.stop.abort(); this.jobs.delete(id); } return answered("Cancelled", true); }
+    if (result === null) return answered(`Not finished yet, and still going: it may be working, or waiting for the user. Call ${WAIT.name} with id "${id}" for its result. Don't start it again.`);
     this.jobs.delete(id);
     return result;
   }

@@ -1,4 +1,5 @@
 import { ask, type Computer, type Computers } from "./computers.ts";
+import { said } from "./shared.ts";
 import { assert, object, text, type Tool } from "./tools.ts";
 
 type Json = any;
@@ -99,7 +100,7 @@ async function closeNow(ctx: Json, sessionID: string) {
   try {
     await ctx.session.update({ sessionID, archived: true });
   } catch (error: unknown) {
-    await ctx.session.synthetic({ sessionID, text: `[This session could not be closed: ${error instanceof Error ? error.message : String(error)}]`, description: "Could not close" }).catch(() => {});
+    await ctx.session.synthetic({ sessionID, text: `[This session could not be closed: ${said(error)}]`, description: "Could not close" }).catch(() => {});
   }
 }
 

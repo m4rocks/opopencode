@@ -4,6 +4,7 @@ import { homedir, hostname } from "node:os";
 import { join, relative } from "node:path";
 
 import { run } from "./run.ts";
+import { queue } from "./shared.ts";
 
 type Json = any;
 /** `urls`: its other addresses that are its alone, to know it again where the user added it by one of them. */
@@ -91,9 +92,7 @@ export class Computers {
 
   // One at a time, however many project folders have the plugin open, or two links at once would lose one.
   private change(work: (all: Computer[]) => Computer[]): Promise<void> {
-    const next = lock.last.catch(() => {}).then(async () => this.store.set(KEY, work(await this.list())));
-    lock.last = next;
-    return next;
+    return alone(async () => this.store.set(KEY, work(await this.list())));
   }
 
   /** Forgets a computer and has it forget this one. One that is off keeps its side until it is removed there too. */
@@ -113,7 +112,7 @@ export class Computers {
 
 class Unreachable extends Error {}
 
-const lock: { last: Promise<unknown> } = ((globalThis as Json).__opopencode_computers ??= { last: Promise.resolve() });
+const alone = queue("computers");
 
 export async function ask(computer: Computer, method: string, path: string, body?: Json, timeout = 20_000): Promise<Json> {
   const answer = await fetch(`${computer.url}${path}`, {

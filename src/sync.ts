@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, copyFile, lstat, mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, readFile, rm, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import { type Computer, configFolder, plugin } from "./computers.ts";
 import { core } from "./core.ts";
 import type { Core } from "./core-types.ts";
+import { ifMissing, plain, queue, said, writeAtomic } from "./shared.ts";
 import { isSafeRelPath, matchesInstalled } from "./skills.ts";
 
 type Json = any;
@@ -32,7 +33,6 @@ const NONE: Applied = { changed: [], deleted: [], kept: [], skipped: [], missing
 
 // ---- What the core decides ---------------------------------------------------
 
-const plain = (value: Json): value is Record<string, Json> => typeof value === "object" && value !== null && !Array.isArray(value);
 const newer = (item: Item, than: Item | undefined): boolean => core("sync.newer", { item, than: than ?? null });
 const after = (before: number, time = 0): number => core("sync.after", { before, time, now: Date.now() });
 /** Settings about the computer itself. */
@@ -57,9 +57,6 @@ const sorted = (value: Json): Json => (Array.isArray(value) ? value.map(sorted) 
 const hashValue = (value: Json) => digest(JSON.stringify(sorted(value)));
 const byName = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const hashFiles = (files: Record<string, Buffer>) => digest(...Object.keys(files).sort(byName).flatMap((name) => [name, digest(files[name]!)]));
-const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
-const ifMissing = <A>(value: A) => (error: unknown): A => { if (missing(error)) return value; throw error; };
-
 const PRIVATE_FOLDER = /^(\.git|node_modules|__pycache__|\.venv)$/i;
 /** Where a skill is from, which its updates need. */
 const isRecord = (path: string): boolean => core("names.record", path);
@@ -76,23 +73,6 @@ async function guard(root: string, path: string) {
   }
 }
 
-async function writeAtomic(path: string, content: string | Buffer, mode?: number) {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = join(dirname(path), `.opopencode-${randomUUID()}.tmp`);
-  try {
-    const old = (await stat(path).catch(ifMissing(null)))?.mode;
-    await writeFile(temporary, content, { mode: mode ?? 0o644 });
-    if (old !== undefined) await chmod(temporary, old);
-    for (let tries = 0; ; tries++) {
-      // Windows refuses while another program holds the file open for a moment.
-      try { await rename(temporary, path); return; } catch (error) {
-        if (tries === 10 || !["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-    }
-  } finally { await rm(temporary, { force: true }); }
-}
-
 // ---- Sync ------------------------------------------------------------------
 
 interface Found { hash: string; mtime: number; size: number; left?: Left[]; content: () => Content }
@@ -101,8 +81,8 @@ interface ConfigFile { path: string; text: string; original: string; values: Rec
 /** `seen` is the hash of what is here, when it isn't the item's own because a side keeps a field back. */
 interface Saved { id: string; met: string[]; items: Record<string, Item>; /** Items being written; cut short, they aren't the user's edits. */ pending: string[] }
 
-const running: { locks: Map<string, Promise<unknown>>; timer?: NodeJS.Timeout; owners: Set<() => Promise<void>>; syncs: Map<string, Promise<Report>>; last: Map<string, Json> } =
-  ((globalThis as Json).__opopencode_sync ??= { locks: new Map(), owners: new Set(), syncs: new Map(), last: new Map() });
+const running: { timer?: NodeJS.Timeout; owners: Set<() => Promise<void>>; syncs: Map<string, Promise<Report>>; last: Map<string, Json> } =
+  ((globalThis as Json).__opopencode_sync ??= { owners: new Set(), syncs: new Map(), last: new Map() });
 
 /** Whether a skill's record is about the files in `folder`. */
 async function describes(folder: string, record: Buffer | undefined): Promise<boolean> {
@@ -113,6 +93,8 @@ export class Sync {
   private readonly config: string;
   private readonly data: string;
   private readonly ask: Ask;
+  /** What the record's file holds, to leave it alone when nothing changed. */
+  private stored: string | null = null;
   /** `config` is OpenCode's config folder and `data` is the plugin's own, for its records and backups. */
   constructor(config = configFolder(), data = join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode", "opopencode"), ask: Ask = plugin) {
     this.config = config; this.data = data; this.ask = ask;
@@ -131,8 +113,11 @@ export class Sync {
 
   content(keys: string[]): Promise<Record<string, Content>> {
     return this.alone(async () => {
+      const { items } = await this.load();
       const { found } = await this.scan();
-      return Object.fromEntries(keys.flatMap((key) => (found.has(key) ? [[key, found.get(key)!.content()]] : [])));
+      // Changed since the state was asked for, it isn't what that state says. The next round has the new one.
+      const same = (key: string) => found.get(key)?.hash === (items[key]?.seen ?? items[key]?.hash);
+      return Object.fromEntries(keys.flatMap((key) => (found.has(key) && same(key) ? [[key, found.get(key)!.content()]] : [])));
     });
   }
 
@@ -201,7 +186,7 @@ export class Sync {
           else skip("it changed during the sync");
         } catch (error) {
           partial ||= isConfig;
-          skip(error instanceof Error ? error.message : String(error));
+          skip(said(error));
         }
       }
 
@@ -228,7 +213,7 @@ export class Sync {
     if (busy !== undefined) return busy;
     const run = this.both(computer).then(
       (report) => { running.last.set(computer.name, { at: Date.now(), ...report }); return report; },
-      (error) => { running.last.set(computer.name, { at: Date.now(), error: error instanceof Error ? error.message : String(error) }); throw error; },
+      (error) => { running.last.set(computer.name, { at: Date.now(), error: said(error) }); throw error; },
     ).finally(() => running.syncs.delete(computer.url));
     running.syncs.set(computer.url, run);
     return run;
@@ -255,7 +240,8 @@ export class Sync {
     for (const keys of core("sync.wanted", { mine, theirs })) Object.assign(contents, await this.ask(computer, "sync.content", { keys }, 60_000));
     const received = await this.apply(theirs, contents);
 
-    const now = await this.state();
+    // Most rounds change nothing here, and then there is nothing new to read.
+    const now = received.changed.length + received.deleted.length + received.kept.length + received.skipped.length === 0 && mine.met.includes(theirs.id) ? mine : await this.state();
     const calls = core("sync.handover", { mine: now, theirs });
     // This computer's own config being unreadable also leaves the link unfinished.
     const unread = now.skipped.filter((each) => each.key === "config");
@@ -277,30 +263,43 @@ export class Sync {
 
   // One at a time per data folder, however many project folders have the plugin open.
   private alone<A>(work: () => Promise<A>): Promise<A> {
-    const next = (running.locks.get(this.data) ?? Promise.resolve()).catch(() => {}).then(work);
-    running.locks.set(this.data, next);
-    return next;
+    return queue(`sync ${this.data}`)(work);
   }
 
   private async load(): Promise<Saved> {
-    const text = await readFile(join(this.data, "sync.json"), "utf8").catch(ifMissing(null));
+    const path = join(this.data, "sync.json");
+    const blank: Saved = { id: randomUUID(), met: [], items: {}, pending: [] };
+    const read = () => readFile(path, "utf8").catch(ifMissing(null));
+    let text = await read();
+    if (text === null) {
+      // Another OpenCode on this computer may be making one as well, and there can only be one id.
+      await writeAtomic(path, JSON.stringify(blank), { mode: 0o600, fresh: true }).catch((error) => { if (error.code !== "EEXIST") throw error; });
+      text = await read();
+    }
+    this.stored = text;
     try { if (text !== null) return JSON.parse(text); } catch { /* A broken record starts over as a first link, which deletes nothing. */ }
-    return { id: randomUUID(), met: [], items: {}, pending: [] };
+    return blank;
   }
-  private save(saved: Saved) { return writeAtomic(join(this.data, "sync.json"), JSON.stringify(saved), 0o600); }
+  private async save(saved: Saved) {
+    const text = JSON.stringify(saved);
+    if (text === this.stored) return;
+    await writeAtomic(join(this.data, "sync.json"), text, { mode: 0o600 });
+    this.stored = text;
+  }
   /** Backs an item up and rewrites it, unless the user changed it since the round looked. */
   private async replace(saved: Saved, key: string, seen: string | undefined, backup: string, files: Record<string, Buffer>): Promise<boolean> {
+    await this.keep(backup, key);
     const pending = saved.pending.includes(key);
     if (!pending) saved.pending.push(key);
     await this.save(saved);
-    await this.keep(backup, key);
     const now = await this.look(saved, key);
     if (now.found.get(key)?.hash !== seen || now.skipped.has(key)) {
       if (!pending) saved.pending = saved.pending.filter((each) => each !== key);
       return false;
     }
-    await this.writeFiles(key, files);
-    return true;
+    const written = await this.writeFiles(key, files, seen === undefined);
+    if (!written && !pending) saved.pending = saved.pending.filter((each) => each !== key);
+    return written;
   }
   private end(saved: Saved, key: string, item: Item) { saved.items[key] = item; saved.pending = saved.pending.filter((each) => each !== key); }
 
@@ -428,7 +427,7 @@ export class Sync {
       }
     } catch (error) {
       for (const key of [...scan.found.keys()].filter((each) => each.startsWith("config/"))) scan.found.delete(key);
-      scan.skipped.set("config", error instanceof SyntaxError ? "the config file has a syntax error" : error instanceof Error ? error.message : String(error));
+      scan.skipped.set("config", error instanceof SyntaxError ? "the config file has a syntax error" : said(error));
       return;
     }
     // With no config file at all, nothing counts as removed. With no folder either, all of it comes back.
@@ -472,8 +471,11 @@ export class Sync {
     return (await Promise.all((await readdir(join(this.config, place))).filter((name) => !PRIVATE_FOLDER.test(name)).map((name) => this.files(`${place}/${name}`)))).flat();
   }
 
-  /** Makes an item hold exactly these files, apart from the private ones, which are this computer's own. */
-  private async writeFiles(key: string, files: Record<string, Buffer>) {
+  /**
+   * Makes an item hold exactly these files, apart from the private ones, which are this computer's own. `fresh`: there
+   * was none. False, with nothing written, when there is one by now.
+   */
+  private async writeFiles(key: string, files: Record<string, Buffer>, fresh: boolean): Promise<boolean> {
     const place = this.place(key);
     const at = (name: string) => (name === "" ? place : `${place}/${name}`);
     const wanted = new Set(Object.keys(files).map(at));
@@ -486,7 +488,13 @@ export class Sync {
       if (isRecord(path)) await rmdir(join(this.config, dirname(path))).catch(() => {});
       for (let folder = dirname(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname(folder)) if (!(await rmdir(join(this.config, folder)).then(() => true, () => false))) break;
     }
-    for (const [name, bytes] of Object.entries(files)) await writeAtomic(join(this.config, at(name)), bytes);
+    for (const [index, [name, bytes]] of Object.entries(files).entries()) {
+      try { await writeAtomic(join(this.config, at(name)), bytes, { fresh }); } catch (error) {
+        if (fresh && index === 0 && (error as NodeJS.ErrnoException).code === "EEXIST") return false;
+        throw error;
+      }
+    }
+    return true;
   }
 }
 

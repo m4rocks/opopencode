@@ -42,7 +42,7 @@ const PATHS = ["Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPat
  */
 export function permissionsOf(call: Json, cwd: string): Ask[] {
   const { name, input } = card(call);
-  const raw = call.rawInput ?? {};
+  const raw = call.rawInput ?? call.args ?? {};
   const place = (given: string) => {
     const path = resolve(cwd, given.replace(/^\/(?=[A-Za-z]:)/, ""));
     const inside = relative(cwd, path);

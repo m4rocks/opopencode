@@ -10,6 +10,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { core } from "./core.ts";
 import type { Offered } from "./mcp.ts";
 import { must } from "./run.ts";
+import { plain, queue, said, writeAtomic } from "./shared.ts";
 import { editJsonc, META, parseJsonc } from "./sync.ts";
 
 type Json = any;
@@ -81,9 +82,7 @@ function rateLimit(response: Response): Trouble {
 const compareLex = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const asciiLower = (text: string) => text.replace(/[A-Z]/g, (letter) => String.fromCharCode(letter.charCodeAt(0) + 32));
 const eqIgnoreAsciiCase = (a: string, b: string) => a.length === b.length && asciiLower(a) === asciiLower(b);
-const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-const plain = (value: unknown): value is Record<string, Json> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** A name that means the same single file or folder on every system, including Windows' reserved names. */
 export const safeName = (name: string): boolean => core("names.safe", name);
@@ -188,15 +187,8 @@ export function folderName(entry: Pick<CatalogEntry, "name" | "skillId">): strin
   return null;
 }
 
-export function percentEncode(input: string): string {
-  const bytes = Buffer.from(input, "utf8");
-  let out = "";
-  for (const byte of bytes) {
-    const safe = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a) || byte === 0x2d || byte === 0x5f || byte === 0x2e || byte === 0x7e;
-    out += safe ? String.fromCharCode(byte) : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
-  }
-  return out;
-}
+/** As `encodeURIComponent`, and what that leaves for a URL to read its own way. */
+const percentEncode = (text: string) => encodeURIComponent(text.toWellFormed()).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
 
 const BLOCK_SCALARS = new Set([">", ">-", ">+", "|", "|-", "|+"]);
 function unquoteYaml(raw: string): string {
@@ -277,13 +269,6 @@ function parseAdvertisement(body: Uint8Array): Advertisement {
     } else if (OID.test(oid) && !/^0+$/.test(oid)) refs.set(ref, oid);
   }
   return { head, refs };
-}
-
-/** The commit `HEAD` points at in a git smart-HTTP ref advertisement, as `git ls-remote` parses it. */
-export function headFromRefAdvertisement(body: Uint8Array): string {
-  const { head } = parseAdvertisement(body);
-  if (head === null) throw new Error("the ref advertisement does not name HEAD");
-  return head;
 }
 
 export function decodeCatalogEntries(raw: Uint8Array): CatalogEntry[] {
@@ -548,10 +533,13 @@ async function readMeta(dir: string): Promise<Meta | null> {
 
 /** Tells whether anything at `path` was changed between two looks. */
 async function stampOf(path: string): Promise<string> {
-  const info = await lstat(path).catch(() => null);
-  if (!info?.isDirectory()) return info === null ? "" : `${info.ino} ${info.size} ${info.mtimeMs}`;
-  const names = (await readdir(path)).filter((name) => !FOLDERS.test(name)).sort(compareLex);
-  return JSON.stringify(await Promise.all(names.map(async (name) => [name, await stampOf(join(path, name))])));
+  const look = async (at: string): Promise<Json> => {
+    const info = await lstat(at).catch(() => null);
+    if (!info?.isDirectory()) return info === null ? "" : `${info.ino} ${info.size} ${info.mtimeMs}`;
+    const names = (await readdir(at)).filter((name) => !FOLDERS.test(name)).sort(compareLex);
+    return Promise.all(names.map(async (name) => [name, await look(join(at, name))]));
+  };
+  return JSON.stringify(await look(path));
 }
 const CHANGED = "It was changed meanwhile, so it was left alone. Try again.";
 
@@ -587,26 +575,11 @@ export async function matchesInstalled(dir: string, expected: Record<string, str
   return wanted.length === got.length && wanted.every((key, at) => key === got[at] && expected[key] === actual[key]);
 }
 
-async function writeAtomic(path: string, text: string) {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = join(dirname(path), `.opopencode-${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, text);
-    for (let tries = 0; ; tries++) {
-      // Windows refuses while another program holds the file open for a moment.
-      try { await rename(temporary, path); return; } catch (error) {
-        if (tries === 10 || !["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
-      }
-    }
-  } finally {
-    await rm(temporary, { force: true }).catch(() => {});
-  }
-}
-
 interface Old { path: string; stamp: string }
 /** One skill is put in place at a time, whichever project's window asked. */
-const placing: { last: Promise<void> } = ((globalThis as Json).__opopencode_placing ??= { last: Promise.resolve() });
+const placing = queue("skills.placing");
+/** And one switch is written at a time, as all of them are in the same config. */
+const switching = queue("skills.switching");
 
 export class Skills {
   readonly config: string;
@@ -617,8 +590,6 @@ export class Skills {
   private readonly gh: (path: string) => Promise<Json>;
   /** Repositories only the user's own sign-in opens. */
   private readonly closed = new Set<string>();
-  /** One switch is written at a time, so two can't overwrite each other. */
-  private switching: Promise<unknown> = Promise.resolve();
 
   constructor(options: SkillOptions) {
     this.home = options.home ?? process.env.OPENCODE_TEST_HOME ?? homedir();
@@ -638,7 +609,7 @@ export class Skills {
     try {
       return await this.search(query);
     } catch (error) {
-      const empty = error instanceof Trouble ? { title: error.title, hint: error.hint, retry: error.retry } : { title: messageOf(error).replace(/\.$/, ""), hint: "Try again in a moment.", retry: true };
+      const empty = error instanceof Trouble ? { title: error.title, hint: error.hint, retry: error.retry } : { title: said(error).replace(/\.$/, ""), hint: "Try again in a moment.", retry: true };
       return { entries: [], empty };
     }
   }
@@ -709,7 +680,7 @@ export class Skills {
     if (old?.meta) throw new Error(`A skill named “${name}” is already installed. Update it or remove it first.`);
     const before = old === undefined ? undefined : { path: old.path, stamp: await stampOf(old.path) };
     const root = old === undefined ? await this.installRoot(scope, project) : dirname(old.path);
-    await mkdir(root, { recursive: true }).catch((error) => { throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`); });
+    await mkdir(root, { recursive: true }).catch((error) => { throw new Error(`Couldn't create the skills folder: ${said(error)}`); });
     if (old?.path !== join(root, name) && (await lstat(join(root, name)).catch(() => null)) !== null) throw new Error(`A skill named “${name}” is already installed. Update it or remove it first.`);
     const commit = await this.resolveRevision(entry.source, entry.ref);
     const entries = await this.tree(entry.source, commit);
@@ -728,7 +699,7 @@ export class Skills {
     if (scope === null) throw new Error("Choose whether to install the skills for everyone or for this project.");
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
     const root = await this.installRoot(scope, project);
-    await mkdir(root, { recursive: true }).catch((error) => { throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`); });
+    await mkdir(root, { recursive: true }).catch((error) => { throw new Error(`Couldn't create the skills folder: ${said(error)}`); });
     const discovered = await this.repoSkills(parsed.source, parsed.ref, parsed.path);
     if (discovered.skills.length === 0) {
       if (discovered.all.length === 0) throw new Error(`No SKILL.md packages found in ${parsed.source}.`);
@@ -889,12 +860,12 @@ export class Skills {
         if (pending === undefined) { pending = this.resolveRevision(meta.source, meta.ref); heads.set(key, pending); }
         head = await pending;
       } catch (error) {
-        errors.push({ name, error: messageOf(error) });
+        errors.push({ name, error: said(error) });
         continue;
       }
       if (recorded === null) {
         // No record says what was installed, so the files themselves are compared. The same ones only lack the record.
-        try { if (await this.adopt(path, meta, head, trees)) continue; } catch (error) { errors.push({ name, error: messageOf(error) }); continue; }
+        try { if (await this.adopt(path, meta, head, trees)) continue; } catch (error) { errors.push({ name, error: said(error) }); continue; }
       }
       if (head !== meta.commit) updates.push({ name, scope, source: meta.source, from: meta.commit, to: head });
     }
@@ -1008,7 +979,7 @@ export class Skills {
           if (!keep) await rm(staged.staging, { recursive: true, force: true }).catch(() => {});
         }
       } catch (error) {
-        result.failures.push({ name: name, error: messageOf(error) });
+        result.failures.push({ name: name, error: said(error) });
       }
     }
     return result;
@@ -1020,19 +991,20 @@ export class Skills {
     if (!safeName(name) || name.startsWith(".")) throw new Error("Invalid skill name.");
     const scope: Scope = input.scope === "project" ? "project" : "global";
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
-    let removed = false;
+    const all: { target: string; file: string; link: boolean }[] = [];
     for (const root of this.ownRoots(scope, project)) {
       const linked = (await lstat(root).catch(() => null))?.isSymbolicLink() === true;
       for (const { id, file, link } of await scan(root)) {
-        if (id !== name) continue;
-        if (link || linked) throw new Error(`“${name}” is a link; remove it yourself.`);
         const target = basename(file) === "SKILL.md" ? dirname(file) : file;
-        if (!within(root, target)) continue;
-        await rm(target, { recursive: true, force: true });
-        removed = true;
+        if (id === name && within(root, target)) all.push({ target, file, link: link || linked });
       }
     }
-    if (!removed) throw new Error(`No skill named “${name}” is installed${scope === "project" ? " in this project" : ""}.`);
+    // Of several by one name only one is listed. The others may hold something else, and show up once it is gone.
+    const shown = all.length > 1 ? (await this.everywhere(project)).get(name)?.file : undefined;
+    const found = all.find((each) => shown !== undefined && resolve(each.file) === resolve(shown)) ?? all.at(-1);
+    if (found === undefined) throw new Error(`No skill named “${name}” is installed${scope === "project" ? " in this project" : ""}.`);
+    if (found.link) throw new Error(`“${name}” is a link; remove it yourself.`);
+    await rm(found.target, { recursive: true, force: true });
     return { name, scope };
   }
 
@@ -1041,9 +1013,7 @@ export class Skills {
    * otherwise. OpenCode then leaves it out everywhere: its own tool, its instructions and the list lent to the others.
    */
   toggle(input: { name?: unknown; scope?: string; project?: string | null; on?: unknown } = {}): Promise<{ name: string; off: boolean }> {
-    const done = this.switching.then(() => this.flip(input));
-    this.switching = done.catch(() => {});
-    return done;
+    return switching(() => this.flip(input));
   }
 
   private async flip(input: { name?: unknown; scope?: string; project?: string | null; on?: unknown }): Promise<{ name: string; off: boolean }> {
@@ -1166,7 +1136,7 @@ export class Skills {
     }
     if (status !== 200) throw new Trouble(`GitHub answered HTTP ${status} for ${source}`, "Try again in a moment.", true);
     let advertisement: Advertisement;
-    try { advertisement = parseAdvertisement(body); } catch (error) { throw new Error(`GitHub sent something unexpected for ${source}: ${messageOf(error)}`); }
+    try { advertisement = parseAdvertisement(body); } catch (error) { throw new Error(`GitHub sent something unexpected for ${source}: ${said(error)}`); }
     if (ref === undefined) {
       if (advertisement.head === null) throw new Error(`GitHub sent something unexpected for ${source}: the ref advertisement does not name HEAD`);
       return advertisement.head;
@@ -1189,7 +1159,7 @@ export class Skills {
 
   /** Downloads every file into a hidden temporary folder next to its final place. */
   private async stage(source: string, commit: string, name: string, skillId: string, located: { prefix: string; files: string[] }, root: string): Promise<{ staging: string; files: Record<string, string>; skillMd: string }> {
-    await mkdir(root, { recursive: true }).catch((error) => { throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`); });
+    await mkdir(root, { recursive: true }).catch((error) => { throw new Error(`Couldn't create the skills folder: ${said(error)}`); });
     const staging = join(root, `.opopencode-staging-${randomUUID()}`);
     await mkdir(staging, { recursive: true });
     try {
@@ -1218,9 +1188,7 @@ export class Skills {
 
   /** `old` is what it takes the place of, as it was when that was decided. */
   private place(root: string, name: string, staging: string, old?: Old): Promise<void> {
-    const done = placing.last.then(() => this.swap(root, name, staging, old));
-    placing.last = done.catch(() => {});
-    return done;
+    return placing(() => this.swap(root, name, staging, old));
   }
 
   private async swap(root: string, name: string, staging: string, old?: Old) {
@@ -1229,6 +1197,8 @@ export class Skills {
     const existing = await lstat(final).catch(() => null);
     if (existing !== null && old?.path !== final) throw new Error(`A skill named “${name}” is already installed. Update it or remove it first.`);
     if (existing?.isSymbolicLink()) throw new Error(`“${name}” is a link; remove it yourself.`);
+    // Its history would go with the folder.
+    if (existing !== null && (await lstat(join(final, ".git")).catch(() => null)) !== null) throw new Error(`“${name}” is a git project of its own, so it was left alone. Update it with git, or move it away first.`);
     if (existing !== null && !existing.isDirectory()) throw new Error(`A file named “${name}” is in the way.`);
     const backup = join(root, `.opopencode-old-${randomUUID()}`);
     let moved = false;
@@ -1240,7 +1210,7 @@ export class Skills {
       // A single file, which now has a folder in its place.
       else if (old !== undefined) await rm(old.path, { force: true });
     } catch (error) {
-      throw new Error(`Couldn't place “${name}”: ${messageOf(error)}`);
+      throw new Error(`Couldn't place “${name}”: ${said(error)}`);
     }
   }
 

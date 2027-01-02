@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { ask, type Computer, type Computers, plugin } from "./computers.ts";
 import { ownServer } from "./move.ts";
 import { run } from "./run.ts";
+import { said } from "./shared.ts";
 
 type Json = any;
 
@@ -81,7 +82,6 @@ export function newerVersion(current: string, latest: string): boolean {
   return false;
 }
 
-const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const tail = (text: string): string => {
   const clean = text.trim();
   return clean.length <= OUTPUT_TAIL ? clean : `…${clean.slice(-(OUTPUT_TAIL - 1))}`;
@@ -168,7 +168,7 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
     const fail = (state: PluginGit["state"], reason: string): PluginState =>
       ({ version, git: { state, ahead: 0, behind: 0, canPull: false, message: reason } });
     const call = async (args: string[], timeout = 30_000) => {
-      try { return await git(args, timeout); } catch (error) { return { code: 1, stdout: "", stderr: message(error) }; }
+      try { return await git(args, timeout); } catch (error) { return { code: 1, stdout: "", stderr: said(error) }; }
     };
     // OpenCode updates what it installed itself.
     const installed = await packageOf("GET", "/api/plugin").catch(() => null);
@@ -176,7 +176,7 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
       try {
         const outdated = (await packageOf("POST", "/api/plugin/check", { target: installed.target }))?.outdated === true;
         return { version, git: { state: outdated ? "behind" : "up-to-date", ahead: 0, behind: outdated ? 1 : 0, canPull: outdated, message: outdated ? "update available" : "up to date" } };
-      } catch (error) { return fail("error", `couldn't check for a new version: ${message(error)}`); }
+      } catch (error) { return fail("error", `couldn't check for a new version: ${said(error)}`); }
     }
     // The checkout's own top, not one the folder happens to be in, such as a home folder kept in git.
     const within = await call(["rev-parse", "--show-prefix"]);
@@ -190,12 +190,9 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
       const fetched = await call(["fetch", "--quiet"], 30_000);
       if (fetched.code !== 0) return fail("error", `couldn't check its git remote: ${firstLine(fetched.stderr || fetched.stdout) || "git fetch failed"}`);
     }
-    const count = async (range: string): Promise<number> => {
-      const ran = await call(["rev-list", "--count", range]);
-      const value = Number.parseInt(ran.stdout.trim(), 10);
-      return ran.code === 0 && Number.isFinite(value) ? value : 0;
-    };
-    const [behind, ahead] = await Promise.all([count("HEAD..@{u}"), count("@{u}..HEAD")]);
+    const counted = await call(["rev-list", "--left-right", "--count", "@{u}...HEAD"]);
+    const [behind, ahead] = counted.code === 0 ? counted.stdout.trim().split(/\s+/).map(Number) : [];
+    if (!Number.isInteger(behind) || !Number.isInteger(ahead)) return fail("error", `couldn't compare it with its remote: ${firstLine(counted.stderr) || "git failed"}`);
     if (ahead > 0) {
       const both = behind > 0 ? ` and ${plural(behind, "new commit")}` : "";
       return { version, git: { state: "unpushed", ahead, behind, canPull: false, message: `has ${plural(ahead, "unpushed commit")}${both}; not updated automatically` } };
@@ -230,7 +227,7 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
           ? { latest: null, available: null, error: "OpenCode's update service didn't name a version" }
           : { latest, available: newerVersion(version, latest), error: null };
       } catch (error) {
-        value = { latest: null, available: null, error: `couldn't reach OpenCode's update service: ${message(error)}` };
+        value = { latest: null, available: null, error: `couldn't reach OpenCode's update service: ${said(error)}` };
       }
     }
     remote.latest = { key, value, at: now() };
@@ -270,9 +267,10 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
         await writeLast({ kind: "opencode", ok: true, restarting: true, skipped, from, at: now(), text: output });
         job.phase = "restarting";
         await restartFn();
-        remote.job = null;
+        // This process is about to end. Until then a second update must not start, and one that never ends has to let go.
+        setTimeout(() => { if (remote.job === job) remote.job = null; }, restartTimeoutMs).unref();
       } catch (error) {
-        await writeLast({ kind: "opencode", ok: false, from, at: now(), text: `OpenCode's update failed: ${message(error)}` });
+        await writeLast({ kind: "opencode", ok: false, from, at: now(), text: `OpenCode's update failed: ${said(error)}` });
         remote.job = null;
       }
     })();
@@ -287,17 +285,18 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
       const before = await computeGit(true);
       remote.git = { value: before, at: now() };
       const version = before.version;
+      if (before.git.state === "error") return { ok: false, updated: false, version, text: before.git.message };
       if (!before.git.canPull) return { ok: true, updated: false, skipped: true, version, state: before.git.state, message: before.git.message };
       const installed = await packageOf("GET", "/api/plugin").catch(() => null);
       if (installed !== null) {
         try { await own("POST", "/api/plugin/update", { targets: [installed.target] }); }
-        catch (error) { return { ok: false, updated: false, version, text: message(error) }; }
+        catch (error) { return { ok: false, updated: false, version, text: said(error) }; }
         delete remote.git;
         return { ok: true, updated: true, version: "the newest version", from: version };
       }
       let pulled: { code: number | null; stdout: string; stderr: string };
       try { pulled = await git(["pull", "--ff-only"], 120_000); }
-      catch (error) { return { ok: false, updated: false, version, text: `git pull --ff-only failed: ${message(error)}` }; }
+      catch (error) { return { ok: false, updated: false, version, text: `git pull --ff-only failed: ${said(error)}` }; }
       if (pulled.code !== 0) {
         return { ok: false, updated: false, version, text: `git pull --ff-only failed: ${tail([pulled.stderr, pulled.stdout].filter(Boolean).join("\n")) || `git exited with code ${pulled.code}`}` };
       }
@@ -315,7 +314,7 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
       const answer = await askFn(computer, "GET", "/api/session/active", undefined, 8_000);
       return Object.keys(answer?.data ?? {}).length;
     } catch (error) {
-      return /can't be reached/.test(message(error)) ? "unreachable" : "unknown";
+      return /can't be reached/.test(said(error)) ? "unreachable" : "unknown";
     }
   }
 
@@ -327,7 +326,7 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
   }
 
   function explain(error: unknown, name: string): string {
-    const text = message(error);
+    const text = said(error);
     if (text.includes("rpc.method_not_found")) return `OPopencode on ${name} is too old to update from here. Update it there first.`;
     if (text.includes("doesn't have OPopencode")) return `OPopencode isn't running on ${name}.`;
     return text;
@@ -356,7 +355,7 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
     const job: Job = { name: computer.name, phase: "starting", text: "Starting…", result: "", ok: null, startedAt: now(), finishedAt: null };
     shared.jobs.set(key, job);
     void runJob(job, computer, choice).catch((error) => {
-      addLine(job, `Update failed: ${message(error)}`);
+      addLine(job, `Update failed: ${said(error)}`);
       finish(job, false);
     });
     return job;
@@ -408,7 +407,7 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
   async function updateOpenCode(job: Job, computer: Computer): Promise<{ ok: boolean; text: string }> {
     let before: Json;
     try { before = await askFn(computer, "GET", "/api/info", undefined, 8_000); }
-    catch (error) { return { ok: false, text: `Couldn't reach ${computer.name}: ${message(error)}` }; }
+    catch (error) { return { ok: false, text: `Couldn't reach ${computer.name}: ${said(error)}` }; }
     let baselineAt = 0;
     try {
       const state = await pluginFn(computer, "updates.state", { refresh: false }, 30_000);

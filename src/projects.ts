@@ -3,6 +3,8 @@ import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 
+import { queue, said } from "./shared.ts";
+
 type Json = any;
 type Own = (method: string, path: string, body?: Json) => Promise<Json>;
 type Store = { get(key: string): Promise<Json>; set(key: string, value: Json): Promise<void> };
@@ -21,6 +23,8 @@ export interface ProjectInfo {
 
 const PLAIN_DB = new Set(["latest", "dev", "beta", "next", "prod"]);
 const AUTO = "projects.autoHidden";
+/** In the place of the time it was hidden at: the user wants to see it though its folder is gone. */
+const SHOWN = -1;
 const BUSY = /database is locked|database table is locked|SQLITE_BUSY/i;
 
 /** OpenCode's own database, resolved the way OpenCode resolves it. */
@@ -49,7 +53,7 @@ async function withDatabase<T>(path: string, work: (database: Json) => T | Promi
       return await work(database);
     } catch (error) {
       last = error;
-      const message = error instanceof Error ? error.message : String(error);
+      const message = said(error);
       if (!BUSY.test(message) || attempt === 19) throw error;
     } finally {
       database.close();
@@ -67,12 +71,7 @@ const isInternal = (id: string) => id === "global" || id.startsWith("scratch-");
 const isDir = async (path: string): Promise<boolean> => { try { return (await stat(path)).isDirectory(); } catch { return false; } };
 
 /** One change at a time, however many project folders have the plugin open. */
-const lock: { last: Promise<unknown> } = ((globalThis as Json).__opopencode_projects ??= { last: Promise.resolve() });
-function alone<T>(work: () => Promise<T>): Promise<T> {
-  const next = lock.last.catch(() => {}).then(work);
-  lock.last = next;
-  return next;
-}
+const alone = queue("projects");
 
 /**
  * Projects are managed directly in OpenCode's database because version 2.7 has no API to archive or delete them.
@@ -144,6 +143,10 @@ export class Projects {
       const { rows } = await this.verified();
       if (!rows.some((project) => String(project.id) === id)) throw new Error("That project no longer exists");
       const now = archived ? Date.now() : null;
+      // One whose folder is gone would be hidden again right away.
+      const { [id]: _, ...rest }: Json = (await this.store?.get(AUTO)) ?? {};
+      const shown = !archived && !(await isDir(String(rows.find((project) => String(project.id) === id)!.worktree)));
+      await this.store?.set(AUTO, shown ? { ...rest, [id]: SHOWN } : rest);
       await withDatabase(this.dbPath(), (database) => {
         const found = get(database, "select id from project where id = ?", id);
         if (!found) throw new Error("That project isn't in OpenCode's database");
@@ -178,7 +181,7 @@ export class Projects {
             await this.own("DELETE", `/api/session/${encodeURIComponent(sessionID)}`);
             done++;
           } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
+            const message = said(error);
             if (/answered 404\b/.test(message)) { done++; continue; }
             throw new Error(`Deleted ${done} of ${sessions.roots.length} sessions before failing: ${message}. Run Delete again to finish`);
           }
@@ -216,24 +219,26 @@ export class Projects {
       const saved: Record<string, number> = {};
       if (stored && typeof stored === "object") for (const [id, at] of Object.entries(stored)) if (Number.isFinite(Number(at))) saved[id] = Number(at);
       const next: Record<string, number> = {};
-      const updates: Array<{ id: string; value: number | null }> = [];
+      const updates: Array<{ id: string; was: number | null; value: number | null }> = [];
       const hidden: string[] = [];
       const shown: string[] = [];
       for (const [id, at] of Object.entries(saved)) {
         const row = rowById.get(id);
         if (!row) continue;
         const gone = !(await isDir(String(row.worktree)));
-        if (enabled && gone) {
+        if (at === SHOWN) {
+          if (gone && (row.time_archived === null || row.time_archived === undefined)) next[id] = SHOWN;
+        } else if (enabled && gone) {
           if (row.time_archived === null || row.time_archived === undefined) {
             const now = Date.now();
-            updates.push({ id, value: now });
+            updates.push({ id, was: null, value: now });
             next[id] = now;
             hidden.push(id);
           } else if (Number(row.time_archived) === at) {
             next[id] = at;
           }
         } else if (row.time_archived !== null && row.time_archived !== undefined && Number(row.time_archived) === at) {
-          updates.push({ id, value: null });
+          updates.push({ id, was: at, value: null });
           shown.push(id);
         }
       }
@@ -245,16 +250,18 @@ export class Projects {
           if (!row || (row.time_archived !== null && row.time_archived !== undefined)) continue;
           if (await isDir(String(row.worktree))) continue;
           const now = Date.now();
-          updates.push({ id, value: now });
+          updates.push({ id, was: null, value: now });
           next[id] = now;
           hidden.push(id);
         }
       }
       if (updates.length > 0) {
+        // Noted first: one hidden without a note would pass for hidden by the user, and never come back.
+        await this.store!.set(AUTO, { ...saved, ...next });
         await withDatabase(this.dbPath(), (database) => {
           database.exec("BEGIN IMMEDIATE");
           try {
-            for (const update of updates) run(database, "update project set time_archived = ? where id = ?", update.value, update.id);
+            for (const update of updates) run(database, "update project set time_archived = ? where id = ? and time_archived is ?", update.value, update.id, update.was);
             database.exec("COMMIT");
           } catch (error) {
             database.exec("ROLLBACK");
@@ -265,7 +272,7 @@ export class Projects {
       }
       const normalized = Object.fromEntries(Object.entries(next).sort(([a], [b]) => a.localeCompare(b)));
       const was = Object.fromEntries(Object.entries(saved).sort(([a], [b]) => a.localeCompare(b)));
-      if (JSON.stringify(normalized) !== JSON.stringify(was)) await this.store!.set(AUTO, normalized);
+      if (updates.length > 0 || JSON.stringify(normalized) !== JSON.stringify(was)) await this.store!.set(AUTO, normalized);
       return { hidden, shown };
     });
   }

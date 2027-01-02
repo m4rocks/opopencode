@@ -66,8 +66,16 @@ function belongs(project: string, { repository, gitDir }: { repository: string; 
 }
 
 const repositories = new Map<string, { repository: string; gitDir: string } | null>();
+/** Whether git could find a repository at all, which spares starting it before every command of a project without one. */
+function hasGit(project: string): boolean {
+  for (let at = project; ; at = dirname(at)) {
+    if (lstatSync(join(at, ".git"), { throwIfNoEntry: false }) !== undefined || existsSync(join(at, "HEAD"))) return true;
+    if (dirname(at) === at) return process.env.GIT_DIR !== undefined;
+  }
+}
 function repositoryOf(project: string) {
   if (!repositories.has(project)) {
+    if (!hasGit(project)) return null;
     try {
       const [common, own] = execFileSync("git", ["rev-parse", "--git-common-dir", "--git-dir"], { cwd: project, encoding: "utf8", windowsHide: true, timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim().split(/\r?\n/);
       const git = { repository: real(resolve(project, common!)), gitDir: real(resolve(project, own!)) };
@@ -114,6 +122,15 @@ export function letGo(rules: Rules, path: string) {
   const at = folded(real(path));
   const found = rules.worktrees.some((each) => folded(each) === at) ? worktreesOf(rules.project, repositoryOf(rules.project)).find((each) => folded(each.folder) === at) : undefined;
   if (found) windows.unpin(found.gitDir);
+}
+/** The worktrees of a repository that are outside `project`, as git's folders for them. */
+function elsewhere(repository: string, project: string): string[] {
+  const root = join(repository, "worktrees");
+  try {
+    return readdirSync(root).map((name) => join(root, name)).filter((each) => {
+      try { return !within(real(dirname(resolve(each, readFileSync(join(each, "gitdir"), "utf8").trim()))), project); } catch { return false; }
+    });
+  } catch { return []; }
 }
 /** What decides which repository a worktree belongs to, and so whose hooks git runs in it. */
 const pointers = (gitDir: string) => ["config", "config.lock", "config.worktree", "commondir", "gitdir"].map((name) => join(gitDir, name));
@@ -166,6 +183,8 @@ export function rulesFor(directory: string, id: string, agent: { state: string[]
   if (git !== null) inGit.push(
     ...["hooks", "config", "config.lock", "config.worktree"].map((name) => join(git.repository, name)),
     ...(folded(git.gitDir) === folded(git.repository) ? [] : pointers(git.gitDir)),
+    // Git runs there by what these say, and nothing else of them is in this project.
+    ...elsewhere(git.repository, project).flatMap(pointers),
   );
   const made = worktreesOf(project, git);
   const worktrees = made.map(({ folder }) => folder);

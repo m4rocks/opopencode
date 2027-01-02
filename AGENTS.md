@@ -44,7 +44,7 @@ Never do these to the user's own OpenCode:
 - `gui/*.js` is plain CommonJS with JSDoc types, and is not bundled.
 - The plugin has no runtime dependencies. Ask before adding any package.
 - Run programs through `src/run.ts`, and never build a shell command out of data.
-- OpenCode loads the plugin once for each project folder. State that the folders share lives on `globalThis.__opopencode_*`.
+- OpenCode loads the plugin once for each project folder. State that the folders share lives on `globalThis.__opopencode_*`, and what they all write goes through a `queue` of `src/shared.ts`.
 - Never read another CLI's stored sign-in to call its vendor's API. Use only what the unmodified CLIs report.
 - Comments are short, in plain English, and say why.
 

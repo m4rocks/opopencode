@@ -60,6 +60,7 @@ To release, set the new version in `package.json` and `package-lock.json`. The w
 | `src/acp.ts`, `src/cards.ts` | Antigravity and Vibe through their own ACP modes, unmodified |
 | `src/tools.ts` | Tools the agents get, and which of them are in Code Mode |
 | `src/mcp.ts` | Lends those tools to Antigravity and Vibe |
+| `src/shared.ts` | Queues, so that each thing has one writer, and files that are replaced whole |
 | `src/run.ts` | Runs programs, and stops them with all they started |
 | `src/move.ts` | Moves a session to a linked computer |
 | `src/skills.ts`, `gui/skills.js` | The Skills page in Settings |

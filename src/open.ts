@@ -1,4 +1,5 @@
 import type { Store } from "./computers.ts";
+import { queue } from "./shared.ts";
 
 type Json = any;
 const KEY = "sessions.open";
@@ -48,7 +49,7 @@ export class OpenSessions {
 
   // One at a time, however many project folders have the plugin open.
   private update(work: (saved: State) => Promise<Omit<State, "rev">>): Promise<State> {
-    const next = lock.last.catch(() => {}).then(async () => {
+    return alone(async () => {
       const found = await this.store.get(KEY);
       // Earlier versions saved the ids alone.
       const saved: State = Array.isArray(found) ? { rev: 0, ids: found, closed: [] } : (found ?? { rev: 0, ids: [], closed: [] });
@@ -61,12 +62,10 @@ export class OpenSessions {
       if (listed) this.changed({ rev: state.rev, ids: state.ids });
       return state;
     });
-    lock.last = next;
-    return next;
   }
 }
 
 /** Editors and other apps run an OpenCode of their own on the same data, and their sessions are no business of the windows. */
 export const servesWindows = (args = process.argv): boolean => args.includes("serve") && !args.includes("--stdio");
 
-const lock: { last: Promise<unknown> } = ((globalThis as Json).__opopencode_open ??= { last: Promise.resolve() });
+const alone = queue("open");

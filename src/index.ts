@@ -8,7 +8,7 @@ import { lastOf, limitModels, relimit } from "./compact.ts";
 import { Computers } from "./computers.ts";
 import * as remote from "./computers.ts";
 import { core } from "./core.ts";
-import * as github from "./github.ts";
+import { github } from "./github.ts";
 import { claudeEnv, claudeRateLimitOf, clock, inWords, isLimitError, knownLimits, limits as limitsFor, limitsOf, readGo, READERS, rememberClaude, resetOf, restoreClaude, windowsOf } from "./limits.ts";
 import { languageTools, stopLsp } from "./lsp-tools.ts";
 import { ownScheme, publishScheme, syncScheme } from "./appearance.ts";
@@ -28,6 +28,7 @@ import { UPDATE_METHODS, updateHandlers } from "./updates.ts";
 import { nameSession, titleOf } from "./title.ts";
 import { addTodo } from "./todo.ts";
 import { addTools, announcers, asked, baseTools, waiting } from "./tools.ts";
+import { said } from "./shared.ts";
 
 type Json = any;
 
@@ -111,6 +112,7 @@ export default {
     const syncTimer = ctx.app ? setInterval(syncProjects, 60_000) : null;
     syncTimer?.unref?.();
     syncProjects();
+    const repository = github(cwd);
     const lsp = languageTools(ctx);
     await ctx.tool.hook("execute.before", lsp.before);
     await ctx.tool.hook("execute.after", lsp.after);
@@ -247,17 +249,17 @@ export default {
     const open = new OpenSessions(ctx.storage, (sessionID) => ctx.session.get({ sessionID }), (state) => void registration.events.emit("open", state).catch(() => {}));
     const handlers: Record<string, (input: Json) => Promise<Json>> = {
       "limits": async (input) => (await limits(input?.refresh === true)).map((plan) => ({ ...plan, windows: plan.windows.map((window) => ({ ...window, clock: window.resetsAt === null ? null : clock(window.resetsAt) })) })),
-      "github.list": ({ kind, search, state, limit }) => github.list(cwd, kind, search ?? "", state, limit),
-      "github.diff": ({ number }) => github.diff(cwd, number),
-      "github.act": async ({ kind, number, act }) => ({ text: await github.act(cwd, kind, number, act) }),
-      "github.choices": ({ kind }) => github.choices(cwd, kind),
-      "github.item": ({ kind, number }) => github.item(cwd, kind, number),
-      "github.comment": async ({ kind, number, body }) => { await github.comment(cwd, kind, number, body); return {}; },
+      "github.list": ({ kind, search, state, limit }) => repository.list(kind, search ?? "", state, limit),
+      "github.diff": ({ number }) => repository.diff(number),
+      "github.act": async ({ kind, number, act }) => ({ text: await repository.act(kind, number, act) }),
+      "github.choices": ({ kind }) => repository.choices(kind),
+      "github.item": ({ kind, number }) => repository.item(kind, number),
+      "github.comment": async ({ kind, number, body }) => { await repository.comment(kind, number, body); return {}; },
       "computers.list": async () => (await computers.list()).map(({ name, url }) => ({ name, url })),
       // With an invite the other computer links back. When it can't, the link still works one way.
       "computers.link": async ({ link, invite }) => {
         const name = await computers.link(link);
-        const problem = invite === undefined ? "OpenCode here couldn't make a pairing code" : await computers.invite(name, invite).then(() => null, (error) => (error instanceof Error ? error.message : String(error)));
+        const problem = invite === undefined ? "OpenCode here couldn't make a pairing code" : await computers.invite(name, invite).then(() => null, (error) => said(error));
         return { name, problem };
       },
       "computers.back": async (input) => { await computers.back(input); return {}; },
@@ -306,7 +308,7 @@ export default {
     };
     const registration = await ctx.rpc.register(Rpc, Object.fromEntries(methods.map((name) => [name, async (input: Json) => {
       // OpenCode answers a handler that throws with "RPC call failed" and drops the reason, so failures travel as data.
-      try { return JSON.parse(JSON.stringify({ value: await handlers[name]!(input ?? {}) })); } catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
+      try { return JSON.parse(JSON.stringify({ value: await handlers[name]!(input ?? {}) })); } catch (error) { return { error: said(error) }; }
     }])));
 
     // The desktop window opens the password box; the secret itself only ever goes back over RPC.

@@ -4,6 +4,7 @@ import type { Computers } from "./computers.ts";
 import { duration, type Limits, type Window } from "./limits.ts";
 import type { Moves } from "./move.ts";
 import type { permissions } from "./permissions.ts";
+import { said } from "./shared.ts";
 
 type Json = any;
 type Answer = Record<string, Json> | null;
@@ -18,7 +19,6 @@ export interface CommandDeps {
   moves: Pick<Moves, "send">;
 }
 
-const said = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const choice = (key: string, title: string, description: string, options: string[]) => ({ key, type: "string", title, description, required: true, custom: false, options: options.map((value) => ({ value, label: value })) });
 
 const BAR = 10;

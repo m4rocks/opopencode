@@ -75,3 +75,63 @@ test("the original is deleted once all of it is there, and kept when that isn't 
     assert.deepEqual([open(setup.a), open(setup.b), setup.a.sessions.size], [[], [setup.session], 1], what);
   }
 });
+
+test("a message or a new name that comes just before the original is deleted keeps it", async () => {
+  const late = await pair();
+  late.a.fail = (call) => { if (call.endsWith(`${late.session}/inbox`) && late.a.saved.get("moves.sent")?.[late.session]?.stage === "done") late.a.sessions.get(late.session)!.messages.push(said("late")); };
+  await late.a.moves.send(late.session, "there");
+  assert.ok(texts(late.a, late.session)?.includes("late"));
+  const named = await pair();
+  named.b.fail = (call) => { if (call.endsWith("session/import")) named.a.sessions.get(named.session)!.info.title = "Renamed"; };
+  await assert.rejects(named.a.moves.send(named.session, "there"), /went on while it was being moved/);
+  assert.deepEqual([open(named.a), named.b.sessions.size], [[named.session], 0]);
+});
+
+test("under new ids every message is looked for, not counted", async () => {
+  for (const swap of [false, true]) {
+    const { a, b, session, there } = await pair();
+    b.sessions.set(session, { info: { ...a.sessions.get(session)!.info, location: { directory: there }, time: { archived: 1 } }, messages: [said("another")] });
+    b.fail = (call) => { if (swap && call.endsWith("move.holds")) [...b.sessions.values()].find((each) => each.info.id !== session)!.messages.splice(1, 1, said("instead")); };
+    await a.moves.send(session, "there");
+    assert.equal(a.sessions.has(session), swap);
+  }
+});
+
+test("a session that took the id meanwhile isn't deleted", async () => {
+  const { a, b, session, there } = await pair();
+  b.fail = (call) => { if (call.endsWith("session/import")) b.sessions.set(session, { info: { ...a.sessions.get(session)!.info, location: { directory: there } }, messages: [said("other")] }); };
+  await assert.rejects(a.moves.send(session, "there"), /already exists/);
+  assert.deepEqual([open(a), texts(b, session)], [[session], ["other"]]);
+});
+
+test("an ignored file made in the new worktree keeps it from being taken back", async () => {
+  const { a, b, there, session } = await pair();
+  put(there, "keep.txt", "other work\n");
+  let folder = "";
+  a.fail = (call) => { if (call.startsWith("PATCH") && folder === "") { folder = b.sessions.get(session)!.info.location.directory; put(folder, ".env", "mine"); a.sessions.get(session)!.messages.push(said("more")); } };
+  await assert.rejects(a.moves.send(session, "there"), /went on/);
+  assert.notEqual(folder, there);
+  assert.equal(get(folder, ".env").toString(), "mine");
+  assert.deepEqual([open(a), b.sessions.size], [[session], 0]);
+});
+
+test("news whose answer got lost isn't told twice", async () => {
+  const { a, b, session } = await pair();
+  a.inbox.push({ type: "synthetic", payload: { text: "checked" } });
+  let lost = false;
+  b.fail = (call) => { if (call.endsWith("/synthetic") && !lost) { lost = true; b.inbox.push({ type: "synthetic", payload: { text: "checked" } }); return "drop"; } };
+  await a.moves.send(session, "there");
+  assert.deepEqual(b.news.map((each) => each.text), ["checked"]);
+});
+
+test("a copy that couldn't be taken back is taken back by the next try", async () => {
+  const { a, b, session } = await pair();
+  const child = structuredClone(a.sessions.get(session)!);
+  Object.assign(child.info, { id: "ses_sub", parentID: session }); child.messages = [said("child")];
+  a.sessions.set("ses_sub", child);
+  b.fail = (call) => { if (call.endsWith("session/import") && b.sessions.has(session)) throw new Error("disk full"); if (call.startsWith("DELETE")) throw new Error("busy"); };
+  await assert.rejects(a.moves.send(session, "there"), /disk full.*Taking back what had arrived failed too.*busy/s);
+  b.fail = () => {};
+  await a.moves.send(session, "there");
+  assert.equal([...b.sessions.values()].filter((each) => !each.info.parentID).length, 1);
+});

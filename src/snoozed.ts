@@ -2,6 +2,8 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
+import { plain } from "./shared.ts";
+
 type Json = any;
 /** The database is a few megabytes. Far beyond that it is something else, and not worth copying. */
 const MOST = 256 * 1024 * 1024;
@@ -11,9 +13,9 @@ export interface SavedAccept { on: boolean; projects: Record<string, boolean> }
 /** Null when it can't be told; it is never guessed. */
 export async function savedAccept(dir: string): Promise<SavedAccept | null> {
   try {
-    const saved = (await stateOf(dir, ["settings.v3"]))?.map((row) => JSON.parse(row.value)?.permissions).find(isObject);
+    const saved = (await stateOf(dir, ["settings.v3"]))?.map((row) => JSON.parse(row.value)?.permissions).find(plain);
     if (typeof saved?.autoApprove !== "boolean") return null;
-    const projects: Json = isObject(saved.autoApproveProjects) ? saved.autoApproveProjects : {};
+    const projects: Json = plain(saved.autoApproveProjects) ? saved.autoApproveProjects : {};
     return { on: saved.autoApprove, projects: Object.fromEntries(Object.entries(projects).filter((each): each is [string, boolean] => typeof each[1] === "boolean")) };
   } catch {
     return null;
@@ -33,10 +35,28 @@ export async function savedTabs(dir: string): Promise<SavedTabs | null> {
   try { return rows && parse(rows); } catch { return null; }
 }
 
-/** Rows of the app's own record, read from a copy. */
-async function stateOf(dir: string, keys: string[]): Promise<Array<{ key: string; value: string }> | null> {
+type Row = { key: string; value: string };
+const KEYS = ["settings.v3", "tabs", "rune.snoozedTabs", "rune.settings"];
+/** What was last read, and the files as they were just before. */
+const last = new Map<string, { stamp: string; rows: Promise<Row[] | null> }>();
+
+/** Rows of the app's own record. Windows ask every few seconds, and it is only read again once it changed. */
+async function stateOf(dir: string, keys: string[]): Promise<Row[] | null> {
   if (basename(dirname(dir)) !== "plugin-data") return null;
   const database = join(dir, "..", "..", "opencode.sqlite");
+  const stamps = await Promise.all([database, `${database}-wal`].map((path) => stat(path, { bigint: true }).then((at) => `${at.ino} ${at.size} ${at.mtimeNs} ${at.ctimeNs}`, () => "")));
+  // Windows writes down late when an open file was changed.
+  const stamp = process.platform === "win32" ? "" : stamps.join();
+  let known = last.get(database);
+  if (known === undefined || stamp === "" || known.stamp !== stamp) last.set(database, known = { stamp, rows: readState(database) });
+  const rows = await known.rows;
+  // It may only have been in the way of a write.
+  if (rows === null && last.get(database) === known) last.delete(database);
+  return rows?.filter((row) => keys.includes(row.key)) ?? null;
+}
+
+/** Read from a copy. */
+async function readState(database: string): Promise<Row[] | null> {
   let folder = "";
   try {
     if ((await stat(database)).size > MOST) return null;
@@ -47,15 +67,13 @@ async function stateOf(dir: string, keys: string[]): Promise<Array<{ key: string
     await writeFile(copy, await readFile(database), { mode: 0o600 });
     const log = await readFile(`${database}-wal`).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
     if (log) await writeFile(`${copy}-wal`, log, { mode: 0o600 });
-    return await query(copy, `select key, value from state where key in (${keys.map((key) => `'${key}'`).join(", ")})`);
+    return await query(copy, `select key, value from state where key in (${KEYS.map((key) => `'${key}'`).join(", ")})`);
   } catch {
     return null;
   } finally {
     if (folder) await rm(folder, { recursive: true, force: true }).catch(() => {});
   }
 }
-
-const isObject = (value: Json) => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Throws, or answers with nothing, at anything unexpected: a guess here could archive a snoozed session. */
 function parse(rows: Array<{ key: string; value: string }>): SavedTabs | null {
@@ -64,10 +82,10 @@ function parse(rows: Array<{ key: string; value: string }>): SavedTabs | null {
   const strips = values("tabs");
   const away = values("rune.snoozedTabs").filter((list) => list !== null);
   if (settings.length + strips.length === 0) return null;
-  if (!settings.every((each) => isObject(each) && [undefined, true, false].includes(each.snoozeTabs))) return null;
+  if (!settings.every((each) => plain(each) && [undefined, true, false].includes(each.snoozeTabs))) return null;
   const tabs: Json[] = strips.flat();
   const snoozed: Json[] = away.flat().map((each) => each?.tab);
-  const known = (tab: Json) => isObject(tab) && typeof tab.type === "string" && (tab.type !== "session" || typeof tab.sessionId === "string");
+  const known = (tab: Json) => plain(tab) && typeof tab.type === "string" && (tab.type !== "session" || typeof tab.sessionId === "string");
   if (!tabs.every(known) || !snoozed.every((tab) => known(tab) && typeof tab.sessionId === "string")) return null;
   return {
     on: away.length > 0 || settings.some((each) => each.snoozeTabs === true),
@@ -77,7 +95,7 @@ function parse(rows: Array<{ key: string; value: string }>): SavedTabs | null {
 }
 
 /** OpenCode's server runs on Bun, and the tests on Node. */
-async function query(path: string, sql: string): Promise<Array<{ key: string; value: string }>> {
+async function query(path: string, sql: string): Promise<Row[]> {
   const bun = "bun" in process.versions;
   const module: Json = await import(bun ? "bun:sqlite" : "node:sqlite");
   const database = bun ? new module.Database(path) : new module.DatabaseSync(path);

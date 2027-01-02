@@ -1,4 +1,5 @@
 import { COMPACT_K } from "./compact.ts";
+import { queue } from "./shared.ts";
 
 type Json = any;
 
@@ -28,11 +29,14 @@ export interface PluginSettings {
 
 const KEY = "settings";
 const compactable = (value: unknown) => value === null || (Number.isInteger(value) && (value as number) >= COMPACT_K.least && (value as number) <= COMPACT_K.most);
-const lock: { last: Promise<unknown> } = ((globalThis as Json).__opopencode_settings ??= { last: Promise.resolve() });
-const alone = <T>(work: () => Promise<T>): Promise<T> => {
-  const next = lock.last.catch(() => {}).then(work);
-  lock.last = next;
-  return next;
+const alone = queue("settings");
+const SWITCH = [(value: unknown) => typeof value === "boolean", "true or false"] as const;
+/** What each setting may be. */
+const RULES: Record<keyof PluginSettings, readonly [(value: any) => boolean, string]> = {
+  autoHideMissing: SWITCH, showLeft: SWITCH, limitNudge: SWITCH, cacheNotice: SWITCH, noCredits: SWITCH, checkDone: SWITCH,
+  onLimit: [(value) => ON_LIMIT.includes(value), "wait, switch or stop"],
+  backup: [(value) => value === null || (typeof value === "string" && /^[^/\s]+\/\S+$/.test(value)), "provider/model, or null"],
+  compactAt: [compactable, `a whole number from ${COMPACT_K.least} to ${COMPACT_K.most}, in thousands of tokens`],
 };
 
 /** The options of this plugin: defaults from opencode.json, overridden by the OPopencode settings page. */
@@ -63,28 +67,11 @@ export class Settings {
 
   set(patch: Json): Promise<PluginSettings> {
     if (patch === null || typeof patch !== "object" || Array.isArray(patch)) throw new Error("Settings have to be an object");
-    if ("autoHideMissing" in patch && typeof patch.autoHideMissing !== "boolean") throw new Error("autoHideMissing has to be true or false");
-    if ("onLimit" in patch && !ON_LIMIT.includes(patch.onLimit)) throw new Error("onLimit has to be wait, switch or stop");
-    if ("backup" in patch && patch.backup !== null && !(typeof patch.backup === "string" && /^[^/\s]+\/\S+$/.test(patch.backup))) throw new Error("backup has to be provider/model, or null");
-    if ("showLeft" in patch && typeof patch.showLeft !== "boolean") throw new Error("showLeft has to be true or false");
-    if ("limitNudge" in patch && typeof patch.limitNudge !== "boolean") throw new Error("limitNudge has to be true or false");
-    if ("cacheNotice" in patch && typeof patch.cacheNotice !== "boolean") throw new Error("cacheNotice has to be true or false");
-    if ("noCredits" in patch && typeof patch.noCredits !== "boolean") throw new Error("noCredits has to be true or false");
-    if ("checkDone" in patch && typeof patch.checkDone !== "boolean") throw new Error("checkDone has to be true or false");
-    if ("compactAt" in patch && !compactable(patch.compactAt)) throw new Error(`The Auto-compact limit has to be a whole number from ${COMPACT_K.least} to ${COMPACT_K.most}, in thousands of tokens`);
+    // What this version doesn't know is left out.
+    const known = Object.entries(patch).filter(([name]) => Object.hasOwn(RULES, name));
+    for (const [name, value] of known) { const [fits, wanted] = RULES[name as keyof PluginSettings]; if (!fits(value)) throw new Error(`${name === "compactAt" ? "The Auto-compact limit" : name} has to be ${wanted}`); }
     return alone(async () => {
-      const saved: Json = (await this.store.get(KEY)) ?? {};
-      const next: Json = { ...saved };
-      if ("autoHideMissing" in patch) next.autoHideMissing = patch.autoHideMissing;
-      if ("onLimit" in patch) next.onLimit = patch.onLimit;
-      if ("backup" in patch) next.backup = patch.backup;
-      if ("showLeft" in patch) next.showLeft = patch.showLeft;
-      if ("limitNudge" in patch) next.limitNudge = patch.limitNudge;
-      if ("cacheNotice" in patch) next.cacheNotice = patch.cacheNotice;
-      if ("noCredits" in patch) next.noCredits = patch.noCredits;
-      if ("checkDone" in patch) next.checkDone = patch.checkDone;
-      if ("compactAt" in patch) next.compactAt = patch.compactAt;
-      await this.store.set(KEY, next);
+      await this.store.set(KEY, { ...(await this.store.get(KEY)), ...Object.fromEntries(known) });
       return this.read();
     });
   }

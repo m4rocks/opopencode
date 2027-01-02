@@ -23,5 +23,5 @@ export interface Core {
   "sync.record": { in: { id: string; items: Record<string, { hash: string; size: number; time: number; origin: string; deleted: boolean; seen?: string | null; left?: { path: string[]; whole: boolean }[] | null }>; pending: string[]; found: Record<string, { hash: string; mtime: number; size: number }>; outOfReach: string[]; skipped: string[]; unreadConfig: boolean; gone: boolean; now: number }; out: { items: Record<string, { hash: string; size: number; time: number; origin: string; deleted: boolean; seen?: string | null; left?: { path: string[]; whole: boolean }[] | null }>; pending: string[] } };
   "move.inside": { in: string; out: boolean };
   "move.refused": { in: { path: string; mode: string }[]; out: string | null };
-  "move.arrived": { in: { here: { id: string; messages: string[] }[]; there: { id: string; messages: string[] }[]; renamed: boolean }; out: boolean };
+  "move.arrived": { in: { here: { id: string; messages: string[] }[]; there: { id: string; messages: string[] }[] }; out: boolean };
 }

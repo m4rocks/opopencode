@@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
 
 import { core } from "./core.ts";
 import type { Core } from "./core-types.ts";
+import { queue, said } from "./shared.ts";
 import * as block from "./write-block.ts";
 
 type Json = any;
@@ -23,8 +24,6 @@ type Held = Choice & { dir: string };
 interface Stored { sessions: Record<string, Held>; next: Choice & { time: number } }
 
 interface Shared {
-  /** Changes to the stored choices, one after the other. */
-  changes: Promise<unknown>;
   /** The session each one that ran a tool goes by. */
   roots: Map<string, string>;
   /** Which tool made a call, to tell a write from a read of something outside. */
@@ -32,9 +31,10 @@ interface Shared {
   listeners: Set<() => void>;
 }
 // OpenCode loads the plugin once per project folder; the choices are one.
-const shared: Shared = ((globalThis as Json).__opopencode_permissions3 ??= { changes: Promise.resolve(), roots: new Map(), calls: new Map(), listeners: new Set() });
+const shared: Shared = ((globalThis as Json).__opopencode_permissions3 ??= { roots: new Map(), calls: new Map(), listeners: new Set() });
 
 const KEY = "permissions";
+const alone = queue(KEY);
 const OFF: Choice = { auto: null, lock: false };
 /** What of a request the lock has to look at the disk for. Without it the core refuses them. */
 const PLACES = new Set(["edit", "external_directory", "opencode_session_move"]);
@@ -55,9 +55,7 @@ export function permissions(ctx: Json) {
     return all;
   };
   const change = <T>(work: (all: Stored) => T): Promise<T> => {
-    const next = shared.changes.catch(() => {}).then(async () => { const all = await stored(); const result = work(all); await ctx.storage.set(KEY, all); return result; });
-    shared.changes = next;
-    return next;
+    return alone(async () => { const all = await stored(); const result = work(all); await ctx.storage.set(KEY, all); return result; });
   };
   const session = async (id: string) => { const found = await ctx.session.get({ sessionID: id }); return found?.data ?? found; };
 
@@ -108,16 +106,18 @@ export function permissions(ctx: Json) {
         const path = edit ? resource : resource.replace(/[\\/]\*+$/, "");
         const full = resolve(held.at, path);
         const real = block.real(full);
+        // `x:/etc` is a paired machine here, and the core takes one letter for a Windows drive.
+        const away = process.platform !== "win32" && /^[\w.-]:/.test(path);
         return {
           path, project: real === rules.project,
-          inside: [rules.project, ...rules.worktrees].some((root) => block.within(real, root)), worktree: block.movable(rules, real),
+          inside: !away && [rules.project, ...rules.worktrees].some((root) => block.within(real, root)), worktree: block.movable(rules, real),
           // The Plan agent's own folder for its plans. A relative path is the session's folder now, which may have moved since.
-          refused: edit ? block.outsideRules(rules, full, [join(homedir(), ".opencode", "plan")]) : null,
+          refused: !edit ? null : away ? "That file is on another machine" : block.outsideRules(rules, full, event.agent === "plan" ? [join(homedir(), ".opencode", "plan")] : []),
         };
       });
       return { places, plain: block.plainWorktrees(held.dir), same: typeof moved === "string" && (await of(moved)).root === held.root };
     } catch (error) {
-      return { problem: error instanceof Error ? error.message : String(error), places: [], plain: false, same: false };
+      return { problem: said(error), places: [], plain: false, same: false };
     }
   }
 

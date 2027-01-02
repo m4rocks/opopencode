@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { Agent, initialize } from "./acp-client.ts";
 import { answerOf, blocksOf, callID, card, formOf, permissionsOf, resultOf } from "./cards.ts";
 import { type Offered, ownCall, SERVER, ToolServer, WAIT } from "./mcp.ts";
+import { said } from "./shared.ts";
 import { object, text as field } from "./tools.ts";
 import { toolless } from "./toolless.ts";
 import { wrap } from "./write-block.ts";
@@ -506,7 +507,7 @@ class Chat {
           clearTimeout(this.timer);
           if (this.single) this.stop();
           // The process is only kept warm; an idle one ends and the next message resumes its session.
-          this.timer = setTimeout(() => { if (this.prompts === 0 && this.step === null) this.stop(); }, IDLE);
+          this.timer = setTimeout(() => { if (this.step === null && (this.prompts === 0 || this.cancelled)) this.stop(); }, IDLE);
           this.timer.unref();
           try { controller.close(); } catch {}
         };
@@ -525,6 +526,8 @@ class Chat {
         this.abort = drop = abort;
         options.abortSignal?.addEventListener("abort", abort, { once: true });
         controller.enqueue({ type: "stream-start", warnings: [] });
+        // No listener hears of a stop that came before it.
+        if (options.abortSignal?.aborted) abort();
         const before = this.gate;
         let pass = () => {};
         this.gate = new Promise((resolve) => { pass = resolve; });
@@ -532,6 +535,8 @@ class Chat {
         try {
           // A stopped turn has to be over first, or this message would join it.
           if (this.cancelled) await this.settled();
+          // This one may have been stopped while it waited, and then nothing needs to start.
+          if (over) return;
           if (this.agent !== null && this.prompts === 0 && await this.outdated()) this.stop();
           if (this.agent === null || this.agent.closed) await this.start();
           const { any: resumed, missed } = this.take(options.prompt);
@@ -614,6 +619,9 @@ class Chat {
     this.missed = [];
   }
 
+  /** For good: whoever still reads its answer is told that there is no more. */
+  end() { this.abort(); this.stop(); }
+
   stop() { clearTimeout(this.timer); this.agent?.stop(); this.agent = null; this.tools?.close(); this.tools = null; this.prompts = 0; this.cancelled = false; }
 }
 
@@ -651,8 +659,11 @@ export function languageModel(kindID: string, model: string, host: Host): Json {
     }
     // Titles and summaries are requests of their own. In the chat's session they would become part of the conversation.
     if (headers["x-opopencode-kind"] !== "primary") {
+      // Antigravity has no tools there at all. Another agent keeps its own, which the lock has to hold as in the chat.
+      const chatID = headers["x-opopencode-session"];
+      const held = kindID === AGY || !chatID ? { locked: async () => null, holding: async () => null } : { locked: () => host.locked(chatID), holding: (_: string, files: Files) => host.holding(chatID, files) };
       const quiet = kindID === AGY ? { ...kind, args: [...kind.args, "--gemini-dir", await toolless()] } : kind;
-      const once = new Chat(quiet, `once-${randomUUID()}`, { ...host, load: async () => undefined, save: async () => {}, wake: async () => {}, settle: async () => {}, refer: async () => [], tools: () => [], auto: async () => false, locked: async () => null, holding: async () => null, messageOf: async () => undefined, permit: async () => { throw new Error("no tools"); }, ask: async () => null }, true);
+      const once = new Chat(quiet, `once-${randomUUID()}`, { ...host, load: async () => undefined, save: async () => {}, wake: async () => {}, settle: async () => {}, refer: async () => [], tools: () => [], auto: async () => false, ...held, messageOf: async () => undefined, permit: async () => { throw new Error("no tools"); }, ask: async () => null }, true);
       return { stream: once.run(options, { ...want, mode: undefined }) };
     }
     const key = `${kindID}:${sessionID}`;
@@ -685,7 +696,7 @@ export const interrupt = (sessionID: string, at: number) => { for (const [, chat
 export const left = (sessionID: string, at: number) => { for (const [, chat] of chatsOf(sessionID)) chat.left(at); };
 export const relock = () => { for (const chat of chats.values()) void chat.relock().catch(() => {}); };
 export const remode = () => { for (const chat of chats.values()) void chat.remode().catch(() => {}); };
-export const endChat = (sessionID: string) => { codes.delete(sessionID); for (const [key, chat] of chatsOf(sessionID)) { chat.stop(); chats.delete(key); } };
+export const endChat = (sessionID: string) => { codes.delete(sessionID); for (const [key, chat] of chatsOf(sessionID)) { chat.end(); chats.delete(key); } };
 
 export interface Offer { models: { id: string; name: string; efforts: string[]; context: number }[]; commands: { name: string; description: string }[]; version?: string; error?: string }
 const offers: Map<string, Promise<Offer>> = ((globalThis as Json).__opopencode_offers ??= new Map());
@@ -711,12 +722,13 @@ export function offerOf(kindID: string, cwd: string, refresh = false): Promise<O
       for (const each of values(option(created.configOptions, "model"))) {
         // Each model has thinking levels of its own, which the agent lists once it is chosen.
         const chosen = await agent.request("session/set_config_option", { sessionId: created.sessionId, configId: "model", value: each.value }, 10_000).catch(() => null);
-        // The model's context size follows in an update of its own.
+        // The model's context size follows in an update of its own, but only when it isn't the last one's. So no update
+        // within this time means the same size, not an unknown one.
         await new Promise((resolve) => setTimeout(resolve, 400));
         models.push({ id: String(each.value), name: String(each.name), efforts: values(option(chosen?.configOptions, "thought_level")).map((level) => String(level.value)), context: size || 200_000 });
       }
       return { models: models.length > 0 ? models : [{ id: "default", name: `${kind.name} default`, efforts: [], context: size || 200_000 }], commands, version: about?.agentInfo?.version };
-    } catch (error) { offers.delete(kindID); return { models: [], commands: [], error: error instanceof Error ? error.message : String(error) }; } finally { agent.stop(); }
+    } catch (error) { offers.delete(kindID); return { models: [], commands: [], error: said(error) }; } finally { agent.stop(); }
   })();
   offers.set(kindID, known);
   return known;

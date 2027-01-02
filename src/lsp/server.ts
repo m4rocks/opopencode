@@ -76,6 +76,9 @@ export class Server {
   private said = "";
   private can: Json = {};
   private syncing: Promise<unknown> = Promise.resolve();
+  /** Calls to open a file, and how many had come when all files were last looked at. */
+  private asked = 0;
+  private looked = 0;
   private idle: NodeJS.Timeout | undefined;
 
   constructor(language: Language, start: Start, onEnd: () => void) {
@@ -197,10 +200,14 @@ export class Server {
 
   /** Tells the server what `file`, and every file it was told of before, holds on disk now, then gives it time to load the project. */
   async open(file: string, signal?: AbortSignal): Promise<string> {
+    const asked = ++this.asked;
     const turn = this.syncing.then(async () => {
       const key = keyOf(pathToFileURL(file).href);
       // Two edits can fall in one tick of the disk's clock, so the file that matters is read every time.
-      for (const [at, doc] of this.docs) await this.update(doc, at === key);
+      // The others are looked at once for all the calls that wait, not once for each.
+      const others = this.looked < asked;
+      if (others) this.looked = this.asked;
+      for (const [at, doc] of this.docs) if (others || at === key) await this.update(doc, at === key);
       if (!this.docs.has(key)) await this.update({ file, uri: pathToFileURL(file).href, languageId: languageID(this.language, file), version: 0, stamp: "", text: "", published: 0, edits: 0 });
       const doc = this.docs.get(key);
       if (doc === undefined) throw new Error(`${file} can't be read, or is over 5 MB`);

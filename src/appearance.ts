@@ -1,4 +1,5 @@
 import { type Computer, plugin, type Store } from "./computers.ts";
+import { queue, said } from "./shared.ts";
 
 type Json = any;
 export interface Scheme { scheme: string; time: number }
@@ -14,18 +15,15 @@ const newer = (a: Scheme, than: Scheme) => a.time > than.time || (a.time === tha
 const after = (time: number) => Math.max(Date.now(), time + 1);
 const look = (value: Json): Look => Object.fromEntries(["theme", "font", "code"].flatMap((name) => (typeof value?.[name] === "string" ? [[name, value[name].slice(0, 100)]] : [])));
 
-// One writer across folders.
-const queue: { last: Promise<unknown> } = ((globalThis as Json).__opopencode_scheme ??= { last: Promise.resolve() });
+const alone = queue("scheme");
 export function publishScheme(store: Store, next: Scheme): Promise<Scheme> {
-  const write = queue.last.catch(() => {}).then(async () => {
+  return alone(async () => {
     if (!valid(next)) throw new Error("Invalid scheme");
     const old: Scheme | undefined = await store.get("appearance");
     if (old && !newer(next, old)) return old;
     await store.set("appearance", { scheme: next.scheme, time: next.time });
     return next;
   });
-  queue.last = write;
-  return write;
 }
 
 /** What another computer reads from this one. */
@@ -45,7 +43,8 @@ const askPeer: Ask = (computer, method, input) => plugin(computer, method, input
 export async function syncScheme(store: Store, computers: Computer[], input: Json, ask: Ask = askPeer): Promise<Scheme & { peers: Peer[] }> {
   const mine: Scheme = { scheme: input.scheme, time: input.time };
   if (!valid(mine)) throw new Error("Invalid scheme");
-  if (input.look) await store.set("appearance.look", look(input.look));
+  // Every window asks every few seconds.
+  if (input.look && JSON.stringify(look(await store.get("appearance.look"))) !== JSON.stringify(look(input.look))) await store.set("appearance.look", look(input.look));
   let stored = await publishScheme(store, mine);
   // The user just chose this, or keeps this computer out: it goes past whatever was there.
   if (stored.scheme !== mine.scheme && (input.edited === true || mine.scheme === "off")) stored = await publishScheme(store, { scheme: mine.scheme, time: after(stored.time) });
@@ -55,7 +54,7 @@ export async function syncScheme(store: Store, computers: Computer[], input: Jso
       const value = await ask(computer, "scheme.get", {});
       return { computer, value: valid(value) ? value : null, peer: { name: computer.name, ...look((value as Json)?.look) } as Peer };
     } catch (error) {
-      return { computer, value: undefined, peer: { name: computer.name, problem: error instanceof Error ? error.message : String(error) } as Peer };
+      return { computer, value: undefined, peer: { name: computer.name, problem: said(error) } as Peer };
     }
   }));
   let best = stored;
@@ -65,7 +64,7 @@ export async function syncScheme(store: Store, computers: Computer[], input: Jso
   await Promise.all(found.map(async ({ computer, value, peer }) => {
     // Unreachable, or kept out of it by its user. One that was never asked anything has nothing yet.
     if (value === undefined || value?.scheme === "off" || best.scheme === "off" || (value && !newer(best, value))) return;
-    await ask(computer, "scheme.set", { scheme: best.scheme, time: best.time }).catch((error) => { peer.problem = error instanceof Error ? error.message : String(error); });
+    await ask(computer, "scheme.set", { scheme: best.scheme, time: best.time }).catch((error) => { peer.problem = said(error); });
   }));
   return { scheme: best.scheme, time: best.time, peers: found.map((each) => each.peer) };
 }

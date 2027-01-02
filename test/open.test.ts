@@ -754,3 +754,17 @@ test("only the server that windows use opens what is written to, not an editor's
   assert.equal(servesWindows(["opencode", "serve", "--stdio", "--port", "0"]), false);
   assert.equal(servesWindows(["opencode", "acp"]), false);
 });
+
+test("the app's record is copied once, until it changes", { skip: process.platform === "win32" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "app-"));
+  const held = new DatabaseSync(join(root, "opencode.sqlite"));
+  try {
+    held.exec("pragma locking_mode = exclusive; pragma journal_mode = wal; create table state (name text, key text, value text)");
+    const save = (...ids: string[]) => { held.exec("delete from state"); held.prepare("insert into state values ('', 'tabs', ?)").run(JSON.stringify(ids.map((sessionId) => ({ type: "session", sessionId })))); };
+    const dir = join(root, "plugin-data", "opopencode");
+    save("ses_a");
+    const all = await Promise.all([1, 2, 3].map(() => savedTabs(dir)));
+    for (const each of all) assert.deepEqual(each?.tabs, ["ses_a"]);
+    for (const id of ["ses_b", "ses_c", "ses_d"]) { save(id); assert.deepEqual((await savedTabs(dir))?.tabs, [id]); }
+  } finally { held.close(); rmSync(root, { recursive: true, force: true }); }
+});

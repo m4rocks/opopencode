@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import test from "node:test";
 
 import { Turn, unseen } from "../src/acp.ts";
@@ -51,6 +52,11 @@ test("files outside the project ask as external", () => {
   assert.deepEqual(actions({ kind: "execute", rawInput: { CommandLine: "ls", Cwd: ".." } }), ["external_directory", "shell"]);
   assert.deepEqual(permissionsOf({ kind: "execute", rawInput: { CommandLine: "rm -rf x" } }, cwd)[0]!.resources, ["rm -rf x"]);
   assert.deepEqual(permissionsOf({ kind: "execute", rawInput: { CommandLine: "git status && rm -rf ../x" } }, cwd)[0]!.resources, ["git status && rm -rf ../x", "git status", "rm -rf ../x"]);
+});
+
+test("a path the agent names in args is asked about like any other", () => {
+  assert.deepEqual(permissionsOf({ kind: "read", args: { path: resolve("/elsewhere/x") } }, resolve("/work")).map((each) => each.action), ["external_directory", "read"]);
+  assert.deepEqual(permissionsOf({ kind: "execute", args: { command: "ls", cwd: resolve("/elsewhere") } }, resolve("/work")).map((each) => each.action), ["external_directory", "shell"]);
 });
 
 test("a typed answer goes to the question's other field", () => {
@@ -167,7 +173,7 @@ test("a limit that is known outlives a bad answer, until it resets", async () =>
   await read();
   answer = async () => { throw new Error("no answer"); };
   // The page says what went wrong, and a waiting chat still knows when to go on.
-  for (let times = 0; times < 2; times++) assert.deepEqual(await read(), [{ id: "vibe", name: "Vibe", windows: [], error: "no answer" }]);
+  for (let times = 0; times < 2; times++) assert.deepEqual(await read(times === 0), [{ id: "vibe", name: "Vibe", windows: [week(100, at)], error: "no answer" }]);
   assert.deepEqual(limitsOf("mistral-vibe")?.windows, [week(100, at)]);
   assert.equal(resetOf(limitsOf("mistral-vibe")), at);
   // One that has reset since isn't kept, or every question would read anew.

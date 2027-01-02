@@ -7,7 +7,7 @@
 function setup(ctx, shared) {
 	const { ui, call, here, attempt, weak, Embeds, Theme, System, Layout } = shared;
 	const githubPage = require("./github.page.js");
-	const github = { id: null, where: null, error: "", ready: false };
+	const github = { id: null, where: null, error: "", ready: false, turn: 0 };
 	function post(payload) {
 		if (github.id) Embeds.PostMessage(github.id, payload);
 	}
@@ -27,7 +27,11 @@ function setup(ctx, shared) {
 			return;
 		}
 		github.ready = false;
-		github.id = await Embeds.CreateAsync({ html: githubPage, title: "GitHub", backgroundColor: "bg-base" });
+		const turn = ++github.turn;
+		const made = await Embeds.CreateAsync({ html: githubPage, title: "GitHub", backgroundColor: "bg-base" });
+		// Another project was shown meanwhile, and has its own.
+		if (turn !== github.turn) return Embeds.Close(made);
+		github.id = made;
 		// The app downloads its web engine on first use, and a view made before that stays blank.
 		const id = github.id;
 		task.delay(20, () => {

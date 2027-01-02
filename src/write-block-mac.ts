@@ -27,7 +27,8 @@ sessions='__SESSIONS__'
 [ -z "$spec" ] && [ -n "$OPENCODE_SESSION_ID" ] && spec=$sessions/$OPENCODE_SESSION_ID
 unset OPOPENCODE_SPEC OPOPENCODE_SHELL OPOPENCODE_SESSIONS
 [ -z "$spec" ] && exec "$real" "$@"
-case "$spec" in "$sessions"/*) ;; *) echo "OPopencode couldn't tell whether this command may write outside the project, so it did not run." >&2; exit 126;; esac
+name=\${spec#"$sessions"/}
+case "$name" in "$spec"|*/*) spec=;; esac
 [ -f "$spec" ] || { echo "OPopencode couldn't tell whether this command may write outside the project, so it did not run." >&2; exit 126; }
 read -r first < "$spec"
 [ "$first" = open ] && exec "$real" "$@"
@@ -48,9 +49,10 @@ const lexical = (path: string) => (dirname(resolve(path)) === resolve(path) ? re
 const subpaths = (paths: string[]) => [...new Set(paths.map((path) => `(subpath ${quoted(path)})`))];
 const rule = (what: string, filters: string[]) => (filters.length === 0 ? [] : [`(${what} ${filters.join(" ")})`]);
 
+let cache: string[] | undefined;
 function userCache(): string[] {
   try {
-    return [execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8", timeout: 5_000 }).trim()].filter(Boolean);
+    return cache ??= [execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8", timeout: 5_000 }).trim()].filter(Boolean);
   } catch {
     return [];
   }

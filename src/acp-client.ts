@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 
+import { run } from "./run.ts";
+
 type Json = any;
 
 /** One agent process speaking JSON-RPC lines: ACP agents, and `codex app-server`, which frames the same way. */
@@ -13,7 +15,7 @@ export class Agent {
   onRequest: (method: string, params: Json) => Promise<Json> = async () => { throw new Error("not supported"); };
 
   constructor(program: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) {
-    this.child = spawn(program, args, { cwd: options.cwd, env: { ...process.env, ...options.env }, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+    this.child = spawn(program, args, { cwd: options.cwd, env: { ...process.env, ...options.env }, windowsHide: true, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "ignore"] });
     const end = (why: string) => {
       if (this.closed) return;
       this.closed = true;
@@ -64,7 +66,19 @@ export class Agent {
 
   notify(method: string, params: Json) { this.write({ jsonrpc: "2.0", method, params }); }
 
-  stop() { this.child.stdin!.end(); setTimeout(() => this.child.kill(), 500).unref(); }
+  /** Ends it, and what it started, which can outlive it. */
+  stop() {
+    this.child.stdin!.end();
+    const { pid } = this.child;
+    if (pid === undefined) return;
+    const end = (signal: NodeJS.Signals) => {
+      if (process.platform !== "win32") { try { process.kill(-pid, signal); } catch { /* All gone. */ } return; }
+      // The number of a program that has ended may be another one's by now.
+      if (this.child.exitCode === null && this.child.signalCode === null) void run("taskkill", ["/pid", String(pid), "/T", "/F"]).catch(() => this.child.kill());
+    };
+    setTimeout(() => end("SIGTERM"), 500).unref();
+    if (process.platform !== "win32") setTimeout(() => end("SIGKILL"), 3_000).unref();
+  }
 }
 
 export const initialize = { protocolVersion: 1, clientInfo: { name: "opopencode", version: "0.0.1" }, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } } };
