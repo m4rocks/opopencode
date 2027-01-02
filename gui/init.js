@@ -8,6 +8,20 @@ const ID = "opopencode";
 
 module.exports = plugin.defineWindow((ctx) => {
 	const { Server, Servers, Sessions, Dialog, Toast, Composer, Layout, Embeds, Images, Models, System, Tabs, Theme } = ctx.services;
+	const dataDir = ctx.GetService("App").PluginDataDir();
+	const told = ctx.GetService("Store").Memory("told", {});
+	/** Once for all windows of this launch. */
+	function tellOnce(key, toast) {
+		if (told.Get()[key]) return;
+		told.Set(Object.assign({}, told.Get(), { [key]: true }));
+		Toast.Show(Object.assign({ duration: 15000 }, toast));
+	}
+	// In a session of another computer the app takes this from there, unless it has a copy of its own (src/window.ts).
+	// Such a borrowed one reaches nothing on this computer, so it leaves everything to the copy.
+	if (/(^|[\\/])srv_[^\\/]*$/.test(dataDir)) {
+		tellOnce("borrowed", { title: "OPopencode is off in this session", description: "Sessions of other computers need OPopencode on this one too. If it is installed, restart OpenCode." });
+		return;
+	}
 	const changed = ctx.CreateSignal();
 	function events(name) {
 		try { return Server.OnEvent(name, { server: "*" }); }
@@ -60,14 +74,22 @@ module.exports = plugin.defineWindow((ctx) => {
 
 	// --- Data the panel shows ----------------------------------------------------------------------------------------
 
-	const state = { limits: null, computers: null, linked: null, synced: {}, busy: "" };
+	const state = { limits: null, away: null, computers: null, linked: null, synced: {}, busy: "" };
 	/** What each plan's line in the sidebar shows: nothing, or one model group instead of the tightest of all. */
 	const shown = ctx.GetService("Store").Value("usage", {});
 	const link = ctx.CreateEditor();
 	const updates = updatesPage.setup(ctx, { ui, callHome, attempt, task, changed, say, Dialog });
 
 	async function loadLimits(refresh) {
-		state.limits = await callHome("limits", { refresh: refresh === true });
+		const input = { refresh: refresh === true };
+		const { server } = here();
+		// A session of a linked computer uses the plans that one is signed in to.
+		const away = server === home().server ? Promise.resolve(null) : call("limits", input, { server }).then((plans) => ({ server, plans }), () => null);
+		state.limits = await callHome("limits", input);
+		changed.Fire();
+		const found = await away;
+		if (here().server !== server) return;
+		state.away = found;
 		changed.Fire();
 	}
 	async function loadComputers() {
@@ -83,8 +105,14 @@ module.exports = plugin.defineWindow((ctx) => {
 		if (app) app.link(found);
 	}
 
+	async function keepCopy() {
+		const copied = await callHome("window.install", { dir: dataDir });
+		if (copied === "new") tellOnce(copied, { title: "Restart OpenCode once", description: "OPopencode then also works in sessions of linked computers." });
+		if (copied === "changed") tellOnce(copied, { title: "OPopencode was updated", description: "Restart OpenCode to use the new version." });
+	}
 	task.spawn(async () => {
 		while (true) {
+			keepCopy().catch(() => {});
 			await loadLimits().catch(() => {});
 			await task.wait(300);
 		}

@@ -1,6 +1,7 @@
 import { endChat, type Host, interrupt, KINDS, languageModel, relock, remode, steer } from "./acp.ts";
 import { addAgents } from "./agents.ts";
 import { plainHistory } from "./cards.ts";
+import { commands } from "./commands.ts";
 import { Computers } from "./computers.ts";
 import * as remote from "./computers.ts";
 import * as github from "./github.ts";
@@ -11,6 +12,7 @@ import { OpenSessions, servesWindows } from "./open.ts";
 import { moveMethods, Moves, moveTools, ownServer } from "./move.ts";
 import { onChange, permissions } from "./permissions.ts";
 import { savedAccept, savedTabs } from "./snoozed.ts";
+import { installWindow } from "./window.ts";
 import { Skills, skillTool } from "./skills.ts";
 import { wrap } from "./write-block.ts";
 import { Sync } from "./sync.ts";
@@ -51,7 +53,7 @@ const methods = [
   "sync.state", "sync.content", "sync.receive", "sync.now", "sync.status",
   "scheme.get", "scheme.set", "scheme.sync",
   "secrets.waiting", "secrets.answer", "permissions.get", "permissions.set", "permissions.native",
-  "sessions.open", "sessions.close", "sessions.snoozed",
+  "sessions.open", "sessions.close", "sessions.snoozed", "window.install",
   "move.send", "move.places", "move.look", "move.receive", "move.finish", "move.discard", "move.holds",
   ...UPDATE_METHODS, ...SKILLS.map((name) => `skills.${name}`),
 ];
@@ -123,6 +125,13 @@ export default {
       if (reset !== null) event.decision = { retry: true, delay: reset - Date.now() + 60_000 };
     });
 
+    const askUser = async (sessionID: string, title: string, fields: Json[]): Promise<Record<string, Json> | null> => {
+      const form = await ctx.session.form.create({ sessionID, title, fields, metadata: { kind: "question", opopencode: true } });
+      return new Promise((resolve) => answers.set(form.id ?? form.data?.id, resolve));
+    };
+    const own = commands({ ask: askUser, limits, switches, computers, moves });
+    await ctx.command.transform((editor: Json) => { for (const each of own) editor.add(each); });
+
     await ctx.permission.hook("evaluate", (event: Json) => switches.evaluate(event, riskOf));
 
     // Their own agent loops have no `skill` tool; OpenCode's models and Claude Agent already have one.
@@ -141,10 +150,7 @@ export default {
       load: (key) => ctx.storage.get(key),
       save: (key, value) => ctx.storage.set(key, value),
       permit: (sessionID, agent, request) => ctx.permission.assert({ sessionID, ...(agent ? { agent } : {}), ...request, metadata: { ...request.metadata, opopencode: true } }),
-      ask: async (sessionID, title, fields) => {
-        const form = await ctx.session.form.create({ sessionID, title, fields, metadata: { kind: "question", opopencode: true } });
-        return new Promise((resolve) => answers.set(form.id ?? form.data?.id, resolve));
-      },
+      ask: askUser,
       settle: async (sessionID) => {
         const [asks, forms] = await Promise.all([ctx.permission.list({ sessionID }), ctx.session.form.list({ sessionID })]);
         for (const ask of asks?.data ?? asks) if (ask.metadata?.opopencode) await ctx.permission.reply({ sessionID, requestID: ask.id, decision: "reject" }).catch(() => {});
@@ -216,6 +222,7 @@ export default {
       "sessions.open": ({ ids, opened }) => open.add(Array.isArray(ids) ? ids : [], Array.isArray(opened) ? opened : []),
       "sessions.close": ({ id }) => open.remove(id),
       "sessions.snoozed": ({ dir }) => savedTabs(String(dir)),
+      "window.install": ({ dir }) => installWindow(String(dir)),
       ...moveMethods(moves),
       ...updateHandlers(ctx, computers),
       ...Object.fromEntries(SKILLS.map((name) => [`skills.${name}`, (input: Json) => skills[name](input ?? {})])),
