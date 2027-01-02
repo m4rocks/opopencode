@@ -227,7 +227,7 @@ const FILE_KEY = /^(AGENTS\.md|(agents?|commands?)\/.+\.md|skills\/[^/]+\.md|ski
 export function validKey(key: string): boolean {
   const [, kind, name] = /^(skill|file|config)\/([\s\S]+)$/.exec(key) ?? [];
   if (kind === "skill") return safeName(name!) && !name!.startsWith(".") && !PRIVATE_FOLDER.test(name!);
-  if (kind === "file") return FILE_KEY.test(name!) && safePath(name!) && !isPrivate(name!);
+  if (kind === "file") return (!RECORD.test(name!) || validKey(`skill/${name!.split("/")[1]}`)) && FILE_KEY.test(name!) && safePath(name!) && !isPrivate(name!);
   return kind === "config" && name!.length <= 100 && name !== "__proto__";
 }
 
@@ -527,8 +527,9 @@ export class Sync {
       await this.addSkill(scan, entry.name);
       // Without its files it would say the wrong thing about those on the other computer, or take the name there.
       const why = scan.skipped.get(key);
-      if (why === undefined) await this.addFile(scan, record);
-      else scan.skipped.set(`file/${record}`, why);
+      if (scan.found.has(key)) await this.addFile(scan, record);
+      else if (why !== undefined) scan.skipped.set(`file/${record}`, why);
+      else scan.hollow.add(`file/${record}`);
     }
 
     await this.scanConfig(scan, saved);

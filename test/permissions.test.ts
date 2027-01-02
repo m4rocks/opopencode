@@ -248,6 +248,32 @@ test("a worktree with an OpenCode config of its own is moved to only when the us
   } finally { unlockIt("ses_tree"); await rm(join(project, ".opencode"), { recursive: true, force: true }); }
 });
 
+test("a pattern or a whole drive is never taken for the project's folder", async () => {
+  await lockIt("ses_tree");
+  // Auto-accept would answer by itself.
+  stored.get("permissions").sessions["ses_tree"].auto = null;
+  try {
+    for (const resource of ["*", "**", "a*", "?", "C:", "C:\\*", "C:/*"]) assert.equal((await ask("ses_tree", "external_directory", [resource], "ask")).effect, "ask", resource);
+    assert.equal((await ask("ses_tree", "external_directory", [join(project, "*")], "ask")).effect, "allow");
+  } finally { unlockIt("ses_tree"); }
+});
+
+test("a worktree without the project's rules is moved to only when the user agrees", async () => {
+  const at = worktree("bare", git("commit-tree", "-m", "x", execFileSync("git", ["mktree"], { cwd: project, input: "", encoding: "utf8" }).trim()));
+  await lockIt("ses_tree");
+  try {
+    assert.equal((await move(at)).effect, "allow");
+    // What OpenCode itself leaves there is no loss.
+    mkdirSync(join(project, ".opencode", "node_modules"), { recursive: true });
+    assert.equal((await move(at)).effect, "allow");
+    for (const name of ["opencode.json", join(".opencode", "opencode.jsonc")]) {
+      writeFileSync(join(project, name), "{}");
+      assert.equal((await move(at)).effect, "ask", name);
+      await rm(join(project, name));
+    }
+  } finally { unlockIt("ses_tree"); await rm(join(project, ".opencode"), { recursive: true, force: true }); }
+});
+
 test("only OpenCode's own worktrees of this very repository count", async () => {
   const other = join(folder, "other"), stray = join(folder, "stray");
   mkdirSync(other);

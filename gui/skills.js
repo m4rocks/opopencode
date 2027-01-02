@@ -303,6 +303,7 @@ function setup(ctx, { ui, home, callHome, attempt, task, changed, events }) {
 			const dir = currentDir();
 			const install = (scope) => async () => { await runInstall(entry, scope, dir); Dialog.Close(); };
 			const has = entry ? standing(entry) : "";
+			const old = entry ? unsourced(entry) : undefined;
 			const description = skill ? skill.description : data ? data.description : "";
 			const from = entry
 				? [`From github.com/${entry.source}`, entry.installs > 0 ? installs(entry.installs) : "", data ? `${data.files.length} file${data.files.length === 1 ? "" : "s"}` : ""]
@@ -315,7 +316,7 @@ function setup(ctx, { ui, home, callHome, attempt, task, changed, events }) {
 						weak(from.filter(Boolean).join(" · "), { truncate: true }),
 					]),
 					entry && !has && dir ? button(view, `Only in ${baseName(dir)}`, installKey("project", entry), install("project"), { variant: "ghost" }) : null,
-					entry ? (has ? weak(has) : button(view, "Install", installKey("global", entry), install("global"), { variant: "primary" })) : null,
+					old ? button(view, "Replace", installKey(old.scope, entry), () => { Dialog.Close(); return runReplace(entry, old, dir); }) : entry ? (has ? weak(has) : button(view, "Install", installKey("global", entry), install("global"), { variant: "primary" })) : null,
 				]),
 				description ? ui.text(description, { size: 13, color: "text-base", wrap: true, w: "full" }) : null,
 				ui.col({ w: "full", grow: 1, shrink: true, minH: 0, scrollY: true, fill: "surface-1", radius: 10, pad: 16 }, [

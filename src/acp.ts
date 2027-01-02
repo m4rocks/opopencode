@@ -179,6 +179,8 @@ export class Turn {
     this.tools.set(id, null);
     this.emit({ type: "tool-result", toolCallId: id, toolName: name, result: resultOf(update), isError: update.status === "failed", providerExecuted: true });
   }
+  /** Ends the card of a call that turned out to need none. */
+  close(toolCallId: string) { if (this.tools.get(callID(toolCallId)) != null) this.tool({ toolCallId, status: "completed" }); }
   /** A call OpenCode runs itself, once the step has ended with it. */
   call(id: string, name: string, input: Json) { this.endBlock(); this.emit({ type: "tool-call", toolCallId: id, toolName: name, input: JSON.stringify(input) }); }
   private endBlock() { if (this.block !== null) this.emit({ type: `${this.block.type}-end`, id: this.block.id }); this.block = null; }
@@ -202,6 +204,8 @@ class Chat {
   private handed = new Map<string, { input: Json; state: "asking" | "ready" | "sent"; done: (text: string) => void; fail: (error: Error) => void }>();
   /** Those whose result is still to come, also when the agent itself no longer waits for it. */
   private owed = new Set<string>();
+  /** Whether the running agent was given Code Mode. It asks for the tools once, when it starts. */
+  private scripts = false;
   /** The agent's calls that get no card. */
   private cardless = new Set<string>();
   /** What the running agent was told on top of its own prompt. */
@@ -252,8 +256,12 @@ class Chat {
   private follow(update: Json) {
     const own = ownCall(update);
     // OpenCode shows its own card for a script, and waiting for one needs none.
-    if (own !== null && ((own.name === "execute" && this.code !== undefined) || (own.name === WAIT.name && this.handed.size > 0))) this.cardless.add(update.toolCallId);
-    const hidden = this.cardless.has(update?.toolCallId);
+    if (own !== null && update.toolCallId !== undefined && ((own.name === "execute" && this.scripts) || (own.name === WAIT.name && this.handed.size > 0)) && !this.cardless.has(update.toolCallId)) {
+      this.cardless.add(update.toolCallId);
+      // It may have said only now what it calls.
+      this.step?.turn.close(update.toolCallId);
+    }
+    const hidden = update?.toolCallId !== undefined && this.cardless.has(update.toolCallId);
     if (own !== null) {
       const id = callID(update.toolCallId);
       const ended = update.status === "completed" || update.status === "failed";
@@ -338,13 +346,11 @@ class Chat {
     if (this.prompts > 0) { this.cancelled = true; this.agent?.notify("session/cancel", { sessionId: this.session }); }
   }
 
-  /** OpenCode's Code Mode, when it offers that to this session. */
-  private get code(): string | undefined { return codes.get(this.sessionID); }
-
   /** The plugin's tools. Those in Code Mode are reached through it where there is one. */
   private offered(): Offered[] {
-    const [all, description] = [this.host.tools(), this.code];
-    if (description === undefined) return all;
+    const all = this.host.tools();
+    if (!this.scripts) return all;
+    const description = codes.get(this.sessionID) ?? "OpenCode's Code Mode, which is off now";
     return [...all.filter((tool) => tool.group === undefined), { name: "execute", description, input: object({ code: field("Plain JavaScript") }), execute: (input, call) => this.hand(input, call) }];
   }
 
@@ -397,9 +403,9 @@ class Chat {
   /** What the agent's session is opened with. The tools' address and secret are new with every process. */
   private get shared(): Json { return { cwd: this.host.cwd, mcpServers: this.tools === null ? [] : [this.tools.entry], _meta: this.kind.meta?.(this.initialized, this.instructions) }; }
 
-  /** What it was told has changed, the lock was switched, or that covers another worktree since. A running process can't be given any of it. */
+  /** What it was told or given has changed, the lock was switched, or that covers another worktree since. A running process can't be given any of it. */
   private async outdated(): Promise<boolean> {
-    if (await this.host.locked(this.sessionID) !== this.lock || await this.host.instructions() !== this.instructions) return true;
+    if (await this.host.locked(this.sessionID) !== this.lock || await this.host.instructions() !== this.instructions || codes.has(this.sessionID) !== this.scripts) return true;
     const spec = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
     return spec !== null && readFileSync(spec, "utf8") !== this.rules;
   }
@@ -409,6 +415,7 @@ class Chat {
     this.tools = null;
     this.calls = [];
     this.cardless.clear();
+    this.scripts = codes.has(this.sessionID);
     this.instructions = await this.host.instructions();
     this.untold = false;
     this.lock = await this.host.locked(this.sessionID);

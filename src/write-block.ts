@@ -120,6 +120,9 @@ const pointers = (gitDir: string) => ["config", "config.lock", "config.worktree"
 /** A project's own OpenCode config can add plugins, which the server would run with no limit. */
 const configs = (folder: string) => ["opencode.json", "opencode.jsonc", ".opencode"].map((name) => join(folder, name));
 
+/** Where its rules can be. The rest of `.opencode` is often left out of git, so a worktree lacks it by rights. */
+const ruled = (folder: string) => [folder, join(folder, ".opencode")].flatMap((at) => ["opencode.json", "opencode.jsonc"].map((name) => join(at, name)));
+
 /** Whether all there is at `path` is at `model` too, byte for byte. A link counts as different. */
 function copied(path: string, model: string): boolean {
   const [own, other] = [path, model].map((each) => lstatSync(each, { throwIfNoEntry: false }));
@@ -130,13 +133,14 @@ function copied(path: string, model: string): boolean {
 
 /**
  * Whether a session may move to `path` without a word: the project itself, or a worktree whose OpenCode config is the
- * project's. A command can commit another config, which a new worktree then has, and OpenCode would run its plugins.
+ * project's. A command can commit another config, which a new worktree then has, and OpenCode would run its plugins. Or commit none, and the
+ * project's own rules would be gone.
  */
 export function movable(rules: Rules, path: string): boolean {
   const at = folded(real(path));
   if (at === folded(rules.project)) return true;
   const worktree = rules.worktrees.find((each) => folded(each) === at);
-  return worktree !== undefined && configs(worktree).every((each, index) => copied(each, configs(rules.project)[index]!));
+  return worktree !== undefined && configs(worktree).every((each, index) => copied(each, configs(rules.project)[index]!)) && ruled(worktree).every((each, index) => existsSync(each) || !existsSync(ruled(rules.project)[index]!));
 }
 
 /** OpenCode's sign-ins, its database (which holds linked computers' tokens), the server's password, and the desktop app's own folders, which hold other servers' passwords. */

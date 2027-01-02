@@ -1,7 +1,7 @@
 // What an edit's own result says of the errors it made.
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { languageTools, PATIENCE, stopLsp } from "../src/lsp-tools.ts";
@@ -107,4 +107,17 @@ test("new project gains a typescript server after setup", async (t) => {
   write("new.ts", bad);
   await hooks.after(event);
   assert.match(event.result.content, /new\.ts:1:/);
+});
+
+test("an edit of the same length within one tick of the clock is seen", async (t) => {
+  const { write, hooks, patch, dir } = fixture(t);
+  const tick = () => utimesSync(join(dir, "a.ts"), 1000, 1000);
+  write("a.ts", "export const a: number = 1;\n");
+  tick();
+  const e = patch(["a.ts"]);
+  await hooks.before(e);
+  write("a.ts", "export const a: string = 1;\n");
+  tick();
+  await hooks.after(e);
+  assert.match(e.result.content, /a\.ts:1:14/);
 });

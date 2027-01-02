@@ -175,8 +175,8 @@ export default {
         return (result?.data ?? result).findLast((message: Json) => message.type === "assistant")?.id;
       },
       keepAlive: async () => {
-        const warming = lastOf(await config().catch(() => null), (info) => info.warming) as Json;
-        return typeof warming?.prompt === "string" ? warming.prompt : KEEP_ALIVE;
+        const prompt = lastOf(await config().catch(() => null), (info) => info.warming?.prompt);
+        return typeof prompt === "string" && prompt !== "" ? prompt : KEEP_ALIVE;
       },
       load: (key) => ctx.storage.get(key),
       save: (key, value) => ctx.storage.set(key, value),

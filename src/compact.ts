@@ -8,8 +8,9 @@ export const COMPACT_K = { least: 20, most: 10_000, usual: 400 };
 const ROOM = 16_000;
 /** Where OpenCode compacts a window, with the `compaction.buffer` of its config. */
 function startOf(window: number, buffer: unknown): number {
-  if (typeof buffer === "string") return window - Math.round((window * Number.parseFloat(buffer)) / 100);
-  if (typeof buffer === "number" && buffer < window) return window - buffer;
+  const share = typeof buffer === "string" ? Number.parseFloat(buffer) : NaN;
+  if (share >= 0 && share < 100) return window - Math.round((window * share) / 100);
+  if (typeof buffer === "number" && buffer >= 0 && buffer < window) return window - buffer;
   return window - Math.max(Math.floor(window * 0.15), window >= 2 * ROOM ? ROOM : 0);
 }
 
@@ -42,18 +43,18 @@ export async function limitModels(ctx: Json, compactAt: () => Promise<number | n
     }
   });
   let turn = 0;
+  let live = true;
   const follow = async () => {
     const mine = ++turn;
     const [at, found] = [await compactAt(), await config().catch(() => null)];
     // An answer that comes after a later one is out of date.
-    if (mine !== turn) return;
+    if (mine !== turn || !live) return;
     limit = at;
     if (found !== null) room = bufferIn(found);
     await ctx.model.reload();
   };
   listeners.add(follow);
   void follow().catch(() => {});
-  let live = true;
   void (async () => {
     for await (const _ of ctx.event.subscribe({ types: ["config.updated"] })) {
       if (!live) return;

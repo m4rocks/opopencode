@@ -118,17 +118,19 @@ export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): 
   const baselines = new Map<string, Map<string, string[] | null>>();
   /** Files whose last edit was never answered for. */
   const late = new Set<string>();
-  const errorsIn = async (file: string): Promise<Json[] | null> => {
+  const errorsIn = async (file: string, signal: AbortSignal): Promise<Json[] | null> => {
     const language = languageOf(file)!;
     const server = await serverFor(cwd, language, startFor(language, dirname(file), project));
-    const found = await server.diagnostics(await server.open(file));
+    const found = await server.diagnostics(await server.open(file, signal), signal);
     // What it finds while it loads the project is mostly that the rest isn't there yet.
     return server.busy ? null : (found?.filter((each) => (each?.severity ?? 1) === 1 && each?.range?.start !== undefined) ?? null);
   };
   /** Null when it takes too long or can't be told: an edit is never held up or failed by this. */
   const soon = (file: string, patience: number) => new Promise<Json[] | null>((resolve) => {
-    const timer = setTimeout(() => resolve(null), patience);
-    errorsIn(file).catch(() => null).then((found) => { clearTimeout(timer); resolve(found); });
+    // The server itself goes on starting, but isn't left with questions nobody waits for.
+    const stop = new AbortController();
+    const timer = setTimeout(() => { stop.abort(); resolve(null); }, patience);
+    errorsIn(file, stop.signal).catch(() => null).then((found) => { clearTimeout(timer); resolve(found); });
   });
   const messageOf = (each: Json) => String(each.message?.value ?? each.message);
   const here = new Set<Language | undefined>(languages.map((each) => each.language));
@@ -163,6 +165,8 @@ export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): 
       // Read anew each time: a command or a person may have changed the file since.
       const found = await Promise.all(files.map(async ({ file, was }) => [was, late.has(file) ? null : (await soon(file, PATIENCE.before))?.map(messageOf) ?? null] as const));
       baselines.set(event.id, new Map(found.flatMap(([was, errors]) => [[was, errors], [real(was) ?? was, errors]])));
+      // An edit that was refused never gets to `after`.
+      if (baselines.size > 100) baselines.delete(baselines.keys().next().value!);
     }),
     after: safely(async (event) => {
       const before = baselines.get(event.id);

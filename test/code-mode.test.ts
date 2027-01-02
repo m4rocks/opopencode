@@ -181,3 +181,28 @@ test("noCredits instruction reaches Vibe at least once", async (t) => {
   const result = await languageModel("mistral-vibe", "default", host).doGenerate({ prompt, headers });
   assert.match(result.content[0].text, /NO_CREDITS/);
 });
+
+test("an agent that runs when Code Mode is switched gets its tools anew", async (t) => {
+  const { step, prompt, sessionID, host } = fake(t, 11);
+  host.tools = () => [{ name: "limits_used", group: "limits", description: "", input: { type: "object", properties: {}, required: [] }, execute: async () => ({ content: "12%" }) }];
+  const say = async (text: string) => { prompt.push({ role: "user", content: text }); const { said } = await step(); prompt.push({ role: "assistant", content: said }); return said; };
+  prompt.length = 0;
+  offerCode({ sessionID, tools: {}, system: [] });
+  const limits = JSON.stringify({ call: "limits_used", input: {} });
+  assert.equal(await say(limits), "12%");
+  offerCode({ sessionID, tools: { execute: { description: "Run script" } }, system: [] });
+  assert.equal(JSON.parse(await say("opened")).method, "session/resume");
+  offerCode({ sessionID, tools: {}, system: [] });
+  assert.equal(await say(limits), "12%");
+});
+
+test("a call that says only later what it is holds nothing up", async (t) => {
+  const late = fixture.replace("...toolCall });", `toolCallId: toolCall.toolCallId, name: "call_mcp_tool", rawInput: {} });
+    update({ sessionUpdate: "tool_call_update", ...toolCall });`);
+  assert.notEqual(late, fixture);
+  const { step, add } = fake(t, 12, late);
+  const first = await step();
+  assert.equal(first.calls.length, 1);
+  add(first.calls[0]);
+  assert.equal((await step()).said, "123");
+});
