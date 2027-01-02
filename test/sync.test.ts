@@ -93,7 +93,7 @@ test("a skill's record goes along, and with its skill", async () => {
   await a.run();
   // A folder left behind would keep the name taken.
   assert.equal(a.has("skills/one"), false);
-  for (const key of ["file/skills/../.opopencode-skill.json", "file/.opopencode-skill.json", "file/skills/one/.opopencode-other"]) assert.equal(validKey(key), false, key);
+  for (const key of ["file/skills/../.opopencode-skill.json", "file/.opopencode-skill.json", "file/skills/one/.opopencode-other", "file/skills/.git/.opopencode-skill.json", "file/skills/.hidden/.opopencode-skill.json", "file/skills/node_modules/.opopencode-skill.json"]) assert.equal(validKey(key), false, key);
 });
 
 test("the record of a skill that can't be shared stays with it", async () => {

@@ -123,9 +123,9 @@ export function permissions(ctx: Json) {
       if (why !== null) return no(why);
       // Asked about the project's own folder before OpenCode makes a worktree of it.
       if (block.real(resolve(at, resource)) === rules.project && !block.plainWorktrees(dir)) return no("The project's .git leads out of it, so a worktree would be made in another repository");
-      // Asked before OpenCode removes a worktree, which Windows refuses while a file in git's folder for it is held.
-      block.letGo(rules, resolve(at, resource));
     }
+    // Asked before OpenCode removes a worktree, which Windows refuses while a file in git's folder for it is held.
+    if (event.effect !== "deny" && event.agent !== "plan") for (const resource of event.resources) block.letGo(rules, resolve(at, resource));
     return null;
   }
 
@@ -141,8 +141,8 @@ export function permissions(ctx: Json) {
     try {
       const rules = block.rulesFor(held.dir, event.sessionID);
       const paths: string[] = event.resources.map((each: string) => each.replace(/[\\/]\*+$/, ""));
-      // One on a paired machine is not here.
-      if (paths.some((each) => each === "" || /^[\w.-]{2,}:/.test(each))) return false;
+      // One on a paired machine is not here, and a pattern or a bare drive (`C:\*`) is more than one folder.
+      if (paths.some((each) => each === "" || /[*?]|^[a-z]:(?![\\/])|^[\w.-]{2,}:/i.test(each))) return false;
       const full = paths.map((each) => block.real(resolve(held.at, each)));
       if (!moves) return full.every((at) => [rules.project, ...rules.worktrees].some((root) => block.within(at, root)));
       const moved = event.metadata?.input?.sessionID;
@@ -244,10 +244,11 @@ export function permissions(ctx: Json) {
       }
     }
     await change((all) => {
-      const was = held ? all.sessions[held.root] ?? held : all.next;
+      const own = held ? all.sessions[held.root] ?? held : null;
+      const was = own ?? all.next;
       const next = { auto: auto === undefined ? was.auto : auto, lock: lock ?? was.lock };
       // A locked session may have moved since. The lock stays where it was switched on.
-      if (held) all.sessions[held.root] = { ...next, dir: held.lock ? held.dir : dir };
+      if (held && own) all.sessions[held.root] = { ...next, dir: own.lock ? own.dir : dir };
       else all.next = { ...next, time: Date.now() };
     });
     // Subagents at work go by the new choice from their next command on. With the first lock, other sessions' commands

@@ -102,5 +102,6 @@ test("sync won't reserve a skill name for a lone record",async t=>{
   const old = join(root,"other"), from=new Sync(old,join(root,"from")), to=new Sync(config,join(root,"to"));
   await put(join(old,"skills","demo",META),record("missing"));
   const state = await from.state();
+  assert.deepEqual(Object.keys(state.items), []);
   assert.equal(existsSync(dir),false);
 });

@@ -103,3 +103,8 @@ test("an older config read finishing late doesn't change the new threshold",asyn
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(input,fresh);
 });
+
+test("a buffer that makes no sense counts as none", () => {
+  const usual = inputFor(400_000, { context: 1_000_000 });
+  for (const buffer of ["bad", "", "-5%", "100%", -1, NaN]) assert.equal(inputFor(400_000, { context: 1_000_000 }, buffer), usual, String(buffer));
+});
