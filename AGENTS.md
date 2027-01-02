@@ -42,4 +42,4 @@ Never do these to the user's own OpenCode:
 
 ## Releases
 
-Release only when the user asks. `README.md` has the steps. The version is in `package.json`, `package-lock.json` and `gui/plugin.toml`, and all three must match.
+Release only when the user asks. `README.md` has the steps. The version is in `package.json` and `package-lock.json`, and both must match. `gui/plugin.toml` has its own: raise it only when `node scripts/window-version.ts` says so, as OpenCode asks every user again when a file in `gui/` changes.

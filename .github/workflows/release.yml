@@ -19,13 +19,15 @@ jobs:
           node-version: 26
           cache: npm
       - run: npm ci
-      - name: The tag, package.json, package-lock.json and plugin.toml name the same version
+      - name: The tag, package.json and package-lock.json name the same version
         run: |
           version=$(node -p "require('./package.json').version")
           test "v$version" = "$GITHUB_REF_NAME"
           test "$version" = "$(node -p "const lock = require('./package-lock.json'); lock.version === lock.packages[''].version ? lock.version : 'two versions'")"
-          grep -qx "version = \"$version\"" gui/plugin.toml
       - run: npm run build
+      - name: The window half has a new version if it changed, and only then
+        run: node scripts/window-version.ts | tee /tmp/notes.md
+        shell: bash
       - run: npm run check
       - run: npm test
       - name: Push the built copy
@@ -40,6 +42,6 @@ jobs:
           git add --all --force
           git diff --cached --quiet || git commit -m "OPopencode $GITHUB_REF_NAME"
           git push origin release
-      - run: gh release create "$GITHUB_REF_NAME" --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" --notes-file /tmp/notes.md --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

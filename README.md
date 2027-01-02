@@ -9,7 +9,7 @@ OPopencode is not built by the OpenCode team and is not affiliated with them in 
 You need OpenCode 2.7 or newer with its desktop app, and Git.
 
 1. Run `opencode plugin add github:m4rocks/opopencode#release`.
-2. Open the OpenCode desktop app and accept **Enable plugin "OPopencode"?**. OpenCode asks again when an update changes what the plugin shows.
+2. Open the OpenCode desktop app and accept **Enable plugin "OPopencode"?**. OpenCode asks again when an update changes the window part. Until you answer, the rest works on, such as providers, tools and the phone commands; a release says in its notes whether it asks.
 3. Restart the app once when it asks. OPopencode keeps a copy of its window part in the app's own plugin folder, so that it also works in sessions of linked computers.
 
 OpenCode updates it by itself when there is a new release. `opencode plugin remove github:m4rocks/opopencode#release` uninstalls it; delete `plugins/opopencode` in the app's data folder too (`%APPDATA%\rune-opencode.stable` on Windows, `~/Library/Application Support/rune-opencode.stable` on macOS).
@@ -44,7 +44,7 @@ Clone it, run `npm install`, then `npm run dev`. A second OpenCode opens with yo
 
 `npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types.
 
-To release, set the new version in `package.json`, `package-lock.json` and `gui/plugin.toml`, commit, and push a tag such as `v0.1.0`. GitHub tests it and builds it onto the `release` branch.
+To release, set the new version in `package.json` and `package-lock.json`. The window part has a version of its own in `gui/plugin.toml`, because OpenCode asks everyone to enable the plugin again when any of its files changes: after `npm run build`, `node scripts/window-version.ts` says whether to raise it. Commit, and push a tag such as `v0.1.0`. GitHub tests it and builds it onto the `release` branch.
 
 | Path | What it holds |
 |---|---|
