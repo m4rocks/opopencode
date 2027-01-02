@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 import { languageTools, PATIENCE } from "../src/lsp-tools.ts";
-import { frame, reader, serverFor, stopLsp, TIMES } from "../src/lsp/server.ts";
+import { frame, reader, Server, serverFor, stopLsp, TIMES } from "../src/lsp/server.ts";
 import { LANGUAGES } from "../src/lsp/servers.ts";
 
 const root = mkdtempSync(join(tmpdir(), "lsp-test-"));
@@ -161,8 +161,10 @@ test("an edit says at once which errors are its own, and never waits long or fai
   assert.equal(move.result.content, "Moved");
   // What came too late is told with the next edit, which can't say whose it is.
   writeFileSync(file, "export const a = 1;\n");
-  PATIENCE.before = PATIENCE.after = 0;
+  PATIENCE.before = PATIENCE.after = 20;
+  const silent = t.mock.method(Server.prototype, "diagnostics", () => new Promise<null>(() => {}));
   assert.equal(await edit("export const a: number = '';\n"), "Edited");
+  silent.mock.restore();
   PATIENCE.before = PATIENCE.after = 20_000;
   assert.match(await edit("export const a: number = '';\n\n"), /some maybe older than this edit:\n- a\.ts:1:14/);
   assert.equal(await edit("export const a: number = '';\n"), "Edited");
