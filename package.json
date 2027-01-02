@@ -16,7 +16,8 @@
   "scripts": {
     "build": "node build.mjs",
     "check": "tsc --noEmit && tsc -p gui/tsconfig.json",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "test:quick": "node --test test/[!m]*.test.ts test/m[!o]*.test.ts test/more-tools.test.ts"
   },
   "devDependencies": {
     "@opencode/plugin": "2.7.0",

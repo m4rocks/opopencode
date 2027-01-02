@@ -769,6 +769,8 @@ async function isFree(root: string, paths: string[]): Promise<boolean> {
 
 /** From a clean `head`, puts the snapshot's files and index in place, with the same changes staged as before. */
 async function apply(folder: string, head: string, snapshot: string) {
+  // Files that were copied or touched without a change would count as changed, and git would refuse.
+  await tried(folder, ["update-index", "-q", "--refresh"]);
   await git(folder, ["read-tree", "-m", "-u", head, snapshot], { timeout: SLOW });
   await git(folder, ["read-tree", "-m", `${snapshot}^2`]);
   await tried(folder, ["update-index", "-q", "--refresh"]);

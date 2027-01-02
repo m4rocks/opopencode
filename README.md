@@ -35,7 +35,7 @@ To link both ways, each computer must be able to reach the other. Run `opencode 
 
 ## Work on it
 
-Clone it, run `npm install` and `npm run build`, and put the folder's path in `plugins` instead of the package. Build again after changing `src/` or `web/`. `npm test` runs the tests and `npm run check` checks the types.
+Clone it, run `npm install` and `npm run build`, and put the folder's path in `plugins` instead of the package. Build again after changing `src/` or `web/`. `npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types.
 
 To release, set the new version in `package.json`, `package-lock.json` and `gui/plugin.toml`, commit, and push a tag such as `v0.1.0`. GitHub builds it onto the `release` branch.
 
