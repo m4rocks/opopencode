@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-import { lspTools } from "../src/lsp-tools.ts";
-import { frame, reader, serverFor, stopLsp, TIMES } from "../src/lsp/server.ts";
+import { languageTools, PATIENCE } from "../src/lsp-tools.ts";
+import { frame, reader, Server, serverFor, stopLsp, TIMES } from "../src/lsp/server.ts";
 import { LANGUAGES } from "../src/lsp/servers.ts";
 
 const root = mkdtempSync(join(tmpdir(), "lsp-test-"));
@@ -93,8 +93,8 @@ test("paths outside the project are refused, and a missing server names what to 
   writeFileSync(join(project, "package.json"), "{}");
   writeFileSync(join(project, "a.go"), "package a");
   writeFileSync(join(root, "secret.ts"), "const secret = 1");
-  const tools = lspTools({ location: { directory: project }, permission: { assert: async () => {} } });
-  const run = (input: object) => tools.find((t) => t.name === "lsp_diagnostics")!.execute(input, {});
+  const tools = languageTools({ location: { directory: project }, permission: { assert: async () => {} } }).tools;
+  const run = (input: object) => tools.find((t) => t.name === "lsp_symbols")!.execute(input, {});
   await assert.rejects(run({ path: "../secret.ts" }), /outside the project/);
   await assert.rejects(run({ path: join(root, "secret.ts") }), /outside the project/);
   const path = process.env.PATH;
@@ -114,7 +114,58 @@ test("a symlink out of the project is refused too", async () => {
   writeFileSync(join(project, "package.json"), "{}");
   writeFileSync(join(outside, "secret.ts"), "const secret = 1");
   symlinkSync(outside, join(project, "linked"), "junction");
-  const tools = lspTools({ location: { directory: project }, permission: { assert: async () => {} } });
-  const run = (input: object) => tools.find((t) => t.name === "lsp_diagnostics")!.execute(input, {});
+  const tools = languageTools({ location: { directory: project }, permission: { assert: async () => {} } }).tools;
+  const run = (input: object) => tools.find((t) => t.name === "lsp_symbols")!.execute(input, {});
   await assert.rejects(run({ path: "linked/secret.ts" }), /outside the project/);
+});
+
+test("an edit says at once which errors are its own, and never waits long or fails for it", async (t) => {
+  const project = join(root, "edits");
+  mkdirSync(join(project, "node_modules"), { recursive: true });
+  symlinkSync(join(import.meta.dirname, "..", "node_modules", "typescript"), join(project, "node_modules", "typescript"), "junction");
+  writeFileSync(join(project, "package.json"), "{}");
+  writeFileSync(join(project, "tsconfig.json"), '{"compilerOptions":{"strict":true,"types":[]}}');
+  const file = join(project, "a.ts");
+  const servers = languageTools({ location: { directory: project }, permission: { assert: async () => {} } });
+  if (servers.tools.length === 0) return t.skip("no TypeScript language server here");
+  t.after(() => stopLsp(project));
+  const patience = { ...PATIENCE };
+  t.after(() => Object.assign(PATIENCE, patience));
+  Object.assign(PATIENCE, { before: 20_000, after: 20_000 });
+  let id = 0;
+  const edit = async (text: string, more: object = {}) => {
+    const event: any = { id: String(++id), tool: "edit", input: { path: "a.ts" }, status: "completed", result: { content: "Edited" }, ...more };
+    await servers.before(event);
+    writeFileSync(file, text);
+    await servers.after(event);
+    return event.result?.content;
+  };
+  writeFileSync(file, "export const a: number = 'old';\n");
+  assert.equal(await edit("export const a: number = 'old';\nexport const b: string = 1;\n"), "Edited\n\nNew errors after this edit:\n- a.ts:2:14 Type 'number' is not assignable to type 'string'.");
+  // The old one moved, and the other was told already.
+  assert.equal(await edit("\n\nexport const a: number = 'old';\nexport const b: string = 1;\n"), "Edited");
+  assert.equal(await edit("export const a = 1;\n"), "Edited");
+  const patch = { tool: "patch", input: { patchText: "*** Begin Patch\n*** Update File: a.ts\n@@\n*** End Patch" }, result: { content: [{ type: "text", text: "Patched" }] } };
+  assert.match((await edit("export const a: string = 1;\n", patch)).at(-1).text, /a\.ts:1:14 Type 'number'/);
+  // A failed edit, another tool, and a file outside or of another kind are left alone.
+  writeFileSync(join(root, "out.ts"), "const a: string = 1;");
+  for (const more of [{ status: "error", result: undefined }, { tool: "read" }, { input: { path: "../out.ts" } }, { input: { path: "package.json" } }, { input: {} }]) await edit("const c: string = 2;\n", more);
+  // Somebody else's error isn't the edit's, and a moved file brings its own along.
+  await edit("export const a = 1;\n");
+  writeFileSync(file, "export const a: string = 1;\n");
+  assert.equal(await edit("export const a: string = 1;\n\n"), "Edited");
+  const move: any = { id: "move", tool: "patch", status: "completed", input: { patchText: "*** Begin Patch\n*** Update File: a.ts\n*** Move to: b.ts\n*** End Patch" }, result: { content: "Moved" } };
+  await servers.before(move);
+  renameSync(file, join(project, "b.ts"));
+  await servers.after(move);
+  assert.equal(move.result.content, "Moved");
+  // What came too late is told with the next edit, which can't say whose it is.
+  writeFileSync(file, "export const a = 1;\n");
+  PATIENCE.before = PATIENCE.after = 20;
+  const silent = t.mock.method(Server.prototype, "diagnostics", () => new Promise<null>(() => {}));
+  assert.equal(await edit("export const a: number = '';\n"), "Edited");
+  silent.mock.restore();
+  PATIENCE.before = PATIENCE.after = 20_000;
+  assert.match(await edit("export const a: number = '';\n\n"), /some maybe older than this edit:\n- a\.ts:1:14/);
+  assert.equal(await edit("export const a: number = '';\n"), "Edited");
 });

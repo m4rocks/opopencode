@@ -24,8 +24,9 @@ export function inputFor(tokens: number, limit: { context?: number; input?: numb
   return high;
 }
 
-/** The buffer in OpenCode's answer about its config: one entry per file, and a later one wins. */
-export const bufferIn = (config: Json): unknown => (Array.isArray(config) ? config : []).map((each) => each?.info?.compaction?.buffer).findLast((each) => each !== undefined);
+/** A value in OpenCode's answer about its config: one entry per file, and a later one wins. */
+export const lastOf = (config: Json, pick: (info: Json) => unknown): unknown => (Array.isArray(config) ? config : []).map((each) => pick(each?.info ?? {})).findLast((each) => each !== undefined);
+export const bufferIn = (config: Json): unknown => lastOf(config, (info) => info.compaction?.buffer);
 
 const listeners: Set<() => Promise<unknown>> = ((globalThis as Json).__opopencode_compact ??= new Set());
 /** The limit changed: every open project folder has models of its own to change. */

@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 
-import { AGY, endChat, type Host, interrupt, KINDS, languageModel } from "../src/acp.ts";
+import { AGY, endChat, type Host, interrupt, KINDS, languageModel, left, offerCode } from "../src/acp.ts";
 import { Computers } from "../src/computers.ts";
+import { AGENT } from "./fake-agent.ts";
 import { type Offered, ownCall, problemWith, ToolServer } from "../src/mcp.ts";
 import { closeSessionTool } from "../src/more-tools.ts";
 
@@ -145,6 +146,8 @@ test("cancelling a call stops its tool; cancelling a wait doesn't", async (t) =>
 
 test("only the plugin's own tools are taken for its own", () => {
   const name = (call: Json) => ownCall(call)?.name;
+  assert.deepEqual(ownCall({ title: "x", rawInput: { code: "1" }, _meta: { tool_name: "opopencode_execute", effect_kind: "tool" } }), { name: "execute", input: { code: "1" } });
+  assert.equal(name({ title: "opopencode_execute", _meta: { tool_name: "bash" } }), undefined);
   assert.deepEqual(ownCall({ name: "mcp_opopencode_run_check", rawInput: { command: "npm test", toolSummary: "Test" } }), { name: "run_check", input: { command: "npm test" } });
   assert.equal(name({ name: "call_mcp_tool", rawInput: { ServerName: "opopencode", ToolName: "usage_limits", Arguments: {} } }), "usage_limits");
   assert.equal(name({ name: "call_mcp_tool", rawInput: { ServerName: "other", ToolName: "usage_limits" } }), undefined);
@@ -160,45 +163,13 @@ test("input is checked as deep as the schema goes", () => {
 });
 
 // An agent that does as the prompt says: {"call": tool, "input": …} calls a tool of the first MCP server, after asking.
-const AGENT = `
-import { createInterface } from "node:readline";
-const write = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
-const update = (update) => write({ method: "session/update", params: { update } });
-const answers = new Map();
-let server, opened, calls = 0;
-const post = (method, params) => fetch(server.url, { method: "POST", headers: { "content-type": "application/json", [server.headers[0].name]: server.headers[0].value }, body: JSON.stringify({ jsonrpc: "2.0", id: ++calls, method, params }) }).then((answer) => answer.json());
-const prompt = async (id, text) => {
-  let said = text;
-  try {
-    const { call, input = {}, server: named = "opopencode" } = JSON.parse(text);
-    const toolCall = { toolCallId: "c" + process.pid + "_" + (calls + 1), name: "mcp_" + named + "_" + call, kind: "other", title: "Run " + call, rawInput: { ...input, toolSummary: "x" } };
-    update({ sessionUpdate: "tool_call", status: "in_progress", ...toolCall });
-    const ask = "ask" + toolCall.toolCallId;
-    const answer = await new Promise((resolve) => { answers.set(ask, resolve); write({ id: ask, method: "session/request_permission", params: { toolCall, options: [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }] } }); });
-    const result = answer.outcome.optionId !== "yes" ? "denied" : named !== "opopencode" ? "ran elsewhere" : (await post("tools/call", { name: call, arguments: input })).result.content[0].text;
-    update({ sessionUpdate: "tool_call_update", status: "completed", toolCallId: toolCall.toolCallId, name: toolCall.name, content: [{ content: { text: result } }] });
-    said = result;
-  } catch (error) { if (text.startsWith("{")) said = "error " + error.message; }
-  if (text === "opened") said = JSON.stringify(opened);
-  update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: said } });
-  write({ id, result: { stopReason: "end_turn" } });
-};
-createInterface({ input: process.stdin }).on("line", (line) => {
-  const { id, method, params, result } = JSON.parse(line);
-  if (method === undefined) { answers.get(id)?.(result); return; }
-  if (method === "initialize") return write({ id, result: { agentCapabilities: { mcpCapabilities: { http: !process.env.NO_HTTP }, sessionCapabilities: { resume: {} } } } });
-  if (method === "session/new" || method === "session/resume") { server = params.mcpServers[0]; opened = { method, servers: params.mcpServers, meta: params._meta }; return write({ id, result: { sessionId: "one" } }); }
-  if (method === "session/prompt") return void prompt(id, params.prompt.at(-1).text);
-  if (id !== undefined) write({ id, result: {} });
-}).on("close", () => process.exit());
-`;
 const script = join(folder, "agent.mjs");
 writeFileSync(script, AGENT);
 Object.assign(KINDS[AGY]!, { program: process.execPath, args: [script] });
 
 const lend = (tools: Offered[], permit: Host["permit"] = async () => {}) => {
   const stored = new Map<string, Json>();
-  const host: Host = { cwd: folder, instructions: "", load: async (key) => stored.get(key), save: async (key, value) => { stored.set(key, value); }, permit, ask: async () => null, settle: async () => {}, refer: async () => [], wake: async () => {}, tools: () => tools, auto: async () => false, locked: async () => null, holding: async () => null, messageOf: async (sessionID) => `message of ${sessionID}` };
+  const host: Host = { cwd: folder, instructions: async () => "", keepAlive: async () => "stay warm", load: async (key) => stored.get(key), save: async (key, value) => { stored.set(key, value); }, permit, ask: async () => null, settle: async () => {}, refer: async () => [], wake: async () => {}, tools: () => tools, auto: async () => false, locked: async () => null, holding: async () => null, messageOf: async (sessionID) => `message of ${sessionID}` };
   return host;
 };
 /** One turn of a chat, as OpenCode runs it: the whole conversation goes along every time. */
@@ -264,6 +235,16 @@ test("titles, summaries and agents without HTTP get no tools", async (t) => {
   assert.deepEqual(JSON.parse(await chat(t, "ses_plain", host)("opened")).servers, []);
 });
 
+test("a keep-alive costs nothing, and only that is taken for one", async (t) => {
+  const say = chat(t, "ses_warm", lend([]));
+  const { program } = KINDS[AGY]!;
+  t.after(() => { KINDS[AGY]!.program = program; });
+  KINDS[AGY]!.program = "no-such-program";
+  assert.equal(await say("stay warm", "build", "generate"), "OK");
+  await assert.rejects(say("stay warm", "build", "primary"), /could not start/);
+  await assert.rejects(say("a summary, please", "build", "generate"), /could not start/);
+});
+
 test("Stop ends the tool that is running", async (t) => {
   const { tool: waiting, state } = slow();
   const say = chat(t, "ses_stop", lend([waiting]));
@@ -272,4 +253,92 @@ test("Stop ends the tool that is running", async (t) => {
   interrupt("ses_stop", Date.now());
   await turn;
   assert.equal(state.stopped, true);
+});
+
+/** OpenCode's loop around a model: it runs the calls a step ends with, and comes back with their results. */
+const loop = (t: Json, sessionID: string, host: Host | (() => Host), run: (code: string) => Promise<Json>, code = true) => {
+  t.after(() => endChat(sessionID));
+  const prompt: Json[] = [];
+  return async (text: string, agent = "build") => {
+    prompt.push({ role: "user", content: [{ type: "text", text }] });
+    for (let steps = 1; ; steps++) {
+      offerCode({ sessionID, tools: code ? { execute: { description: "Runs scripts." } } : {}, system: [{ text: "", metadata: { experimental: { instructions: [{ key: "core/codemode", text: "THE CATALOG" }] } } }] });
+      const parts: Json[] = [];
+      for await (const part of (await languageModel(AGY, "default", typeof host === "function" ? host() : host).doStream({ prompt: [...prompt], headers: { "x-opopencode-session": sessionID, "x-opopencode-kind": "primary", "x-opopencode-agent": agent } })).stream as Json) parts.push(part);
+      const said = parts.filter((part) => part.type === "text-delta").map((part) => part.delta).join("");
+      const calls = parts.filter((part) => part.type === "tool-call" && !part.providerExecuted);
+      prompt.push({ role: "assistant", content: [{ type: "text", text: said }, ...calls] });
+      const reason = parts.find((part) => part.type === "finish")?.finishReason.unified;
+      if (calls.length === 0) return { said, steps, reason, cards: parts.filter((part) => part.type === "tool-call").map((part) => part.toolName) };
+      assert.equal(reason, "tool-calls");
+      for (const call of calls) {
+        assert.equal(call.toolName, "execute");
+        assert.match(call.toolCallId, /^[\w-]{1,64}$/);
+        const output = await run(JSON.parse(call.input).code);
+        if (output === null) return { said, steps, reason: "stopped", cards: [] };
+        prompt.push({ role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "execute", output }] });
+      }
+    }
+  };
+};
+const script1 = JSON.stringify({ call: "execute", input: { code: "return 1" } });
+
+test("an agent's script is run by OpenCode, between two steps of the same turn", async (t) => {
+  const ran: string[] = [], asked: Json[] = [];
+  let output: Json = { type: "text", value: "1" };
+  const host = lend([tool("plain", async () => ({ content: "" })), tool("limits_used", async () => ({ content: "" }), { group: "limits" })], async (_, __, request) => { asked.push(request); });
+  const say = loop(t, "ses_code", host, async (code) => { ran.push(code); return output; });
+  assert.deepEqual(await say(script1), { said: "1", steps: 2, reason: "stop", cards: [] });
+  assert.deepEqual(ran, ["return 1"]);
+  // "Ask first" asks once, for the script as a whole.
+  assert.deepEqual(asked.map((each) => [each.action, each.metadata.askFirst, each.metadata.code]), [["execute", true, "return 1"]]);
+  for (const broken of [{ type: "error-text", value: "it broke" }, { type: "text", value: JSON.stringify({ error: { type: "tool.execution", message: "it broke" }, content: [] }) }]) {
+    output = broken;
+    assert.equal((await say(script1)).said, "it broke");
+  }
+  // What only looks like it is the script's own.
+  output = { type: "text", value: '{"error":"mine"}' };
+  assert.equal((await say(script1)).said, '{"error":"mine"}');
+  output = { type: "content", value: [{ type: "text", text: "a" }, { type: "media", mediaType: "image/png", data: "" }] };
+  assert.equal((await say(script1)).said, "a\n[image/png, not shown here]");
+  // The same conversation goes on, and Plan stays what it is.
+  assert.equal((await say("hello")).said, "hello");
+  assert.match((await say(script1, "plan")).said, /Plan mode/);
+  assert.equal(ran.length, 5);
+});
+
+test("the tools in Code Mode are offered by themselves only where there is none", async (t) => {
+  const host = lend([tool("plain", async () => ({ content: "" })), tool("limits_used", async () => ({ content: "" }), { group: "limits" })]);
+  const offered = async (code: boolean) => {
+    const opened = JSON.parse((await loop(t, `ses_offer_${code}`, host, async () => null, code)("opened")).said);
+    return (await rpc(opened.servers[0], "tools/list")).result.tools.map((each: Json) => [each.name, each.description]);
+  };
+  const [on, off] = [await offered(true), await offered(false)];
+  assert.deepEqual(on.map(([name]: string[]) => name), ["plain", "execute", "wait_for_tool"]);
+  assert.match(on[1][1], /Runs scripts[\s\S]*THE CATALOG/);
+  assert.deepEqual(off.map(([name]: string[]) => name), ["plain", "limits_used", "wait_for_tool"]);
+});
+
+test("a script that moves the session still reaches its agent, which starts anew for that", async (t) => {
+  let moved = false;
+  const host = lend([]);
+  const say = loop(t, "ses_moves", () => ({ ...host, cwd: moved ? tmpdir() : folder }), async () => { moved = true; return { type: "text", value: "moved" }; });
+  const { said, steps } = await say(script1);
+  assert.deepEqual([steps, /its result:\nmoved\n/i.test(said)], [2, true], said);
+});
+
+test("a refused script runs nothing, and a stop while OpenCode runs one ends the agent's turn", async (t) => {
+  let ran = 0;
+  const no = loop(t, "ses_no", lend([], async (_, __, request) => { if (request.action === "execute") throw new Error(); }), async () => { ran++; return { type: "text", value: "" }; });
+  assert.match((await no(script1)).said, /did not allow/);
+  assert.equal(ran, 0);
+  for (const stop of [interrupt, left]) {
+    const id = `ses_${stop.name}`;
+    let gone = true;
+    const say = loop(t, id, lend([]), async () => { if (gone) { stop(id, Date.now()); return null; } return { type: "text", value: "fine" }; });
+    assert.equal((await say(script1)).reason, "stopped");
+    gone = false;
+    // What the stopped turn still says must not reach the next one.
+    assert.deepEqual([(await say("next")).said, (await say(script1)).said], ["next", "fine"]);
+  }
 });

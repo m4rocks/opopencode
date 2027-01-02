@@ -12,7 +12,8 @@ import { join } from "node:path";
 
 import { Agent, initialize } from "./acp-client.ts";
 import { answerOf, blocksOf, callID, card, formOf, permissionsOf, resultOf } from "./cards.ts";
-import { type Offered, ownCall, SERVER, ToolServer } from "./mcp.ts";
+import { type Offered, ownCall, SERVER, ToolServer, WAIT } from "./mcp.ts";
+import { object, text as field } from "./tools.ts";
 import { toolless } from "./toolless.ts";
 import { wrap } from "./write-block.ts";
 
@@ -27,6 +28,8 @@ const under = (folder: string, names: string[]) => names.map((name) => join(fold
 export const AGY = "google-antigravity";
 /** Said of each on the Providers page, so that none is taken for a provider of OpenCode's own. */
 export const VIA = "via ACP (OPopencode)";
+/** Whether the agent adds to its own prompt what it is given. Vibe has nothing for that, and is told with the first message. */
+const appends = (initialized: Json): boolean => Boolean(initialized?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append);
 export const KINDS: Record<string, Kind> = {
   [AGY]: {
     id: AGY, name: "Antigravity", program: "agy", args: ["acp"], env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
@@ -34,7 +37,7 @@ export const KINDS: Record<string, Kind> = {
     patience: 150_000,
     files: () => { const folder = join(homedir(), ".gemini"); return { state: [folder], settings: under(folder, ["config/config.json", "config/hooks.json", "config/mcp_config.json", "config/plugins", "config/rules", "config/skills", "antigravity-cli/settings.json", "GEMINI.md"]) }; },
     // An eager server's tools are in front of the model. It has to look up and read about the others first.
-    meta: (initialized, append) => ({ antigravity: { eagerMcpServers: [SERVER], ...(initialized?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append ? { systemPrompt: { append } } : {}) } }),
+    meta: (initialized, append) => ({ antigravity: { eagerMcpServers: [SERVER], ...(appends(initialized) && append ? { systemPrompt: { append } } : {}) } }),
   },
   "mistral-vibe": { id: "mistral-vibe", name: "Mistral Vibe", program: "vibe-acp", args: [], env: { VIBE_ENABLE_UPDATE_CHECKS: "false", VIBE_SESSION_LOGGING__GENERATE_TITLES: "false" }, patience: 45_000, files: () => { const folder = process.env.VIBE_HOME || join(homedir(), ".vibe"); return { state: [folder], settings: under(folder, ["config.toml", "agents", "hooks.toml", "prompts", "skills", "tools"]) }; } },
 };
@@ -42,7 +45,9 @@ export const KINDS: Record<string, Kind> = {
 /** What the plugin lends the agents of one project folder. */
 export interface Host {
   cwd: string;
-  instructions: string;
+  instructions(): Promise<string>;
+  /** What OpenCode's `warming` sends to keep a prompt cache. */
+  keepAlive(): Promise<string>;
   load(key: string): Promise<Json>;
   save(key: string, value: Json): Promise<void>;
   /** Resolves when OpenCode's rules or the user allow it; rejects otherwise. */
@@ -85,6 +90,17 @@ const markOf = (entry: { text: string; part: Json }): string => {
 
 /** `answered`: the last message sent got its answer, so hearing nothing new means the user went back to an earlier point. */
 export interface Seen { count: number; hash: string; answered?: boolean }
+/** What OpenCode says a tool it ran gave back. */
+const outcomeOf = ({ output }: Json): { text: string; failed: boolean } => {
+  const { type, value, reason } = output ?? {};
+  const text = type === "content" ? value.map((part: Json) => (part.type === "text" ? part.text : `[${part.mediaType ?? part.type}, not shown here]`)).join("\n") : type === "execution-denied" ? reason ?? "It was not allowed" : typeof value === "string" ? value : JSON.stringify(value ?? null);
+  // OpenCode hands a provider like this one the failure of a tool as text.
+  if (type === "text" && text.startsWith('{"error":')) {
+    try { const { error, content } = JSON.parse(text); if (typeof error?.type === "string" && typeof error.message === "string" && Array.isArray(content)) return { text: error.message, failed: true }; } catch { /* The script's own output. */ }
+  }
+  return { text, failed: /^(error|execution-denied)/.test(String(type)) };
+};
+
 /** The conversation in order, one entry per part the user sent: OpenCode joins messages sent back to back into one. */
 const entriesOf = (prompt: Json[]): { role: "user" | "assistant"; text: string; part: Json }[] => prompt.flatMap((message): { role: "user" | "assistant"; text: string; part: Json }[] => {
   if (message.role === "assistant") return [{ role: "assistant" as const, text: textOf(message.content), part: null }];
@@ -121,6 +137,9 @@ export function unseen(prompt: Json[], seen: Seen, whole = false): { before: str
     parts: rest.slice(answered + 1).filter((entry) => entry.role === "user").map((entry) => entry.part),
   };
 }
+
+/** Why a step ended whose calls OpenCode runs now. */
+const CALLS = "tool-calls";
 
 /** Turns ACP updates into the parts of one OpenCode step. */
 export class Turn {
@@ -160,11 +179,15 @@ export class Turn {
     this.tools.set(id, null);
     this.emit({ type: "tool-result", toolCallId: id, toolName: name, result: resultOf(update), isError: update.status === "failed", providerExecuted: true });
   }
+  /** Ends the card of a call that turned out to need none. */
+  close(toolCallId: string) { if (this.tools.get(callID(toolCallId)) != null) this.tool({ toolCallId, status: "completed" }); }
+  /** A call OpenCode runs itself, once the step has ended with it. */
+  call(id: string, name: string, input: Json) { this.endBlock(); this.emit({ type: "tool-call", toolCallId: id, toolName: name, input: JSON.stringify(input) }); }
   private endBlock() { if (this.block !== null) this.emit({ type: `${this.block.type}-end`, id: this.block.id }); this.block = null; }
   end(reason: string, usage: Json) {
     this.endBlock();
     for (const [id, name] of this.tools) if (name !== null) this.emit({ type: "tool-result", toolCallId: id, toolName: name, result: "The agent didn't say how this ended.", isError: true, providerExecuted: true });
-    this.emit({ type: "finish", finishReason: { unified: reason === "max_tokens" ? "length" : "stop", raw: reason }, usage });
+    this.emit({ type: "finish", finishReason: { unified: reason === "max_tokens" ? "length" : reason === CALLS ? "tool-calls" : "stop", raw: reason }, usage });
   }
 }
 
@@ -177,6 +200,18 @@ class Chat {
   private tools: ToolServer | null = null;
   /** Calls to the plugin's tools that the agent announced and hasn't ended, oldest first. MCP doesn't say which one it is. */
   private calls: { id: string; name: string }[] = [];
+  /** Calls of the agent's that OpenCode runs: each ends the step, and the next one brings its result. */
+  private handed = new Map<string, { input: Json; state: "asking" | "ready" | "sent"; done: (text: string) => void; fail: (error: Error) => void }>();
+  /** Those whose result is still to come, also when the agent itself no longer waits for it. */
+  private owed = new Set<string>();
+  /** Whether the running agent was given Code Mode. It asks for the tools once, when it starts. */
+  private scripts = false;
+  /** The agent's calls that get no card. */
+  private cardless = new Set<string>();
+  /** What the running agent was told on top of its own prompt. */
+  private instructions = "";
+  /** It still has to be told them with a message. */
+  private untold = false;
   /** What the running process is held to. */
   private rules = "";
   private session = "";
@@ -220,6 +255,13 @@ class Chat {
 
   private follow(update: Json) {
     const own = ownCall(update);
+    // OpenCode shows its own card for a script, and waiting for one needs none.
+    if (own !== null && update.toolCallId !== undefined && ((own.name === "execute" && this.scripts) || (own.name === WAIT.name && this.handed.size > 0)) && !this.cardless.has(update.toolCallId)) {
+      this.cardless.add(update.toolCallId);
+      // It may have said only now what it calls.
+      this.step?.turn.close(update.toolCallId);
+    }
+    const hidden = update?.toolCallId !== undefined && this.cardless.has(update.toolCallId);
     if (own !== null) {
       const id = callID(update.toolCallId);
       const ended = update.status === "completed" || update.status === "failed";
@@ -229,6 +271,7 @@ class Chat {
     if (update?.sessionUpdate === "usage_update") { this.used = update.used ?? this.used; return; }
     const shown = ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(update?.sessionUpdate);
     if (!shown || this.cancelled) return;
+    if (hidden) { this.settle(); return; }
     if (this.step === null) {
       this.missed.push(update);
       if (this.prompts === 0 && !this.waking) { this.waking = true; void this.host.wake(this.sessionID, this.kind.name).catch(() => { this.waking = false; }); }
@@ -243,6 +286,12 @@ class Chat {
     const step = this.step;
     if (step === null) return;
     clearTimeout(this.quiet);
+    const calls = [...this.handed].filter(([, call]) => call.state === "ready");
+    if (calls.length > 0 && !step.turn.busy) {
+      for (const [id, call] of calls) { call.state = "sent"; this.owed.add(id); step.turn.call(id, "execute", call.input); }
+      step.end(CALLS);
+      return;
+    }
     if (this.wantsSplit && !step.turn.busy) { this.wantsSplit = false; step.end("steered"); return; }
     if (this.prompts > 0) return;
     if (!step.listening) { step.end(this.stopReason); return; }
@@ -287,7 +336,58 @@ class Chat {
   }
 
   /** The user pressed Stop. OpenCode only closes the step's stream, which a silent agent would never notice. */
-  interrupt(at: number) { if (this.began <= at) this.abort(); }
+  interrupt(at: number) { if (this.began <= at) { this.abort(); this.left(at); } }
+
+  /** OpenCode stopped working on the session. What it was still to run for the agent won't come, so its turn ends too. */
+  left(at: number) {
+    if (this.began > at || this.step !== null || this.handed.size === 0) return;
+    if ([...this.handed.values()].some((call) => call.state === "asking")) void this.host.settle(this.sessionID).catch(() => {});
+    this.tools?.cancel();
+    if (this.prompts > 0) { this.cancelled = true; this.agent?.notify("session/cancel", { sessionId: this.session }); }
+  }
+
+  /** The plugin's tools. Those in Code Mode are reached through it where there is one. */
+  private offered(): Offered[] {
+    const all = this.host.tools();
+    if (!this.scripts) return all;
+    const description = codes.get(this.sessionID) ?? "OpenCode's Code Mode, which is off now";
+    return [...all.filter((tool) => tool.group === undefined), { name: "execute", description, input: object({ code: field("Plain JavaScript") }), execute: (input, call) => this.hand(input, call) }];
+  }
+
+  /** Has OpenCode run a script of the agent's as it would for its own: with its tools, rules, card and background jobs. */
+  private async hand(input: Json, call: Json): Promise<{ content: string }> {
+    // Not the agent's own id: this call goes into the history that other providers read, and they are strict about it.
+    const id = callID(randomUUID());
+    const result = new Promise<{ content: string }>((resolve, reject) => {
+      const fail = (error: Error) => { this.handed.delete(id); reject(error); };
+      if (call.signal.aborted) return fail(new Error("Stopped"));
+      call.signal.addEventListener("abort", () => fail(new Error("Stopped")), { once: true });
+      // Known from here on, so that a turn that ends while the user is asked takes its question along.
+      this.handed.set(id, { input, state: call.metadata.askFirst ? "asking" : "ready", fail, done: (content) => { this.handed.delete(id); resolve({ content }); } });
+    });
+    const waiting = this.handed.get(id);
+    if (waiting?.state === "asking") {
+      // OpenCode's rules allow most things, and its own question can't carry "Ask first".
+      this.host.permit(this.sessionID, this.opencodeAgent, { action: "execute", resources: ["*"], metadata: { code: input.code, askFirst: true } })
+        .then(() => { waiting.state = "ready"; this.settle(); }, (error: Json) => waiting.fail(new Error(error?.error?.feedback || error?.feedback || "The user did not allow this script")));
+    } else this.settle();
+    return result;
+  }
+
+  /** Gives the agent the results OpenCode's next step brought. `missed` are those it no longer waits for, and has to be told. */
+  private take(prompt: Json[]): { any: boolean; missed: string[] } {
+    const results = new Map<string, Json>(prompt.flatMap((message) => (message.role === "tool" ? message.content : [])).filter((part: Json) => part.type === "tool-result").map((part: Json) => [part.toolCallId, part]));
+    const missed: string[] = [];
+    const ids = [...this.owed];
+    this.owed.clear();
+    for (const id of ids) {
+      const call = this.handed.get(id);
+      const result = results.has(id) ? outcomeOf(results.get(id)) : { text: "OpenCode didn't run it", failed: true };
+      if (results.has(id) && (call === undefined || this.prompts === 0)) missed.push(result.text);
+      if (result.failed) call?.fail(new Error(result.text)); else call?.done(result.text);
+    }
+    return { any: ids.length > 0, missed };
+  }
 
   /** What one of the plugin's tools runs with, or why it may not run now. */
   private async lend(tool: Offered): Promise<Json> {
@@ -301,11 +401,11 @@ class Chat {
   }
 
   /** What the agent's session is opened with. The tools' address and secret are new with every process. */
-  private get shared(): Json { return { cwd: this.host.cwd, mcpServers: this.tools === null ? [] : [this.tools.entry], _meta: this.kind.meta?.(this.initialized, this.host.instructions) }; }
+  private get shared(): Json { return { cwd: this.host.cwd, mcpServers: this.tools === null ? [] : [this.tools.entry], _meta: this.kind.meta?.(this.initialized, this.instructions) }; }
 
-  /** The lock was switched, or covers another worktree since. A running process can't be given new rules. */
+  /** What it was told or given has changed, the lock was switched, or that covers another worktree since. A running process can't be given any of it. */
   private async outdated(): Promise<boolean> {
-    if (await this.host.locked(this.sessionID) !== this.lock) return true;
+    if (await this.host.locked(this.sessionID) !== this.lock || await this.host.instructions() !== this.instructions || codes.has(this.sessionID) !== this.scripts) return true;
     const spec = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
     return spec !== null && readFileSync(spec, "utf8") !== this.rules;
   }
@@ -314,20 +414,26 @@ class Chat {
     this.tools?.close();
     this.tools = null;
     this.calls = [];
+    this.cardless.clear();
+    this.scripts = codes.has(this.sessionID);
+    this.instructions = await this.host.instructions();
+    this.untold = false;
     this.lock = await this.host.locked(this.sessionID);
     // The system holds the whole process, so the agent's own tools are held as OpenCode's are.
     const spec = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
     this.rules = spec === null ? "" : readFileSync(spec, "utf8");
     const held = spec === null ? { program: this.kind.program, env: {} } : wrap(spec, this.kind.program);
     const agent = new Agent(held.program, this.kind.args, { cwd: this.host.cwd, env: { ...this.kind.env, ...held.env } });
-    agent.onUpdate = (update) => this.follow(update);
+    // One that was told to stop still says a last thing, which is no news.
+    agent.onUpdate = (update) => { if (this.agent === agent) this.follow(update); };
     agent.onRequest = (method, params) => this.answer(method, params);
     this.agent = agent;
     this.settings.clear();
     try {
       const initialized = this.initialized = await agent.request("initialize", initialize, STARTUP);
+      this.untold = this.instructions !== "" && !this.single && !appends(initialized);
       // Titles and summaries get no tools.
-      if (!this.single && initialized?.agentCapabilities?.mcpCapabilities?.http) this.tools = await ToolServer.start({ tools: () => this.host.tools(), context: (tool) => this.lend(tool), agent: () => this.opencodeAgent, patience: this.kind.patience });
+      if (!this.single && initialized?.agentCapabilities?.mcpCapabilities?.http) this.tools = await ToolServer.start({ tools: () => this.offered(), context: (tool) => this.lend(tool), agent: () => this.opencodeAgent, patience: this.kind.patience });
       const saved = this.session === "" ? await this.host.load(this.key) : { session: this.session, seen: this.seen };
       if (saved?.session && initialized?.agentCapabilities?.sessionCapabilities?.resume) {
         try {
@@ -385,8 +491,10 @@ class Chat {
   run(options: Json, want: { model: string; effort?: string | undefined; mode?: string | undefined }): ReadableStream {
     clearTimeout(this.timer);
     this.began = Date.now();
+    // Its own: by the time one is cancelled, another may have begun.
+    let drop = () => {};
     return new ReadableStream({
-      cancel: () => this.abort(),
+      cancel: () => drop(),
       start: async (controller) => {
         let over = false;
         const close = () => {
@@ -413,7 +521,7 @@ class Chat {
           if (this.prompts > 0) { this.cancelled = true; this.agent?.notify("session/cancel", { sessionId: this.session }); void this.host.settle(this.sessionID).catch(() => {}); }
           close();
         };
-        this.abort = abort;
+        this.abort = drop = abort;
         options.abortSignal?.addEventListener("abort", abort, { once: true });
         controller.enqueue({ type: "stream-start", warnings: [] });
         const before = this.gate;
@@ -425,11 +533,12 @@ class Chat {
           if (this.cancelled) await this.settled();
           if (this.agent !== null && this.prompts === 0 && await this.outdated()) this.stop();
           if (this.agent === null || this.agent.closed) await this.start();
+          const { any: resumed, missed } = this.take(options.prompt);
           let news = unseen(options.prompt, this.seen, this.single);
           // A message of the user's that came with the news of finished work still has to be sent.
           const own = this.waking && news !== null && news.parts.every((part) => textOf([part]).startsWith(`[${this.kind.name} went on by itself`));
           this.waking = false;
-          if (news?.parts.length === 0 && !own && this.prompts === 0 && this.seen.answered) news = null;
+          if (news?.parts.length === 0 && !own && !resumed && this.prompts === 0 && this.seen.answered) news = null;
           if (news === null) {
             await this.cancel();
             if (this.agent === null) await this.start();
@@ -443,7 +552,7 @@ class Chat {
           if (over) return;
           this.step = step;
           for (const update of this.missed.splice(0)) turn.update(update);
-          if (own || (news.parts.length === 0 && this.prompts > 0)) { heard(); step.listening = own; this.settle(); return; }
+          if (own || (news.parts.length === 0 && missed.length === 0 && (this.prompts > 0 || resumed))) { heard(); step.listening = own; this.settle(); return; }
           if (this.prompts === 0) {
             await this.set("model", want.model === "default" ? undefined : want.model);
             await this.set("thought_level", want.effort).catch(() => {});
@@ -454,8 +563,17 @@ class Chat {
           const blocks = await blocksOf(news.parts, (path) => readFile(path));
           for (const text of await this.host.refer(news.parts.map((part) => textOf([part])).join("\n"))) blocks.push({ type: "text", text });
           if (news.before !== "") blocks.unshift({ type: "text", text: `<conversation_so_far>\n${news.before}\n</conversation_so_far>` });
+          // A script it no longer waits for: it gave up, or the script moved the session, which takes a new process.
+          if (missed.length > 0) {
+            const text = `OpenCode ran your script while you weren't waiting for it. It is done; don't run it again. Its result:\n${missed.join("\n\n")}`;
+            // In the order it happened: before what the user has said since, and else after the request it was for.
+            if (options.prompt.at(-1)?.role === "tool") blocks.push({ type: "text", text: `${text}\n\nGo on with what the user asked.` });
+            else blocks.unshift({ type: "text", text });
+          }
           if (blocks.length === 0) blocks.push({ type: "text", text: "Continue." });
+          if (this.untold) blocks.unshift({ type: "text", text: `For this whole conversation: ${this.instructions}` });
           if (over) return;
+          this.untold = false;
           heard();
           this.prompts++;
           const agent = this.agent!;
@@ -499,7 +617,17 @@ class Chat {
 }
 
 // OpenCode loads the plugin once per project folder and again when its files change; the agents outlive both.
-const chats: Map<string, Chat> = ((globalThis as Json).__opopencode_chats5 ??= new Map());
+const chats: Map<string, Chat> = ((globalThis as Json).__opopencode_chats6 ??= new Map());
+/** What each session's agent is told of OpenCode's Code Mode. None where OpenCode doesn't offer it. */
+const codes: Map<string, string> = ((globalThis as Json).__opopencode_codes ??= new Map());
+
+/** Called with each request OpenCode builds: it decides who gets Code Mode, and keeps the list of what is in it. */
+export function offerCode(event: Json) {
+  const tool = event.tools?.execute;
+  if (tool === undefined) { codes.delete(event.sessionID); return; }
+  const catalog = event.system.flatMap((part: Json) => part.metadata?.experimental?.instructions ?? []).find((each: Json) => each.key === "core/codemode")?.text;
+  codes.set(event.sessionID, catalog ? `${tool.description}\n\n${catalog}` : tool.description);
+}
 
 export function languageModel(kindID: string, model: string, host: Host): Json {
   const kind = KINDS[kindID]!;
@@ -509,6 +637,17 @@ export function languageModel(kindID: string, model: string, host: Host): Json {
     // Antigravity's own mode follows the session's Auto-approve switch. Plan's mode never does, and in `default`
     // mode its permission requests still reach OpenCode, where Auto-approve answers what would ask.
     const want = { model, effort: headers["x-opopencode-effort"] || undefined, mode: headers["x-opopencode-agent"] === "plan" ? "plan" : kindID !== AGY ? undefined : "default" };
+    // It would reach a new agent session and not the chat's, and so pay for the whole chat each time and keep nothing. The
+    // agent's own session keeps its cache by itself for longer than OpenCode asks for this.
+    if (headers["x-opopencode-kind"] === "generate" && textOf(options.prompt.at(-1)?.content) === await host.keepAlive()) {
+      return { stream: new ReadableStream({ start(controller) {
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        const turn = new Turn((part) => controller.enqueue(part));
+        turn.update({ sessionUpdate: "agent_message_chunk", content: { text: "OK" } });
+        turn.end("end_turn", NO_USAGE);
+        controller.close();
+      } }) };
+    }
     // Titles and summaries are requests of their own. In the chat's session they would become part of the conversation.
     if (headers["x-opopencode-kind"] !== "primary") {
       const quiet = kindID === AGY ? { ...kind, args: [...kind.args, "--gemini-dir", await toolless()] } : kind;
@@ -542,9 +681,10 @@ export function languageModel(kindID: string, model: string, host: Host): Json {
 const chatsOf = (sessionID: string) => [...chats].filter(([key]) => key.endsWith(`:${sessionID}`));
 export const steer = (sessionID: string, text: string) => { for (const [, chat] of chatsOf(sessionID)) chat.steer(text); };
 export const interrupt = (sessionID: string, at: number) => { for (const [, chat] of chatsOf(sessionID)) chat.interrupt(at); };
+export const left = (sessionID: string, at: number) => { for (const [, chat] of chatsOf(sessionID)) chat.left(at); };
 export const relock = () => { for (const chat of chats.values()) void chat.relock().catch(() => {}); };
 export const remode = () => { for (const chat of chats.values()) void chat.remode().catch(() => {}); };
-export const endChat = (sessionID: string) => { for (const [key, chat] of chatsOf(sessionID)) { chat.stop(); chats.delete(key); } };
+export const endChat = (sessionID: string) => { codes.delete(sessionID); for (const [key, chat] of chatsOf(sessionID)) { chat.stop(); chats.delete(key); } };
 
 export interface Offer { models: { id: string; name: string; efforts: string[]; context: number }[]; commands: { name: string; description: string }[]; version?: string; error?: string }
 const offers: Map<string, Promise<Offer>> = ((globalThis as Json).__opopencode_offers ??= new Map());

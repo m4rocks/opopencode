@@ -106,7 +106,7 @@ test("the plugin offers close_session to its agents", async () => {
   const directory = mkdtempSync(join(tmpdir(), "opopencode-tools-"));
   const stored = new Map<string, unknown>();
   const added: any[] = [];
-  const generic = { add: () => {}, update: () => {}, method: { update: () => {} } };
+  const generic = { add: () => {}, namespace: () => {}, update: () => {}, method: { update: () => {} } };
   const hooked = async () => {};
   const ctx: any = {
     location: { directory },

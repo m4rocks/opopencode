@@ -53,7 +53,7 @@ export function reader(onMessage: (message: Json) => void): (chunk: Buffer) => v
 /** One spelling for a file, since servers write the same URI in different ways. */
 const keyOf = (uri: string) => { try { const path = fileURLToPath(uri); return WINDOWS ? path.toLowerCase() : path; } catch { return uri; } };
 
-interface Doc { file: string; uri: string; languageId: string; version: number; stamp: string; /** What had been published, and edited, when the server was last told of this file. */ published: number; edits: number }
+interface Doc { file: string; uri: string; languageId: string; version: number; stamp: string; text: string; /** What had been published, and edited, when the server was last told of this file. */ published: number; edits: number }
 
 export class Server {
   /** The project folders using it. It stops when the last one is unloaded. */
@@ -174,7 +174,11 @@ export class Server {
     } else if (id !== undefined) {
       // A server may wait for these. None of our answers carries a setting.
       this.send({ id, result: method === "workspace/configuration" ? (params?.items ?? []).map(() => null) : method === "workspace/workspaceFolders" ? [{ uri: pathToFileURL(this.start.root).href, name: basename(this.start.root) }] : null });
-    } else if (method === "textDocument/publishDiagnostics") this.found.set(keyOf(params.uri), { at: ++this.published, items: params.diagnostics ?? [] });
+    } else if (method === "textDocument/publishDiagnostics") {
+      // About the file as it was before the last change.
+      if (params.version < (this.docs.get(keyOf(params.uri))?.version ?? 0)) return;
+      this.found.set(keyOf(params.uri), { at: ++this.published, items: params.diagnostics ?? [] });
+    }
     else if (method === "experimental/serverStatus") this.quiet = params.quiescent === true;
     else if (method === "$/progress") {
       if (params.value?.kind === "begin") this.loading.add(String(params.token));
@@ -194,9 +198,10 @@ export class Server {
   /** Tells the server what `file`, and every file it was told of before, holds on disk now, then gives it time to load the project. */
   async open(file: string, signal?: AbortSignal): Promise<string> {
     const turn = this.syncing.then(async () => {
-      for (const doc of this.docs.values()) await this.update(doc);
       const key = keyOf(pathToFileURL(file).href);
-      if (!this.docs.has(key)) await this.update({ file, uri: pathToFileURL(file).href, languageId: languageID(this.language, file), version: 0, stamp: "", published: 0, edits: 0 });
+      // Two edits can fall in one tick of the disk's clock, so the file that matters is read every time.
+      for (const [at, doc] of this.docs) await this.update(doc, at === key);
+      if (!this.docs.has(key)) await this.update({ file, uri: pathToFileURL(file).href, languageId: languageID(this.language, file), version: 0, stamp: "", text: "", published: 0, edits: 0 });
       const doc = this.docs.get(key);
       if (doc === undefined) throw new Error(`${file} can't be read, or is over 5 MB`);
       return doc.uri;
@@ -211,12 +216,13 @@ export class Server {
   async loaded(signal?: AbortSignal) { await this.until(() => !this.busy, this.started + TIMES.load, signal); }
   get hasOpen() { return this.docs.size > 0; }
 
-  private async update(doc: Doc) {
+  private async update(doc: Doc, sure = false) {
     const key = keyOf(doc.uri);
     const info = await stat(doc.file).catch(() => null);
     const stamp = info === null ? "" : `${info.mtimeMs} ${info.size}`;
-    if (stamp !== "" && stamp === doc.stamp) return;
+    if (!sure && stamp !== "" && stamp === doc.stamp) return;
     const text = info === null || info.size > MAX_FILE ? null : await readFile(doc.file, "utf8").catch(() => null);
+    if (text === doc.text && doc.version > 0) { doc.stamp = stamp; return; }
     this.edits++;
     if (text === null) {
       if (this.docs.delete(key)) this.notify("textDocument/didClose", { textDocument: { uri: doc.uri } });
@@ -229,6 +235,7 @@ export class Server {
 
   private tell(doc: Doc, text: string) {
     doc.version++;
+    doc.text = text;
     doc.published = this.published;
     doc.edits = this.edits;
     if (doc.version === 1) this.notify("textDocument/didOpen", { textDocument: { uri: doc.uri, languageId: doc.languageId, version: 1, text } });

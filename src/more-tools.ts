@@ -162,7 +162,7 @@ export function moreTools(ctx: Json, computers: Computers): Tool[] {
     closeSessionTool(ctx, computers),
     {
       name: "computer_search",
-      description: "Search sessions on the user's linked computers by words in their titles and in what the user wrote. Read a hit with computer_session_read.",
+      description: "Search sessions on the user's linked computers by words in their titles and in what the user wrote. The computers' read tool opens a hit.",
       input: object({ query: text("Words that must all be there"), computer: text("One computer's name (default: all linked ones)") }, ["query"]),
       async execute(input: Json) {
         if (wordsOf(input.query).length === 0) throw new Error("Give some words to look for");
