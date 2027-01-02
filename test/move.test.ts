@@ -14,7 +14,7 @@ const scratch = realpathSync.native(mkdtempSync(join(tmpdir(), "move-test-")));
 const closers: (() => void)[] = [];
 after(() => { for (const close of closers) close(); rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }); });
 
-const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false", "-c", "gc.auto=0", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const put = (root: string, path: string, data: string | Buffer) => { mkdirSync(join(root, path, ".."), { recursive: true }); writeFileSync(join(root, path), data); };
 const get = (root: string, path: string) => readFileSync(join(root, path));
 /** Every file outside .git with its bytes, so "untouched" means all of it. */
