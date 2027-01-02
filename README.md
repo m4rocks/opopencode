@@ -1,0 +1,53 @@
+# OPopencode
+
+Overpowered OpenCode: one plugin that adds plan limits, GitHub, linked computers, and Antigravity and Mistral Vibe through their own unmodified CLIs.
+
+OPopencode is not built by the OpenCode team and is not affiliated with them in any way.
+
+## Install
+
+You need OpenCode 2.7 or newer with its desktop app, and Git.
+
+1. Run `opencode plugin add github:m4rocks/opopencode#release`.
+2. Open the OpenCode desktop app and accept **Enable plugin "OPopencode"?**. OpenCode asks again when an update changes what the plugin shows.
+
+OpenCode updates it by itself when there is a new release. `opencode plugin remove github:m4rocks/opopencode#release` uninstalls it.
+
+## What you get
+
+- **Plan limits** at the foot of the sidebar, for Claude, OpenAI, OpenCode Go, Antigravity and Mistral Vibe. Choose which ones to show in Settings, **Preferences**.
+- **GitHub** issues and pull requests in a pane: type `/github`. It needs the [GitHub CLI](https://cli.github.com), signed in.
+- **Antigravity and Mistral Vibe** as providers, through their own CLIs, which you install and sign in to yourself. Connect them in Settings, **Providers** (under "View all providers") or with `/connect`.
+- **Permissions** behind the shield beside the model, for each session: **Auto-accept permissions** and **Only write in this project**.
+- **Linked computers** in Settings, **Server**: the same open sessions, skills and settings on each, and sessions that move between them. Closing a session on one closes it on all.
+
+To link both ways, each computer must be able to reach the other. Run `opencode service set hostname 0.0.0.0` on both, or share OpenCode's port on your tailnet alone with `tailscale serve`.
+
+**Only write in this project** works on macOS as it is. On Windows 11 24H2 or newer it needs PowerShell as OpenCode's `shell` and Microsoft's MXC: `npm install --prefix "$HOME/.local/share/opopencode/mxc" @microsoft/mxc-sdk@1.3.0`, in PowerShell. It is not there on Linux. It holds what agents do: your own `!` commands, and schedules you approved before switching it on, run as always.
+
+## Options
+
+```jsonc
+"plugins": [{ "package": "github:m4rocks/opopencode#release", "options": { "onLimit": "wait" } }]
+```
+
+`onLimit` is `wait` (the default: go on when the usage limit resets) or `stop`.
+
+## Work on it
+
+Clone it, run `npm install` and `npm run build`, and put the folder's path in `plugins` instead of the package. Build again after changing `src/` or `web/`. `npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types.
+
+To release, set the new version in `package.json`, `package-lock.json` and `gui/plugin.toml`, commit, and push a tag such as `v0.1.0`. GitHub builds it onto the `release` branch.
+
+| Path | What it holds |
+|---|---|
+| `src/index.ts` | The server half: hooks, providers and the calls the window makes |
+| `src/agents.ts`, `gui/agents.js` | Antigravity and Vibe as providers, and their slash commands |
+| `src/acp.ts`, `src/cards.ts` | Antigravity and Vibe through their own ACP modes, unmodified |
+| `src/tools.ts` | Tools the agents get |
+| `src/limits.ts`, `github.ts`, `computers.ts` | Plan limits, GitHub and linked computers (`gui/app.js` adds their sessions to the sidebar) |
+| `src/permissions.ts`, `src/write-block*.ts`, `gui/permissions.js` | The two switches of the shield, and what holds a session's writes to its project |
+| `src/open.ts`, `gui/tabs.js` | Keeps the same sessions open on linked computers |
+| `src/sync.ts` | Keeps skills, settings, agents, commands and `AGENTS.md` the same on linked computers; keys, local plugin paths and the shell stay put |
+| `gui/init.js` | The desktop half |
+| `web/github.tsx` | The GitHub page, in React. `npm run build` bundles it into `gui/` |

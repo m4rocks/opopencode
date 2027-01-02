@@ -1,0 +1,16 @@
+id = "opopencode"
+name = "OPopencode"
+version = "0.1.0"
+contract = "1.22"
+description = "Usage limits, GitHub, linked computers and Antigravity"
+entry = "init.js"
+app = "app.js"
+capabilities = ["server-write", "servers", "embeds"]
+
+[[stores]]
+name = "appearance"
+scope = "global"
+
+[[stores]]
+name = "usage"
+scope = "global"

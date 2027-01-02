@@ -1,0 +1,16 @@
+{
+  "name": "opopencode",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Overpowered OpenCode: plan limits, GitHub, linked computers, and Antigravity and Mistral Vibe through their own CLIs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/m4rocks/opopencode.git"
+  },
+  "exports": {
+    ".": "./dist/server.js",
+    "./gui-experimental": "./gui/plugin.toml"
+  }
+}
