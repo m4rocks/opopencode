@@ -153,7 +153,7 @@ test("a computer on an older OPopencode is named, whatever was asked of it", asy
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const old = { name: "buzzard", url: `http://127.0.0.1:${(server.address() as Json).port}`, token: "" };
-  await assert.rejects(plugin(old, "scheme.get"), { message: "buzzard runs an older OPopencode. Update it below." });
+  await assert.rejects(plugin(old, "scheme.get"), { message: "buzzard runs an older OPopencode. Run opencode plugin update there." });
   await assert.rejects(plugin(old, "gone", {}, 1000, 0), /buzzard doesn't have OPopencode/);
   server.close();
 });

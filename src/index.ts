@@ -24,7 +24,6 @@ import { Skills, skillTool } from "./skills.ts";
 import { wrap } from "./write-block.ts";
 import { subagentTool } from "./subagent.ts";
 import { Sync } from "./sync.ts";
-import { UPDATE_METHODS, updateHandlers } from "./updates.ts";
 import { nameSession, titleOf } from "./title.ts";
 import { addTodo } from "./todo.ts";
 import { addTools, announcers, asked, baseTools, waiting } from "./tools.ts";
@@ -63,7 +62,7 @@ const methods = [
   "projects.list", "projects.archive", "projects.remove",
   "settings.get", "settings.set",
   "move.send", "move.places", "move.look", "move.receive", "move.finish", "move.discard", "move.holds",
-  ...UPDATE_METHODS, ...SKILLS.map((name) => `skills.${name}`),
+  ...SKILLS.map((name) => `skills.${name}`),
 ];
 export const Rpc = { id: "opopencode", methods: Object.fromEntries(methods.map((name) => [name, { input: any, output: any }])), events: { secret: { schema: { type: "object" } }, open: { schema: { type: "object" } } } };
 
@@ -288,7 +287,6 @@ export default {
       // scripts/dev.mjs hands the window its half itself.
       "window.install": async ({ dir }) => process.env.OPOPENCODE_DEV ? null : installWindow(String(dir)),
       ...moveMethods(moves),
-      ...updateHandlers(ctx, computers),
       ...Object.fromEntries(SKILLS.map((name) => [`skills.${name}`, (input: Json) => skills[name](input ?? {})])),
       "name": () => remote.ownName(),
       "scheme.get": () => ownScheme(ctx.storage),

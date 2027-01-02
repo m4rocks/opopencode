@@ -1,5 +1,6 @@
 // The Auto-compact limit. OpenCode compacts once a conversation reaches a model's input limit less a buffer, and Antigravity
 // and Vibe are models of its own too, so a lower input limit holds for every provider, and also in the middle of a turn.
+// Its background summaries start ahead of the same limit.
 type Json = any;
 
 /** In thousands of tokens. Below the least, the instructions and tools alone would fill it. */
@@ -39,7 +40,8 @@ export async function limitModels(ctx: Json, compactAt: () => Promise<number | n
     if (limit === null) return;
     for (const model of editor.list()) {
       const input = inputFor(limit * 1000, model.limit ?? {}, room);
-      if (input !== undefined) editor.update(model.providerID, model.id, (each: Json) => { each.limit = { ...each.limit, input }; });
+      // The context wheel goes by `context`, and would otherwise stand at 40% when a model of 1M compacts at 400k.
+      if (input !== undefined) editor.update(model.providerID, model.id, (each: Json) => { each.limit = { ...each.limit, input, context: input }; });
     }
   });
   let turn = 0;

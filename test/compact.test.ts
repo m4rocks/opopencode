@@ -47,8 +47,9 @@ test("the limit is on every provider's models, and a change reaches them at once
   const stop = await limitModels(ctx, async () => (await settings.read()).compactAt, async () => config);
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(at(), [400_000, 400_000, 170_000]);
-  // The meter goes by this one.
-  assert.deepEqual(models.map((each) => each.limit.context), [1_000_000, 1_000_000, 200_000]);
+  // The context wheel goes by this one: it is as full when a limited model compacts as when any other does.
+  assert.deepEqual(models.map((each) => Math.round((at()[models.indexOf(each)]! / each.limit.context) * 100)), [85, 85, 85]);
+  assert.deepEqual(models.map((each) => each.limit.output), [64_000, 64_000, 64_000]);
 
   await settings.set({ compactAt: 100 });
   await relimit();

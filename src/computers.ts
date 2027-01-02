@@ -168,7 +168,7 @@ export async function plugin(computer: Computer, method: string, input: Json = {
       if (output.error) throw new Error(output.error);
       return output.value;
     } catch (error) {
-      if (String(error).includes("rpc.method_not_found")) throw new Error(`${computer.name} runs an older OPopencode. Update it below.`);
+      if (String(error).includes("rpc.method_not_found")) throw new Error(`${computer.name} runs an older OPopencode. Run opencode plugin update there.`);
       if (!String(error).includes("rpc.unavailable")) throw error;
       if (tries === patience) throw new Error(`${computer.name} doesn't have OPopencode`);
       await new Promise((resolve) => setTimeout(resolve, 1000));

@@ -64,7 +64,6 @@ To release, set the new version in `package.json` and `package-lock.json`. The w
 | `src/run.ts` | Runs programs, and stops them with all they started |
 | `src/move.ts` | Moves a session to a linked computer |
 | `src/skills.ts`, `gui/skills.js` | The Skills page in Settings |
-| `src/updates.ts`, `gui/updates.js` | Updates OpenCode and this plugin, here and on linked computers |
 | `src/commands.ts` | `/limits`, `/permissions` and `/move` for the phone |
 | `src/more-tools.ts` | Tools to close a session, switch its model, and search linked computers |
 | `src/lsp-tools.ts`, `src/lsp/` | Tells an agent what its edit broke, and finds definitions and uses, through language servers |
