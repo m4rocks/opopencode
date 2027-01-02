@@ -28,10 +28,15 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "dompurify": "^3.5.3",
-    "esbuild": "^0.27.0",
+    "esbuild": "^0.28.1",
     "marked": "^18.4.5",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "glob": "^15.0.14",
+    "minimatch": "^11.0.8",
+    "tar": "^8.2.1"
   }
 }

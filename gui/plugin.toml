@@ -1,6 +1,6 @@
 id = "opopencode"
 name = "OPopencode"
-version = "0.1.4"
+version = "0.1.5"
 contract = "1.22"
 description = "Usage limits, GitHub, linked computers and Antigravity"
 entry = "init.js"

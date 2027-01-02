@@ -7,5 +7,5 @@ const folder = process.argv[2];
 if (!folder) throw new Error("Name a folder");
 await mkdir(folder); // A folder with something in it already would leave old files in the release.
 for (const name of ["dist", "gui", "README.md", "LICENSE"]) await cp(name, join(folder, name), { recursive: true, filter: (path) => !path.endsWith("tsconfig.json") });
-const { scripts: _, devDependencies: __, ...manifest } = JSON.parse(await readFile("package.json", "utf8"));
+const { scripts: _, devDependencies: __, overrides: ___, ...manifest } = JSON.parse(await readFile("package.json", "utf8"));
 await writeFile(join(folder, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
