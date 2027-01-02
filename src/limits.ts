@@ -302,8 +302,9 @@ async function codex(): Promise<Window[]> {
 async function antigravity(): Promise<Window[]> {
   const env = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
   if ((await run("agy", ["login", "--status"], { cwd: tmpdir(), env, timeout: 15_000 })).code !== 0) throw new Error("Not signed in to Antigravity");
-  const { stdout } = await run("agy", ["-p", "/usage", "--output-format", "json"], { cwd: tmpdir(), env, timeout: 15_000 });
-  const groups: any[] = JSON.parse(stdout)?.command?.data?.groups ?? [];
+  const groups: any[] = JSON.parse(await must("agy", ["-p", "/usage", "--output-format", "json"], { cwd: tmpdir(), env, timeout: 15_000 }))?.command?.data?.groups;
+  // Not the same as an account without limits, which would make the ones known so far go.
+  if (!Array.isArray(groups)) throw new Error("Antigravity did not report its usage");
   return groups.flatMap((group) => (group.buckets ?? []).flatMap((bucket: any) => window(
     `${group.name}, ${bucket.window === "5h" ? "5 hours" : "week"}`,
     typeof bucket.remaining_fraction === "number" ? (1 - bucket.remaining_fraction) * 100 : undefined,
@@ -378,7 +379,8 @@ export const READERS: [string, string, Reader][] = [
 
 const FRESH = 5 * 60_000;
 // OpenCode loads the plugin once per project folder; the limits belong to the account, so they share one reading.
-const shared: Map<string, { at: number; value: Promise<Limits>; last?: Limits }> = ((globalThis as any).__opopencode_limits2 ??= new Map());
+interface Reading { at: number; value: Promise<Limits>; last?: Limits; /** Still being read. */ pending?: boolean }
+const shared: Map<string, Reading> = ((globalThis as any).__opopencode_limits2 ??= new Map());
 
 /** The limits of the plans behind these providers. A plan whose provider is off isn't asked about. */
 export function limits(providerIDs: string[], refresh = false, readers = READERS, env?: NodeJS.ProcessEnv): Promise<Limits[]> {
@@ -386,14 +388,20 @@ export function limits(providerIDs: string[], refresh = false, readers = READERS
   return Promise.all(readers.filter(([id]) => plans.has(id)).map(([id, name, read]) => {
     const known = shared.get(id);
     const resetPassed = id === "claude" && (known?.last?.windows.some((window) => window.resetsAt !== null && window.resetsAt <= Date.now()) ?? false);
-    if (!refresh && !resetPassed && known !== undefined && Date.now() - known.at < FRESH) return known.value.then((kept) => ({ ...kept, name })); // Kept through an update, which may have renamed it.
+    if (known !== undefined && (known.pending || (!refresh && !resetPassed && Date.now() - known.at < FRESH))) return known.value.then((kept) => ({ ...kept, name })); // Kept through an update, which may have renamed it.
     const value = read(refresh, env).then(
-      (windows): Limits => (windows.length === 0 ? { id, name, windows, error: "No plan limits on this account" } : { id, name, windows }),
-      (error): Limits => ({ id, name, windows: [], error: error instanceof Error ? error.message : String(error) }),
-    );
-    const entry: { at: number; value: Promise<Limits>; last?: Limits } = { at: Date.now(), value, ...(known?.last ? { last: known.last } : {}) };
+      (windows): Limits => (entry.last = windows.length === 0 ? { id, name, windows, error: "No plan limits on this account" } : { id, name, windows }),
+      (error): Limits => {
+        const failed = { id, name, windows: [], error: error instanceof Error ? error.message : String(error) };
+        // What was known holds until it resets: a chat that waits for that must not lose it to one bad answer.
+        const kept = entry.last?.windows.filter((window) => window.resetsAt !== null && window.resetsAt > Date.now()) ?? [];
+        entry.last = kept.length > 0 ? { id, name, windows: kept } : failed;
+        return failed;
+      },
+    ).finally(() => { entry.pending = false; });
+    const entry: Reading = { at: Date.now(), value, pending: true, ...(known?.last ? { last: known.last } : {}) };
     shared.set(id, entry);
-    return value.then((found) => (entry.last = found));
+    return value;
   }));
 }
 

@@ -98,7 +98,7 @@ test("every call the window and other computers make is one the plugin answers",
   assert.deepEqual([...asked].filter((name) => !(name in Rpc.methods)), []);
 });
 
-test("the plugin offers close_session to its agents", async () => {
+test("the plugin's seldom used tools are in Code Mode, and nothing else is", async () => {
   const { mkdtempSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -106,7 +106,8 @@ test("the plugin offers close_session to its agents", async () => {
   const directory = mkdtempSync(join(tmpdir(), "opopencode-tools-"));
   const stored = new Map<string, unknown>();
   const added: any[] = [];
-  const generic = { add: () => {}, namespace: () => {}, update: () => {}, method: { update: () => {} } };
+  const spaces: string[] = [];
+  const generic = { add: () => {}, namespace: ({ name, description }: any) => { assert.ok(description, name); spaces.push(name); }, update: () => {}, method: { update: () => {} } };
   const hooked = async () => {};
   const ctx: any = {
     location: { directory },
@@ -130,11 +131,65 @@ test("the plugin offers close_session to its agents", async () => {
   let stop: (() => void) | undefined;
   try {
     stop = await plugin.setup(ctx);
-    assert.ok(added.some((each) => each.name === "close_session"));
+    const names = (codemode: boolean) => added.filter((each) => each.options.codemode === codemode).map((each) => [each.options.namespace, each.name].filter(Boolean).join(".")).sort();
+    assert.deepEqual(names(true).filter((name) => !name.startsWith("lsp.")), ["computers.list", "computers.move", "computers.read", "computers.search", "computers.send", "limits.used", "session.close", "session.set_model"]);
+    assert.deepEqual(names(false), ["ask_user_async", "run_with_secret", "todowrite"]);
+    assert.ok(added.every((each) => !each.options.codemode || spaces.includes(each.options.namespace)));
   } finally {
     stop?.();
     if (moved === undefined) delete (globalThis as any).__opopencode_moved;
     else (globalThis as any).__opopencode_moved = moved;
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("a risky command is told from one that only looks like it", async () => {
+  const { riskOf } = await import("../src/index.ts");
+  const risky: [RegExp, string[]][] = [
+    [/^Deletes files/, ["rm -rf x", "rm -R x", "rm -v -f x", "rm x -rf", "rm --recursive --force x", "/bin/rm -fr x", "ls && rm -r x", "find . -name a -delete", "find . -exec rm {} +", "Remove-Item x -Recurse", "rd /s x"]],
+    [/^Overwrites history/, ["git push --force", "git push -f origin main", "git push origin main --force-with-lease", "git push origin +main", "git push --mirror", "git -C dir push -uf origin x"]],
+    [/^Deletes a branch or tag/, ["git push origin --delete x", "git push -d origin x", "git push origin :x"]],
+    [/^Throws away/, ["git reset --hard", "git reset HEAD~1 --hard", "git clean -fd", "git clean -d --force", "git checkout -- a", "git checkout .", "git checkout HEAD .", "git checkout -f", "git switch --discard-changes x", "git restore a", "git stash drop", "git -C dir reset --hard"]],
+    [/^Deletes a branch, also/, ["git branch -D x", "git branch --delete --force x", "git -C . branch -D x", "git -c a=b --no-pager branch -D x"]],
+  ];
+  for (const [why, commands] of risky) for (const command of commands) assert.match(riskOf(command) ?? "none", why, command);
+  for (const command of ["rm x", "rm my-file", "docker run --rm -it -f x", "npm run rm-rf", "find . -name rm", "git push", "git push origin feature-f", "git push -u origin fix/a", "git push --follow-tags", "git push origin a:b", "git push origin x; ls -f", "git reset a", "git checkout main", "git checkout -b f", "git checkout ./a", "git checkout .github", "git switch x", "git switch -- main", "git stash", "git branch -d x", "git branch", "git status"]) assert.equal(riskOf(command), undefined, command);
+});
+
+test("a limit that is known outlives a bad answer, until it resets", async () => {
+  const { knownLimits, limitsOf } = await import("../src/limits.ts");
+  const at = Date.now() + 60_000;
+  const week = (used: number, resetsAt: number | null): Window => ({ label: "Week", used, resetsAt, minutes: null, ahead: null });
+  let answer: () => Promise<Window[]> = async () => [week(100, at), week(50, null)];
+  let reads = 0;
+  const readers: any = [["vibe", "Vibe", () => { reads++; return answer(); }]];
+  const read = (refresh = true) => limits(["mistral-vibe"], refresh, readers);
+  await read();
+  answer = async () => { throw new Error("no answer"); };
+  // The page says what went wrong, and a waiting chat still knows when to go on.
+  for (let times = 0; times < 2; times++) assert.deepEqual(await read(), [{ id: "vibe", name: "Vibe", windows: [], error: "no answer" }]);
+  assert.deepEqual(limitsOf("mistral-vibe")?.windows, [week(100, at)]);
+  assert.equal(resetOf(limitsOf("mistral-vibe")), at);
+  // One that has reset since isn't kept, or every question would read anew.
+  const now = Date.now;
+  Date.now = () => at + 1;
+  try { await read(); } finally { Date.now = now; }
+  assert.deepEqual(knownLimits().find((each) => each.id === "vibe")?.windows, []);
+  answer = async () => [week(100, at)];
+  await read();
+  // An answer that says there are none is believed.
+  answer = async () => [];
+  await read();
+  assert.equal(resetOf(knownLimits().find((each) => each.id === "vibe")), null);
+  // Those who ask at once share one answer, and the next one is asked anew.
+  let tell = (_: Window[]) => {};
+  answer = () => new Promise((resolve) => { tell = resolve; });
+  reads = 0;
+  const all = Promise.all([read(), read(), read(false)]);
+  tell([week(7, at)]);
+  assert.deepEqual((await all).map(([plan]) => plan!.windows[0]!.used), [7, 7, 7]);
+  assert.equal(reads, 1);
+  answer = async () => [week(8, at)];
+  assert.equal((await read())[0]!.windows[0]!.used, 8);
+  assert.equal(reads, 2);
 });

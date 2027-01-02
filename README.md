@@ -18,16 +18,17 @@ OpenCode updates it by itself when there is a new release. `opencode plugin remo
 
 - **Plan limits** at the foot of the sidebar, also those of a linked computer while one of its sessions is open, for Claude, OpenAI, OpenCode Go, Antigravity and Mistral Vibe. Choose which ones to show, and whether as used or left, in Settings, **OPopencode**.
 - **On your phone**, whose app shows no plugin windows: type `/limits`, `/permissions` or `/move` in a session. They answer with a form and use no model.
+- **Skills** in Settings: see, switch off, update and remove the skills you have, and install more from skills.sh or GitHub.
 - **GitHub** issues and pull requests in a pane: type `/github`. It needs the [GitHub CLI](https://cli.github.com), signed in.
-- **Antigravity and Mistral Vibe** as providers, through their own CLIs, which you install and sign in to yourself. Connect them in Settings, **Providers** (under "View all providers") or with `/connect`. They get OpenCode's subagents, skills and Code Mode too.
+- **Antigravity and Mistral Vibe** as providers, through their own CLIs, which you install and sign in to yourself. Connect them in Settings, **Providers** (under "View all providers") or with `/connect`. They get OpenCode's subagents, skills and Code Mode too, and with it the tools this plugin adds there.
 - **Errors right after an edit**, for agents on OpenCode's own models: an edit that breaks types says so in its own result. It uses the language servers a project has.
 - **Permissions** behind the shield beside the model, for each session: **Auto-accept permissions** and **Only write in this project**.
 - **OPopencode** in Settings: configure default permissions for new sessions, choose which plan limits show in the sidebar, whether to wait, continue on another model or stop at a limit, toggle usage-limit agent nudges and prompt-cache notices, have agents check changed code before they finish, keep agents' own credits out of commits, and hide or delete projects from the new-session picker. Projects whose folder no longer exists are hidden automatically and return if the folder comes back; files on disk are never touched. `/projects` opens the page.
 - **Linked computers** in Settings, **Server**: the same open sessions, skills and settings on each, and sessions that move between them. Closing a session on one closes and archives it on all, so that it leaves the phone app too; one at work is archived when it is done.
 
-To link both ways, each computer must be able to reach the other. Run `opencode service set hostname 0.0.0.0` on both, or share OpenCode's port on your tailnet alone with `tailscale serve`.
+To link both ways, each computer must be able to reach the other. Best share OpenCode's port on your tailnet alone with `tailscale serve`, which encrypts it. `opencode service set hostname 0.0.0.0` on both works too, but opens OpenCode to every network the computer is on, and outside a tailnet the access token, which gives full control, then travels unencrypted. Do that only on a network you trust.
 
-**Only write in this project** works on macOS as it is. On Windows 11 24H2 or newer it needs PowerShell as OpenCode's `shell` and Microsoft's MXC: `npm install --prefix "$HOME/.local/share/opopencode/mxc" @microsoft/mxc-sdk@1.3.0`, in PowerShell. It is not there on Linux. Worktrees that OpenCode makes of the project count as part of it, and a chat moves to one without asking if the OpenCode config there is the project's. In a project without git of its own, `git init` has to be yours. MCP servers and the plugin's own tools run outside it: they ask, or go by auto-accept when that is on. Starting or writing to other sessions, here or on a linked computer, always asks. It holds what agents do: your own `!` commands, and schedules you approved before switching it on, run as always.
+**Only write in this project** works on macOS as it is. On Windows 11 24H2 or newer it needs PowerShell as OpenCode's `shell` and Microsoft's MXC: `npm install --prefix "$HOME/.local/share/opopencode/mxc" @microsoft/mxc-sdk@1.3.0`, in PowerShell. It is not there on Linux. Worktrees that OpenCode makes of the project count as part of it, and a chat moves to one without asking if the OpenCode config there is the project's. In a project without git of its own, `git init` has to be yours. MCP servers and the plugin's own tools run outside it: they ask, or go by auto-accept when that is on. Starting or writing to other sessions, here or on a linked computer, always asks. On macOS a held command also can't reach Docker, Podman, tmux, screen or zellij, which would run things for it outside the project. Other programs that listen on this computer, such as databases, it can still reach. It holds what agents do: your own `!` commands, and schedules you approved before switching it on, run as always.
 
 ## Options
 
@@ -43,15 +44,21 @@ Clone it, run `npm install`, then `npm run dev`. A second OpenCode opens with yo
 
 `npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types.
 
-To release, set the new version in `package.json`, `package-lock.json` and `gui/plugin.toml`, commit, and push a tag such as `v0.1.0`. GitHub builds it onto the `release` branch.
+To release, set the new version in `package.json`, `package-lock.json` and `gui/plugin.toml`, commit, and push a tag such as `v0.1.0`. GitHub tests it and builds it onto the `release` branch.
 
 | Path | What it holds |
 |---|---|
 | `src/index.ts` | The server half: hooks, providers and the calls the window makes |
 | `src/agents.ts`, `gui/agents.js` | Antigravity and Vibe as providers, and their slash commands |
 | `src/acp.ts`, `src/cards.ts` | Antigravity and Vibe through their own ACP modes, unmodified |
-| `src/tools.ts` | Tools the agents get |
-| `src/more-tools.ts` | The `close_session` tool agents get |
+| `src/tools.ts` | Tools the agents get, and which of them are in Code Mode |
+| `src/mcp.ts` | Lends those tools to Antigravity and Vibe |
+| `src/run.ts` | Runs programs, and stops them with all they started |
+| `src/move.ts` | Moves a session to a linked computer |
+| `src/skills.ts`, `gui/skills.js` | The Skills page in Settings |
+| `src/updates.ts`, `gui/updates.js` | Updates OpenCode and this plugin, here and on linked computers |
+| `src/commands.ts` | `/limits`, `/permissions` and `/move` for the phone |
+| `src/more-tools.ts` | Tools to close a session, switch its model, and search linked computers |
 | `src/lsp-tools.ts`, `src/lsp/` | Tells an agent what its edit broke, and finds definitions and uses, through language servers |
 | `src/backup.ts`, `src/check.ts` | The model a chat continues on at a limit, and asking an agent to check its work before it finishes |
 | `src/compact.ts` | The Auto-compact limit, for OpenCode's providers as well as Antigravity and Vibe |

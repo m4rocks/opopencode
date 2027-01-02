@@ -59,7 +59,7 @@ test("an MCP client can start, list and call", async (t) => {
   assert.equal((await rpc(entry, "resources/list")).error.code, -32601);
 });
 
-test("close_session is offered and runs through MCP", async (t) => {
+test("session_close is offered and runs through MCP", async (t) => {
   const log: string[] = [];
   const asks: Json[] = [];
   let deny = false;
@@ -69,13 +69,13 @@ test("close_session is offered and runs through MCP", async (t) => {
   } };
   const server = await serve(t, [closeSessionTool(ctx, new Computers({ get: async () => undefined, set: async () => {} }))]);
   const names = (await rpc(server.entry, "tools/list")).result.tools.map((each: Json) => each.name);
-  assert.ok(names.includes("close_session"));
-  const result = await callTool(server.entry, "close_session", { session: "ses_other" });
+  assert.ok(names.includes("session_close"));
+  const result = await callTool(server.entry, "session_close", { session: "ses_other" });
   assert.match(result.content[0].text, /^Closed “Other”\.$/);
   assert.deepEqual(log, ["stop ses_other", "close ses_other"]);
   assert.equal(asks[0].action, "opopencode_close_session");
   deny = true;
-  assert.equal((await callTool(server.entry, "close_session", { session: "ses_other" })).isError, true);
+  assert.equal((await callTool(server.entry, "session_close", { session: "ses_other" })).isError, true);
   assert.deepEqual(log, ["stop ses_other", "close ses_other"]);
 });
 

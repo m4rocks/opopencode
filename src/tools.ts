@@ -25,6 +25,7 @@ export interface Tool { name: string; /** Called seldom, so it is in Code Mode, 
 const GROUPS: Record<string, string> = {
   computers: "The user's other linked computers: their sessions, and moving this one there.",
   limits: "How much of the user's plans is used, and when each limit resets.",
+  session: "This session and others on this computer: close or reopen one, or switch its model.",
   lsp: "The project's language servers: where a name is defined and used, its type, and a file's outline. More exact than a text search.",
 };
 
@@ -42,6 +43,7 @@ export function baseTools(ctx: Json, computers: Computers, limits: () => Promise
       input: object({ command: text("The command, using SECRET_INPUT"), reason: text("What the secret is and why it is needed, in one short line") }),
       async execute(input: Json, call: Json) {
         await assert(ctx, call, "shell", [input.command], { command: input.command });
+        if (call.signal?.aborted) return { content: "Stopped. The command did not run." };
         const secret = await new Promise<string | null>((resolve) => {
           const done = (value: string | null) => { clearTimeout(timer); waiting.delete(call.id); resolve(value); };
           const timer = setTimeout(() => done(null), 5 * 60_000);
@@ -69,7 +71,7 @@ export function baseTools(ctx: Json, computers: Computers, limits: () => Promise
     },
     {
       name: "limits_used", group: "limits",
-      description: "How much of the user's OpenAI, Antigravity and Vibe plans is used, whether spending is ahead of pace, and when each limit resets.",
+      description: "How much of each of the user's plans is used, whether spending is ahead of pace, and when each limit resets.",
       input: object({}),
       async execute() {
         return { content: (await limits()).map((each) => `${each.name}: ${each.error ?? each.windows.map((window) => inWords(window)).join("; ")}`).join("\n") };

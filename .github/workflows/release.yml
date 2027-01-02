@@ -19,13 +19,15 @@ jobs:
           node-version: 26
           cache: npm
       - run: npm ci
-      - name: The tag, package.json and plugin.toml name the same version
+      - name: The tag, package.json, package-lock.json and plugin.toml name the same version
         run: |
           version=$(node -p "require('./package.json').version")
           test "v$version" = "$GITHUB_REF_NAME"
+          test "$version" = "$(node -p "const lock = require('./package-lock.json'); lock.version === lock.packages[''].version ? lock.version : 'two versions'")"
           grep -qx "version = \"$version\"" gui/plugin.toml
       - run: npm run build
       - run: npm run check
+      - run: npm test
       - name: Push the built copy
         run: |
           git config user.name "$(git log -1 --format=%an)"

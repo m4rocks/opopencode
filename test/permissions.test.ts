@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -470,6 +471,37 @@ test("a locked command can write in the project and nowhere else", { skip: canno
   writeFileSync(fake, "open");
   assert.equal(run(`echo x > ${rel("spoof.txt")}`, sid, fake), false);
   assert.equal(existsSync(join(outside, "spoof.txt")), false);
+});
+
+test("a locked command can't have a program outside run things for it over a socket", { skip: cannot ?? (process.platform === "win32" ? "sockets are macOS's" : false) }, async () => {
+  const sid = session("ses_socket");
+  await switches.set({ sessionID: sid, lock: true });
+  const spec = (await switches.holding(sid))!;
+  // A socket's path may be 103 characters at most.
+  const at = mkdtempSync(join(tmpdir(), "op-"));
+  mkdirSync(join(at, "tmux-1"));
+  const heard: string[] = [];
+  const servers = await Promise.all(["docker.sock", "podman-machine-api.sock", "tmux-1/default", "agent.sock", "my-docker.txt"].map(async (name) => {
+    const server = createServer((socket) => { heard.push(name); socket.on("error", () => {}); socket.end(); });
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(join(at, name), resolve));
+    return { name, server };
+  }));
+  // A link in the project is no way around it.
+  symlinkSync(join(at, "docker.sock"), join(project, "mine"));
+  const connect = (path: string) => new Promise<void>((resolve, reject) => {
+    const { program, env } = block.wrap(spec, process.execPath);
+    const script = "const s = require('node:net').connect(process.argv[1]); s.on('error', () => {}); s.resume()";
+    spawn(program, ["-e", script, path], { cwd: project, env: { ...process.env, ...env }, stdio: "ignore" }).once("error", reject).once("close", () => resolve());
+  });
+  try {
+    for (const { name } of servers) await connect(join(at, name));
+    await connect("mine");
+    assert.deepEqual(heard, ["agent.sock", "my-docker.txt"]);
+  } finally {
+    for (const { server } of servers) server.close();
+    await rm(join(project, "mine"), { force: true });
+    await rm(at, { recursive: true, force: true });
+  }
 });
 
 test("a command reaches its shell exactly as it was written, also through the launcher", async () => {

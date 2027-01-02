@@ -15,26 +15,35 @@ export function runShell(command: string, options: { cwd?: string; env?: NodeJS.
 }
 
 function start(program: string, args: string[], options: { cwd?: string; input?: string; env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal }, shell: boolean | string): Promise<Ran> {
+  // An abort that came before the program is never heard by a listener.
+  if (options.signal?.aborted) return Promise.resolve({ code: null, stdout: "", stderr: "", timedOut: false });
   return new Promise((resolve, reject) => {
-    const child = spawn(program, args, { cwd: options.cwd, env: options.env ?? process.env, shell, windowsHide: true, stdio: "pipe" });
+    // A group of its own on POSIX, so that a stop reaches what the program started too.
+    const child = spawn(program, args, { cwd: options.cwd, env: options.env ?? process.env, shell, windowsHide: true, detached: process.platform !== "win32", stdio: "pipe" });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let stopped = false;
+    let forced: NodeJS.Timeout | undefined;
+    const end = () => { clearTimeout(timer); clearTimeout(forced); options.signal?.removeEventListener("abort", kill); };
+    // What was stopped didn't succeed, even if its first program had ended well by then.
+    const finish = (code: number | null) => { end(); resolve({ code: stopped ? null : code, stdout, stderr, timedOut }); };
     const kill = () => {
-      // A shell's own children outlive it on Windows unless the whole tree is stopped.
-      if (process.platform === "win32" && child.pid !== undefined) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-      else child.kill("SIGKILL");
+      if (child.pid === undefined || stopped) return;
+      stopped = true;
+      clearTimeout(timer);
+      // A shell's own children outlive it unless the whole tree is stopped, and keep its output open.
+      if (process.platform === "win32") spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => child.kill()).on("close", (code) => { if (code !== 0) child.kill(); });
+      else try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      // One that left the group may still hold the output. Nobody waits for that.
+      forced = setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); finish(null); }, 2_000);
     };
     const timer = setTimeout(() => { timedOut = true; kill(); }, options.timeout ?? 60_000);
     options.signal?.addEventListener("abort", kill, { once: true });
     child.stdout.setEncoding("utf8").on("data", (text: string) => { if (stdout.length < KEEP) stdout += text; });
     child.stderr.setEncoding("utf8").on("data", (text: string) => { if (stderr.length < KEEP) stderr += text; });
-    child.once("error", (error) => { clearTimeout(timer); reject(error); });
-    child.once("close", (code) => {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", kill);
-      resolve({ code, stdout, stderr, timedOut });
-    });
+    child.once("error", (error) => { end(); reject(error); });
+    child.once("close", finish);
     child.stdin.on("error", () => {});
     child.stdin.end(options.input ?? "");
   });

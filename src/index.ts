@@ -12,7 +12,7 @@ import { claudeEnv, claudeRateLimitOf, clock, inWords, isLimitError, knownLimits
 import { languageTools, stopLsp } from "./lsp-tools.ts";
 import { ownScheme, publishScheme, syncScheme } from "./appearance.ts";
 import { OpenSessions, servesWindows } from "./open.ts";
-import { closeAfterTurn, closeIfEnded, closeSessionTool, keepOpen } from "./more-tools.ts";
+import { closeAfterTurn, closeIfEnded, keepOpen, moreTools } from "./more-tools.ts";
 import { moveMethods, Moves, moveTools, ownServer } from "./move.ts";
 import { onChange, permissions } from "./permissions.ts";
 import { databasePath, Projects } from "./projects.ts";
@@ -35,10 +35,17 @@ const GUIDANCE = `Never add co-author trailers, "generated with" footers or othe
 /** OpenCode's own words, unless its config has others. */
 const KEEP_ALIVE = "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK";
 
+/** `git`, with options of its own before the command: `git -C folder push`. */
+const GIT = String.raw`\bgit\s+(?:-[Cc]\s+\S+\s+|-(?![Cc]\s)\S+\s+)*`;
+/** The rest of one command, up to an argument. */
+const WITH = String.raw`\b[^|;&\n]*\s`;
 const RISKY: [RegExp, string][] = [
-  [/\brm\s+(-\w*[rf]\w*\s+)+|Remove-Item\b.*-Recurse|\brd\s+\/s|\brmdir\s+\/s/i, "Deletes files or folders for good."],
-  [/\bgit\s+push\b.*(--force|-f\b)/i, "Overwrites history on the remote."],
-  [/\bgit\s+(reset\s+--hard|clean\s+-\w*f|checkout\s+--\s|restore\s)/i, "Throws away uncommitted changes."],
+  [/(?<![\w-])rm\s(?:[^|;&\n]*\s)?-(?:\w*[rf]\w*|-recursive|-force)(?![\w-])|\bfind\b[^|;&\n]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|Remove-Item\b.*-Recurse|\brd\s+\/s|\brmdir\s+\/s/i, "Deletes files or folders for good."],
+  [new RegExp(String.raw`${GIT}push${WITH}(?:--force|--mirror\b|-\w*f\w*(?![\w-])|\+\S)`, "i"), "Overwrites history on the remote."],
+  [new RegExp(String.raw`${GIT}push${WITH}(?:--delete\b|-d\b|:\S)`, "i"), "Deletes a branch or tag on the remote."],
+  [new RegExp(String.raw`${GIT}(?:reset${WITH}--hard|clean${WITH}-(?:\w*f|-force)|checkout${WITH}(?:--\s|\.(?!\S))|(?:checkout|switch)${WITH}(?:-f\b|--force\b|--discard-changes\b)|restore\s|stash\s+(?:drop|clear)\b)`, "i"), "Throws away uncommitted changes."],
+  // Not `-d`, which git refuses for work that is nowhere else.
+  [new RegExp(String.raw`${GIT}branch${WITH}-(?:\w*D|-delete\s+--force|-force\s+--delete)\b`), "Deletes a branch, also one that isn't merged."],
   [/\b(curl|wget|iwr|irm)\b.*\|\s*(ba|z)?sh\b|\biex\b/i, "Runs a script straight from the internet."],
   [/\b(npm|pnpm|yarn|cargo)\s+publish\b/i, "Publishes a package for everyone."],
   [/\bdrop\s+(table|database)\b/i, "Deletes a database or table."],
@@ -120,7 +127,7 @@ export default {
     const lsp = languageTools(ctx);
     await ctx.tool.hook("execute.before", lsp.before);
     await ctx.tool.hook("execute.after", lsp.after);
-    const tools = [...baseTools(ctx, computers, limits, held), closeSessionTool(ctx, computers), ...moveTools(ctx, moves), ...lsp.tools];
+    const tools = [...baseTools(ctx, computers, limits, held), ...moreTools(ctx, computers), ...moveTools(ctx, moves), ...lsp.tools];
     await addTools(ctx, tools);
     await addTodo(ctx);
 
@@ -154,7 +161,9 @@ export default {
       const { onLimit, backup } = await settings.read();
       if (onLimit === "stop" || !isLimitError(event.error.message)) return;
       const now = Date.now();
-      const known = await limits(true);
+      // Not the answers themselves: one that failed just now has lost what was known before.
+      await limits(true).catch(() => {});
+      const known = knownLimits();
       let reset = resetOf(limitsOf(event.model.providerID, known), now, event.model.id);
       if (reset === null && event.model.providerID === "claude-agent" && typeof event.error.retryAfterMs === "number") reset = now + event.error.retryAfterMs;
       if (onLimit === "switch" && backup !== null) {

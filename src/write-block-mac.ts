@@ -36,6 +36,12 @@ unset OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
 exec ${SANDBOX} -f "$spec" "$real" "$@"
 `;
 
+/**
+ * Programs outside the lock that run whatever they are asked over a socket: Docker and its like, and the servers of
+ * tmux, screen and zellij. By name, since each Docker app has a folder of its own. Others, such as the SSH agent's, stay open.
+ */
+export const RUNNERS = ["/(docker|podman|containerd|buildkitd)[^/]*[.]sock$", "/com[.]docker[.]docker/", "/tmux-[0-9]+/", "/([.]screen|uscreens)/", "/zellij-[0-9]+/"];
+
 const quoted = (path: string) => `"${path.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 /** Parents are followed, the last part not, so a link planted there can't widen a rule. */
 const lexical = (path: string) => (dirname(resolve(path)) === resolve(path) ? resolve(path) : join(real(dirname(resolve(path))), basename(path)));
@@ -71,6 +77,7 @@ export function rules({ project, worktrees, repository, gitDir, scratch, state, 
     ...rule("deny file-write-unlink", [...pinned].map((path) => `(literal ${quoted(path)})`)),
     ...rule("deny file-read* file-write*", both(secret)),
     // Another program could write for it: an app it opens or scripts, or a job it leaves with the system.
+    ...RUNNERS.map((name) => `(deny network-outbound (remote unix-socket (path-regex #"${name}")))`),
     "(deny lsopen)",
     "(deny appleevent-send)",
     "(deny job-creation)",
