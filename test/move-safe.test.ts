@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { all, change, get, id, open, pair, put, said, texts, unmoved } from "./move-setup.ts";
@@ -149,7 +151,7 @@ test("another session that took the id isn't deleted by a later clean-up either"
 test("a copy that got messages of its own stays when the move falls through", async () => {
   const { a, b, session } = await pair();
   a.fail = (call) => { if (call.startsWith("PATCH") && b.sessions.get(session)!.messages.length === a.sessions.get(session)!.messages.length) { b.sessions.get(session)!.messages.push(said("said there")); a.sessions.get(session)!.messages.push(said("said here"), said("and here")); } };
-  await assert.rejects(a.moves.send(session, "there"), /went on.*messages of its own/s);
+  await assert.rejects(a.moves.send(session, "there"), /went on.*changed meanwhile/s);
   assert.deepEqual(open(a), [session]);
   assert.equal(texts(b, session)!.at(-1), "said there");
 });
@@ -170,4 +172,31 @@ test("a copy that is gone again doesn't count as open", async () => {
   b.fail = (call) => { if (call.endsWith("/move.finish")) { if (count++ === 0) return "drop"; b.sessions.delete(session); } };
   await assert.rejects(a.moves.send(session, "there"), /no longer has the copy/);
   assert.deepEqual(open(a), [session]);
+});
+
+test("another session with the same messages that took the id stays", async () => {
+  const { a, b, session, there } = await pair();
+  b.fail = (call) => { if (call.endsWith("session/import")) { const copy = structuredClone(a.sessions.get(session)!); copy.info.location.directory = there; b.sessions.set(session, copy); } };
+  await assert.rejects(a.moves.send(session, "there"), /already exists/);
+  assert.deepEqual([open(a), open(b)], [[session], [session]]);
+});
+
+for (const change of ["message", "title"]) test(`a copy that gets a ${change} of its own while it is taken back stays`, async () => {
+  const { a, b, session } = await pair();
+  let active = false;
+  a.fail = (call) => { if (!active && call.startsWith("PATCH")) { active = true; a.sessions.get(session)!.messages.push(said("went on")); } };
+  b.fail = (call) => { if (active && call.endsWith(`/${session}/inbox`)) { const copy = b.sessions.get(session)!; if (change === "title") copy.info.title = "mine"; else copy.messages.push(said("said there")); } };
+  await assert.rejects(a.moves.send(session, "there"), /changed meanwhile/);
+  assert.deepEqual([open(a), b.sessions.has(session)], [[session], true]);
+});
+
+test("a copy that stays when its arrival fails keeps its files", async () => {
+  const { a, b, session, there } = await pair();
+  put(there, "keep.txt", "already changed");
+  a.sessions.set("ses_sub", { info: { ...structuredClone(a.sessions.get(session)!.info), id: "ses_sub", parentID: session }, messages: [said("child")] });
+  let folder = "";
+  b.fail = (call) => { if (call.endsWith("session/import") && b.sessions.has(session)) { folder = b.sessions.get(session)!.info.location.directory; b.sessions.get(session)!.messages.push(said("said there")); throw new Error("no"); } };
+  await assert.rejects(a.moves.send(session, "there"), /changed meanwhile/);
+  assert.notEqual(folder, there);
+  assert.deepEqual([b.sessions.has(session), existsSync(join(folder, "keep.txt"))], [true, true]);
 });

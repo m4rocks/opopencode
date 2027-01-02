@@ -662,7 +662,7 @@ test("a skill the user makes while one by its name arrives stays theirs, whichev
   await b.put("skills/demo/a/first.md", "theirs");
   await b.put("skills/demo/SKILL.md", "theirs");
   const write = (a.sync as any).writeFiles.bind(a.sync);
-  (a.sync as any).writeFiles = async (...given: unknown[]) => { (a.sync as any).writeFiles = write; await a.put("skills/demo/SKILL.md", "mine"); return write(given[0], Object.fromEntries(Object.entries(given[1] as object).sort(([x]) => (x === "SKILL.md" ? 1 : -1))), given[2]); };
+  (a.sync as any).writeFiles = async (...given: unknown[]) => { (a.sync as any).writeFiles = write; await a.put("skills/demo/SKILL.md", "mine"); return write(given[0], Object.fromEntries(Object.entries(given[1] as object).sort(([x]) => (x === "SKILL.md" ? 1 : -1))), ...given.slice(2)); };
   assert.deepEqual((await a.run()).received.changed, []);
   assert.equal(await a.text("skills/demo/SKILL.md"), "mine");
   assert.deepEqual(await readdir(join(a.config, "skills", "demo")), ["SKILL.md"]);
@@ -731,4 +731,32 @@ test("a skill switched off during a sync stays off", async () => {
   await toggled;
   const now = await a.settings("opencode.json");
   assert.deepEqual([now.model, now.policies?.[0]?.resource], ["p/new", "math"]);
+});
+
+test("a file made in a skill just as an update brings one by that name stays, and so does the rest", async () => {
+  const [a, b] = await pair();
+  await a.put("skills/demo/SKILL.md", "old", 5);
+  await a.put("skills/demo/notes/gone.md", "old", 5);
+  await a.run();
+  await b.put("skills/demo/SKILL.md", "new");
+  await b.put("skills/demo/z.txt", "theirs");
+  await b.drop("skills/demo/notes/gone.md");
+  const late = (method: string, when: (...given: any[]) => boolean) => {
+    const was = (a.sync as any)[method].bind(a.sync);
+    (a.sync as any)[method] = async (...given: unknown[]) => { const found = await was(...given); if (when(...given)) { delete (a.sync as any)[method]; await a.put("skills/demo/z.txt", "mine"); } return found; };
+  };
+  const all = () => Promise.all(["SKILL.md", "notes/gone.md", "z.txt"].map((name) => a.text(`skills/demo/${name}`).catch(() => null)));
+  // Before anything is written, and after the last look at what is there.
+  for (const at of ["look", "files"]) {
+    let looked = false;
+    if (at === "look") late("look", () => true);
+    else {
+      const { writeFiles } = a.sync as any;
+      (a.sync as any).writeFiles = (...given: unknown[]) => { looked = true; return writeFiles.apply(a.sync, given); };
+      late("files", (place) => looked && place === "skills/demo");
+    }
+    await a.sync.apply(await b.sync.state(), await b.sync.content(["skill/demo"]));
+    assert.deepEqual(await all(), ["old", "old", "mine"], at);
+    await a.drop("skills/demo/z.txt");
+  }
 });

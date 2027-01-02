@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, lstat, mkdir, readdir, readFile, rm, rmdir, stat } from "node:fs/promises";
+import { constants, copyFile, lstat, mkdir, readdir, readFile, rm, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -300,7 +300,7 @@ export class Sync {
       if (!pending) saved.pending = saved.pending.filter((each) => each !== key);
       return false;
     }
-    const written = await this.writeFiles(key, files, seen === undefined, kept);
+    const written = await this.writeFiles(key, files, seen === undefined, kept, backup);
     if (!written && !pending) saved.pending = saved.pending.filter((each) => each !== key);
     return written;
   }
@@ -478,35 +478,44 @@ export class Sync {
 
   /**
    * Makes an item hold exactly these files, apart from the private ones, which are this computer's own. `fresh`: there
-   * was none. False, with nothing left behind, when there is one by now.
+   * was none. `kept`: the files that are in `backup`, and only those are replaced. False, with everything as it was,
+   * when the user made one of the others meanwhile.
    */
-  private async writeFiles(key: string, files: Record<string, Buffer>, fresh: boolean, kept: Set<string>): Promise<boolean> {
+  private async writeFiles(key: string, files: Record<string, Buffer>, fresh: boolean, kept: Set<string>, backup: string): Promise<boolean> {
     const place = this.place(key);
     const at = (name: string) => (name === "" ? place : `${place}/${name}`);
     const wanted = new Set(Object.keys(files).map(at));
     for (const path of wanted) await guard(this.config, path);
     await guard(this.config, place);
-    const there = (await this.files(place)).filter((path) => !isPrivate(path.slice(place.length + 1) || path));
+    const all = await this.files(place);
+    if (all.some((path) => wanted.has(path) && !kept.has(path))) return false;
+    const there = all.filter((path) => !isPrivate(path.slice(place.length + 1) || path));
     // A skill's record can be left without its skill. Anything else is the user's, made since or under a folder by this name.
     if (fresh && there.some((path) => !isRecord(path))) return false;
+    const gone: string[] = [];
     for (const path of there) {
       // One without a backup came since, and stays.
       if (wanted.has(path) || !kept.has(path)) continue;
       await rm(join(this.config, path));
+      gone.push(path);
       // The record can be the last thing in its skill's folder, and a folder left there would keep the name taken.
       if (isRecord(path)) await rmdir(join(this.config, dirname(path))).catch(() => {});
       for (let folder = dirname(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname(folder)) if (!(await rmdir(join(this.config, folder)).then(() => true, () => false))) break;
     }
     const made: [string, Buffer][] = [];
-    for (const [name, bytes] of Object.entries(files)) {
-      const path = join(this.config, at(name));
-      try { await writeAtomic(path, bytes, { fresh }); made.push([path, bytes]); } catch (error) {
-        if (!fresh || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        // The user made one of them meanwhile: what came before it goes again, and the item is theirs.
+    // The new ones first: until one is replaced, all of it can be taken back.
+    for (const [name, bytes] of Object.entries(files).sort(([one], [other]) => Number(kept.has(at(one))) - Number(kept.has(at(other))))) {
+      const path = join(this.config, at(name)), added = !kept.has(at(name));
+      try { await writeAtomic(path, bytes, { fresh: added }); made.push([path, bytes]); } catch (error) {
+        if (!added || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
         for (const [mine, was] of made) {
           if (!(await readFile(mine).catch(() => null))?.equals(was)) continue;
           await rm(mine, { force: true });
           for (let folder = dirname(mine); folder.length >= join(this.config, place).length; folder = dirname(folder)) if (!(await rmdir(folder).then(() => true, () => false))) break;
+        }
+        for (const path of gone) {
+          await mkdir(dirname(join(this.config, path)), { recursive: true });
+          await copyFile(join(backup, path), join(this.config, path), constants.COPYFILE_EXCL).catch((problem) => { if (problem.code !== "EEXIST") throw problem; });
         }
         return false;
       }

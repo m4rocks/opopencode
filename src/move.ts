@@ -9,7 +9,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, rmdir, stat, utimes, writeFile } from "node:fs/promises";
 import { devNull, homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 import { KINDS } from "./acp.ts";
 import { ask, type Computer, type Computers, ownName, plugin, type Store } from "./computers.ts";
@@ -36,7 +36,7 @@ export interface Moved { computer: string; directory: string; sessionID: string;
 /** A session sent from here. `finishing` from the moment the other copy may be open. */
 interface Sent { id: string; computer: string; stage: "sending" | "finishing" | "done"; moved?: Moved; /** What was sent, to tell whether the original is still just that. */ mark?: string }
 /** A session received here, and what has to be taken back when its move falls through. */
-interface Received { sessionID?: string; directory?: string; work?: { root: string; folder: string; worktree: boolean; branch: string | null; head: string; snapshot: string; applied?: boolean; after: Trees | null; /** Another session that arrived works with these files too. */ shared?: boolean }; news?: (News & { sessionID: string; /** How many like it waited there before it was sent the first time. */ before?: number })[]; open?: boolean; /** What was imported, by session, to tell whether a copy is still just that. */ marks?: Record<string, string> }
+interface Received { sessionID?: string; directory?: string; work?: { root: string; folder: string; worktree: boolean; branch: string | null; head: string; snapshot: string; applied?: boolean; after: Trees | null; /** Another session that arrived works with these files too. */ shared?: boolean }; news?: (News & { sessionID: string; /** How many like it waited there before it was sent the first time. */ before?: number })[]; open?: boolean; /** What was imported, by session, to tell whether a copy is still just that. */ marks?: Record<string, string>; /** When it was archived, which tells it from another session by its id. */ archived?: number }
 
 export interface Deps {
   computers: Pick<Computers, "named">;
@@ -101,7 +101,7 @@ export class Moves {
     const cancel = async (error: unknown): Promise<never> => {
       const left = await far(computer, "move.discard", { id }, 60_000).catch(() => null);
       if (left !== null) await this.sent(sessionID, null).catch(() => {});
-      throw left?.kept ? new Error(`${said(error)}. The copy on ${computer.name} got messages of its own meanwhile, so it is in the archive there`) : error;
+      throw left?.kept ? new Error(`${said(error)}. The copy on ${computer.name} changed meanwhile, so it was kept`) : error;
     };
     const { locked, ...arrived }: Omit<Moved, "computer"> & { locked?: boolean } = await far(computer, "move.receive", parcel, SLOW).catch(cancel);
     if (choice?.lock && !locked) await cancel(new Error(`OPopencode on ${computer.name} is too old to keep “Only write in this project” on. Update it there`));
@@ -324,7 +324,7 @@ export class Moves {
         return { directory: folder, sessionID: entry.sessionID!, note: notes.join(" "), locked: lock === true && this.deps.choose !== undefined };
       } catch (error) {
         // What couldn't be taken back stays noted, for the next try to do it.
-        const rest = await this.undo(id, entry, true).then(() => this.keep(id, null)).then(() => "", (problem) => `. Taking back what had arrived failed too: ${said(problem)}`);
+        const rest = await this.undo(id, entry, true).then(async (gone) => { await this.keep(id, null); return gone ? "" : ". The copy there changed meanwhile, so it was kept"; }).catch((problem) => `. Taking back what had arrived failed too: ${said(problem)}`);
         throw rest === "" ? error : new Error(`${said(error)}${rest}`);
       }
     });
@@ -404,12 +404,13 @@ export class Moves {
       }
     }
     entry.sessionID = incoming[0]!.info.id;
-    entry.marks = Object.fromEntries(incoming.map(({ info, messages }) => [info.id, digestOf(messages)]));
+    entry.marks = Object.fromEntries(incoming.map((each) => [each.info.id, digestOf(each)]));
+    entry.archived = Date.now();
     await keep();
     for (const [index, { info, messages }] of incoming.entries()) {
       // OpenCode wants a location in both places. The one in the session itself is the other computer's.
       const { revert: _, ...rest } = { ...info, location: { directory } };
-      await this.deps.own("POST", "/api/experimental/session/import", { info: index === 0 ? { ...rest, time: { ...rest.time, archived: Date.now() } } : rest, messages, location: { directory } });
+      await this.deps.own("POST", "/api/experimental/session/import", { info: index === 0 ? { ...rest, time: { ...rest.time, archived: entry.archived } } : rest, messages, location: { directory } });
     }
     if (entry.work?.worktree) await this.deps.own("POST", "/api/worktree/refresh", { projectID: (await this.find(entry.sessionID!)).projectID }).catch(() => {});
     return incoming;
@@ -492,13 +493,11 @@ export class Moves {
     });
   }
 
-  /** Whether a session here is what `receive` put there and nothing else: another may have taken the id, or got messages since. */
+  /** Whether the session that `receive` put here is still just that. */
   private async untouched({ sessionID, marks }: Received): Promise<boolean> {
-    for (const { info, messages } of await this.family(sessionID!)) {
-      if (marks?.[info.id] !== digestOf(messages)) return false;
-      for (const what of ["inbox", "side"]) if ((await this.deps.own("GET", what === "side" ? `/api/experimental/session/${info.id}/side` : `/api/session/${info.id}/inbox`)).data.length > 0) return false;
-    }
-    return true;
+    for (const id of await this.ids(sessionID!)) for (const path of [`/api/session/${id}/inbox`, `/api/experimental/session/${id}/side`]) if ((await this.deps.own("GET", path)).data.length > 0) return false;
+    // Last, as what is asked before it takes time in which a message can come.
+    return (await this.family(sessionID!)).every((each) => marks?.[each.info.id] === digestOf(each));
   }
 
   /**
@@ -506,11 +505,14 @@ export class Moves {
    * there. False when the session stays, with its files, as it isn't just what was put there.
    */
   private async undo(id: string, entry: Received, fresh: boolean): Promise<boolean> {
-    if (entry.sessionID !== undefined && (await this.find(entry.sessionID)) !== null) {
-      if (await this.untouched(entry)) await this.deps.own("DELETE", `/api/session/${entry.sessionID}`);
-      else if (!fresh) return false;
-    }
     const work = entry.work;
+    const found = entry.sessionID === undefined ? null : await this.find(entry.sessionID);
+    if (found !== null) {
+      const ours = entry.archived !== undefined && found.time?.archived === entry.archived;
+      if (ours && (await this.untouched(entry))) await this.deps.own("DELETE", `/api/session/${entry.sessionID}`);
+      // Another session that took the id while this one arrived has nothing to do with the files, unless it works there.
+      else if (!fresh || ours || (work?.worktree && !relative(work.folder, found.location.directory).startsWith(".."))) return false;
+    }
     if (work === undefined) return true;
     const ours = work.shared !== true && (work.after === null ? fresh : same(await treesOf(work.folder).catch(() => null), work.after))
       // Git's trees leave ignored files out, and none came along: what is there was made there, such as a .env.
@@ -621,7 +623,7 @@ const far = (computer: Computer, method: string, input: Json, timeout?: number):
 const plain = (value: Json): Json => (Array.isArray(value) ? value.map(plain) : value !== null && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().flatMap((key) => (value[key] === undefined ? [] : [[key, plain(value[key])]]))) : value);
 const same = (one: Json, other: Json) => JSON.stringify(plain(one)) === JSON.stringify(plain(other));
 
-const digestOf = (value: Json) => createHash("sha256").update(JSON.stringify(plain(value))).digest("hex");
+const digestOf = ({ info, messages }: Copy) => createHash("sha256").update(JSON.stringify(plain([info.title, info.agent, info.model, messages]))).digest("hex");
 
 /** What of a session may not change between sending and deleting it. */
 const markOf = (sessions: Copy[], choice: Choice | null) => createHash("sha256").update(JSON.stringify(plain([sessions.map(({ info, messages, news }) => [info.id, info.title, info.agent, info.model, messages, news]), choice && { auto: choice.auto, lock: choice.lock }]))).digest("hex");

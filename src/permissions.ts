@@ -34,7 +34,7 @@ interface Shared {
 const shared: Shared = ((globalThis as Json).__opopencode_permissions3 ??= { roots: new Map(), calls: new Map(), listeners: new Set() });
 
 const KEY = "permissions";
-const alone = queue(KEY);
+const alone = queue("permissions3", "changes");
 const OFF: Choice = { auto: null, lock: false };
 /** What of a request the lock has to look at the disk for. Without it the core refuses them. */
 const PLACES = new Set(["edit", "external_directory", "opencode_session_move"]);
