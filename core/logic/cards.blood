@@ -1,0 +1,190 @@
+/// How an external agent's work, questions and approvals look in OpenCode's own terms.
+namespace op
+
+/// The first of these keys that holds text.
+priv fn pick(source: Json, names: Vec<str>) -> Option<str> {
+    for name in names { if source.at(name) is .Str(x) { return .Some(x.clone()) } }
+    .None
+}
+priv fn either(one: Json, other: Json) -> Json { if one.is_null() { other.clone() } else { one.clone() } }
+/// What JavaScript's String() makes of a value that came as JSON.
+pub fn said(v: Json) -> str { if v is .Str(x) { x.clone() } else { v.encode() } }
+
+priv fn as_card(name: str, move input: Vec<(str, Json)>) -> Json { obj([("name", s(name)), ("input", obj(move input))]) }
+
+/// The OpenCode card for a tool the agent ran. Its built-in cards draw from the input, so edits show as diffs.
+pub fn card(update: Json) -> Json {
+    let raw = either(update.at("rawInput"), either(update.at("args"), obj([])))
+    let named = if update.at("name").is_null() { "" } else { said(update.at("name")) }
+    let kind = update.at("kind").text()
+    let path = pick(raw, ["Path", "AbsolutePath", "TargetFile", "file_path", "path"])
+    if path.is_none() { path = update.at("locations").nth(0).at("path").str() }
+    if named == "update_steps" && raw.at("steps").is_list() {
+        let todos: Vec<Json> = []
+        for step in raw.at("steps").items() {
+            let status = step.at("status").text()
+            let shown = match status { "done" => "completed", "pending" | "in_progress" | "cancelled" => status.clone(), _ => "pending" }
+            todos.push(obj([("content", s(said(step.at("title")))), ("status", s(shown))]))
+        }
+        return as_card("todowrite", [("todos", .List(move todos))])
+    }
+    if kind == "execute" {
+        if pick(raw, ["CommandLine", "command", "cmd"]) is .Some(command) {
+            let input: Vec<(str, Json)> = [("command", s(command))]
+            if raw.at("toolSummary").text() != "" { input.push(("description", raw.at("toolSummary"))) }
+            return as_card("shell", move input)
+        }
+    }
+    if path is .Some(file) {
+        let from = pick(raw, ["Target", "TargetContent", "old_string"])
+        let to = pick(raw, ["Replacement", "ReplacementContent", "new_string"])
+        if from is .Some(old) { if to is .Some(new) { return as_card("edit", [("path", s(file)), ("oldString", s(old)), ("newString", s(new))]) } }
+        if kind == "edit" { if pick(raw, ["Content", "CodeContent", "content"]) is .Some(content) { return as_card("write", [("path", s(file)), ("content", s(content))]) } }
+        if kind == "read" { return as_card("read", [("path", s(file))]) }
+    }
+    if kind == "search" {
+        if pick(raw, ["Query", "Pattern", "query", "pattern"]) is .Some(pattern) {
+            let input: Vec<(str, Json)> = [("pattern", s(pattern))]
+            if path is .Some(file) { input.push(("path", s(file))) }
+            return as_card("grep", move input)
+        }
+    }
+    let label = if named != "" { named } else if update.at("kind").is_null() { "tool" } else { said(update.at("kind")) }
+    let input = obj([("title", if update.at("title").is_null() { s(label) } else { update.at("title") })])
+    for (key, value) in raw.entries() { input = input.with(key, value.clone()) }
+    obj([("name", s("agent_${swap(re(r"\W"), label, "_")}")), ("input", move input)])
+}
+
+pub fn result_of(update: Json) -> str {
+    let shown = join([each.at("content").at("text").text() for each in update.at("content").items() if each.at("type").text() != "diff" && each.at("content").at("text").text() != ""], "\n")
+    if shown != "" { return shown }
+    let raw = update.at("rawOutput")
+    let output = if raw.is_str() { raw.text() } else { either(raw.at("output"), either(raw.at("error"), raw.at("stdout"))).text() }
+    if output != "" { output } else if update.at("status").text() == "failed" { "Failed" } else { "Done" }
+}
+
+priv fn add_once(mut all: Vec<str>, one: str) { if !all.contains(one) { all.push(one.clone()) } }
+
+/// What OpenCode's permission rules are asked when the agent wants to do something. Every one has to be allowed; the
+/// last is the action itself, and those before it are about reaching outside the project.
+pub fn permissions_of(call: Json, cwd: str) -> Json needs { Host } fails { Threw } {
+    let found = card(call)
+    let name = found.at("name").text()
+    let raw = call.at("rawInput")
+    let out: Vec<Json> = []
+    if name == "shell" {
+        // A rule that allows `git *` must not allow what is chained after it, so each part has to be allowed too.
+        let command = found.at("input").at("command").text()
+        let resources: Vec<str> = [command.clone()]
+        for part in swap(re(r"&&|\|\||[;|&\n`]|\$\("), command, "\n").split("\n") { if trim(part) != "" { add_once(mut resources, trim(part)) } }
+        if pick(raw, ["Cwd", "cwd"]) is .Some(folder) { let _ = place(folder, cwd, mut out)? }
+        out.push(ask_of("shell", resources, obj([("command", s(command))])))
+        return .List(move out)
+    }
+    let paths: Vec<str> = []
+    if pick(raw, ["Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory", "file_path", "path"]) is .Some(file) { paths.push(file.clone()) }
+    for each in call.at("locations").items() { if each.at("path") is .Str(file) { add_once(mut paths, file) } }
+    let kind = call.at("kind").text()
+    let action = if kind == "edit" || kind == "delete" || kind == "move" || name == "write" { "edit" } else if kind == "read" { "read" } else if kind == "search" { "grep" } else { name }
+    if paths.len() == 0 {
+        let about = obj([])
+        if call.has("title") { about = about.with("title", call.at("title")) }
+        return .List([ask_of(action, ["*"], about)])
+    }
+    let shown: Vec<str> = []
+    let whole = ""
+    for file in paths {
+        let (path, short) = place(file, cwd, mut out)?
+        if whole == "" { whole = path.clone() }
+        shown.push(short.clone())
+    }
+    out.push(ask_of(action, shown, obj([("filepath", s(whole))])))
+    .List(move out)
+}
+priv fn ask_of(action: str, resources: Vec<str>, metadata: Json) -> Json { obj([("action", s(action)), ("resources", strs(resources)), ("metadata", metadata.clone())]) }
+/// The whole path and how it is shown. One outside the project is asked about first.
+priv fn place(given: str, cwd: str, mut out: Vec<Json>) -> (str, str) needs { Host } fails { Threw } {
+    // The paths of this computer are JavaScript's to read: Windows has drives.
+    let found = host("path.place", [s(cwd), s(given)])?
+    let path = found.at("path").text()
+    let shown = found.at("shown").text()
+    if found.at("outside").is_true() { out.push(ask_of("external_directory", [shown.clone()], obj([("filepath", s(path))]))) }
+    (path, shown)
+}
+
+priv fn choices(schema: Json) -> Vec<Json> {
+    let all = either(schema.at("oneOf"), schema.at("anyOf")).items()
+    if schema.at("oneOf").is_null() && schema.at("anyOf").is_null() { all = [obj([("const", each.clone())]) for each in schema.at("enum").items()] }
+    let out: Vec<Json> = []
+    for each in all {
+        if !each.has("const") { continue }
+        let value = said(each.at("const"))
+        let option: Vec<(str, Json)> = [("value", s(value)), ("label", s(if each.at("title").is_null() { value } else { said(each.at("title")) }))]
+        if each.at("description").truthy() { option.push(("description", s(said(each.at("description"))))) }
+        out.push(obj(move option))
+    }
+    out
+}
+
+/// An ACP form question as an OpenCode form. `<field>_other` holds a typed answer to `<field>`, so the two are one question.
+pub fn form_of(params: Json) -> Json {
+    let properties = params.at("requestedSchema").at("properties")
+    let required = params.at("requestedSchema").at("required").texts()
+    let out: Vec<Json> = []
+    for (key, schema) in properties.entries() {
+        if key.ends_with("_other") && properties.has(key[0..key.len() - 6]) { continue }
+        let about = either(schema.at("title"), either(schema.at("description"), either(params.at("message"), s(key))))
+        let field: Vec<(str, Json)> = [("key", s(key)), ("title", s("Question")), ("description", s(said(about)))]
+        if required.contains(key) { field.push(("required", b(true))) }
+        let kind = schema.at("type").text()
+        let custom = properties.has("${key}_other")
+        if kind == "boolean" || kind == "number" || kind == "integer" { field.push(("type", s(kind))) }
+        else if kind == "array" {
+            field.push(("type", s("multiselect")))
+            field.push(("options", .List(choices(schema.at("items")))))
+            field.push(("custom", b(custom)))
+        } else {
+            field.push(("type", s("string")))
+            let options = choices(schema)
+            if options.len() > 0 {
+                field.push(("options", .List(move options)))
+                field.push(("custom", b(custom)))
+            }
+        }
+        out.push(obj(move field))
+    }
+    .List(move out)
+}
+
+/// The user's answers in the shape the agent asked for.
+pub fn answer_of(params: Json, answer: Json) -> Json {
+    let properties = params.at("requestedSchema").at("properties")
+    let content = obj([])
+    for (key, value) in answer.entries() {
+        if !properties.has(key) { continue }
+        let schema = properties.at(key)
+        let known = [each.at("value").text() for each in choices(if schema.at("type").text() == "array" { schema.at("items") } else { schema })]
+        let given: Vec<Json> = if value.is_list() { value.items() } else { [value.clone()] }
+        let typed: Vec<str> = []
+        let chosen: Vec<Json> = []
+        for each in given { if known.len() > 0 && !known.contains(said(each)) { typed.push(said(each)) } else { chosen.push(each.clone()) } }
+        if typed.len() > 0 && properties.has("${key}_other") { content = content.with("${key}_other", s(join(typed, ", "))) }
+        if value.is_list() { content = content.with(key, .List(move chosen)) }
+        else if typed.len() == 0 { content = content.with(key, value.clone()) }
+    }
+    content
+}
+
+/// Marks the calls an agent ran itself. OpenCode drops a part's metadata when another provider reads it, but keeps the id.
+priv fn ours(part: Json) -> bool { part.at("providerExecuted").is_true() && part.at("id").text().starts_with("op_") }
+
+/// OpenCode sends a chat's history to whichever model answers next, and other providers refuse tool calls that an agent
+/// ran itself. They read them as text instead. Null for a message that stays as it is.
+pub fn plain_part(part: Json) -> Json {
+    if !ours(part) { return .Null }
+    let text = if part.at("type").text() == "tool-call" { "[ran ${part.at("name").text()}: ${first(part.at("input").encode(), 1500)}]" } else {
+        let value = either(part.at("result").at("value"), part.at("result"))
+        "[result: ${first(said(value), 4000)}]"
+    }
+    obj([("type", s("text")), ("text", s(text))])
+}

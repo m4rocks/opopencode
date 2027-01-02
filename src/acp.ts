@@ -12,6 +12,7 @@ import { join } from "node:path";
 
 import { Agent, initialize } from "./acp-client.ts";
 import { answerOf, blocksOf, callID, card, formOf, permissionsOf, resultOf } from "./cards.ts";
+import { blood } from "./core.ts";
 import { type Offered, ownCall, SERVER, ToolServer, WAIT } from "./mcp.ts";
 import { object, text as field } from "./tools.ts";
 import { toolless } from "./toolless.ts";
@@ -91,15 +92,7 @@ const markOf = (entry: { text: string; part: Json }): string => {
 /** `answered`: the last message sent got its answer, so hearing nothing new means the user went back to an earlier point. */
 export interface Seen { count: number; hash: string; answered?: boolean }
 /** What OpenCode says a tool it ran gave back. */
-const outcomeOf = ({ output }: Json): { text: string; failed: boolean } => {
-  const { type, value, reason } = output ?? {};
-  const text = type === "content" ? value.map((part: Json) => (part.type === "text" ? part.text : `[${part.mediaType ?? part.type}, not shown here]`)).join("\n") : type === "execution-denied" ? reason ?? "It was not allowed" : typeof value === "string" ? value : JSON.stringify(value ?? null);
-  // OpenCode hands a provider like this one the failure of a tool as text.
-  if (type === "text" && text.startsWith('{"error":')) {
-    try { const { error, content } = JSON.parse(text); if (typeof error?.type === "string" && typeof error.message === "string" && Array.isArray(content)) return { text: error.message, failed: true }; } catch { /* The script's own output. */ }
-  }
-  return { text, failed: /^(error|execution-denied)/.test(String(type)) };
-};
+const outcomeOf = ({ output }: Json): { text: string; failed: boolean } => blood("agents.outcome", [output ?? null]);
 
 /** The conversation in order, one entry per part the user sent: OpenCode joins messages sent back to back into one. */
 const entriesOf = (prompt: Json[]): { role: "user" | "assistant"; text: string; part: Json }[] => prompt.flatMap((message): { role: "user" | "assistant"; text: string; part: Json }[] => {
@@ -112,30 +105,16 @@ const seenOf = (prompt: Json[]): Seen => {
   const texts = entriesOf(prompt).filter((entry) => entry.role === "user").map(markOf);
   return { count: texts.length, hash: fingerprint(texts) };
 };
-/** A long history loses its middle: it begins with what the chat is about, or with OpenCode's summary of all before it. */
-const told = (entries: string[], whole: boolean): string => {
-  const all = entries.join("\n\n");
-  if (whole || all.length <= 100_000) return all;
-  return `${entries[0]!.slice(0, 40_000)}\n\n[part of the conversation left out]\n\n${all.slice(-60_000)}`;
-};
-
 /**
  * What the agent hasn't been told yet. Null when OpenCode's history is no longer the one it knows (the user rewound the
  * chat, or OpenCode compacted it), which takes a new agent session. `whole`: a summary has to be of everything.
  */
 export function unseen(prompt: Json[], seen: Seen, whole = false): { before: string; parts: Json[] } | null {
   const entries = entriesOf(prompt);
-  const users = entries.flatMap((entry, index) => (entry.role === "user" ? [{ index, text: markOf(entry) }] : []));
-  if (users.length < seen.count || fingerprint(users.slice(0, seen.count).map((user) => user.text)) !== seen.hash) return null;
-  const from = users[seen.count]?.index;
-  if (from === undefined) return { before: "", parts: [] };
-  const rest = entries.slice(seen.count === 0 ? 0 : from);
-  // What follows the last answer is the request. An answer among the news came from another model, so it is told as history.
-  const answered = rest.findLastIndex((entry) => entry.role === "assistant" && entry.text !== "");
-  return {
-    before: told(rest.slice(0, answered + 1).filter((entry) => entry.text !== "").map((entry) => `${entry.role}: ${entry.text}`), whole),
-    parts: rest.slice(answered + 1).filter((entry) => entry.role === "user").map((entry) => entry.part),
-  };
+  const users = entries.filter((entry) => entry.role === "user").map(markOf);
+  if (users.length < seen.count || fingerprint(users.slice(0, seen.count)) !== seen.hash) return null;
+  const { before, parts } = blood("agents.news", [entries.map(({ role, text }) => ({ role, text })), seen.count, whole]);
+  return { before, parts: parts.map((at: number) => entries[at]!.part) };
 }
 
 /** Why a step ended whose calls OpenCode runs now. */

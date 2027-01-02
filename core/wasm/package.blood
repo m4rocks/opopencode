@@ -1,0 +1,13 @@
+/// The WebAssembly file around it. The linker's flag for what JavaScript brings is unknown to the linkers of tests.
+Package {
+    name: "op.wasm"
+    src: "."
+    entry: "op.wasm.root"
+    deps: [Dep { name: "op", source: .Path { path: "../logic" } }]
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["op_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

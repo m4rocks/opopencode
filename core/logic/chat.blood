@@ -1,0 +1,212 @@
+/// What the plugin reads out of a chat: its name, whether work was checked, and where it is compacted.
+namespace op
+
+/// A session of an agent with a harness of its own is named after its first message, so that naming it uses no model.
+pub fn title_of(said: str) -> str {
+    let plain = squeeze(said)
+    first(plain, 60)
+}
+/// Runs of space as one, and none at the ends.
+pub fn squeeze(said: str) -> str {
+    let out = ""
+    let gap = false
+    for c in said.chars() {
+        if is_space(c) { gap = true } else {
+            if gap && out != "" { out.push(" ") }
+            gap = false
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn inner(found: Json) -> Json { if found.at("data").is_null() { found.clone() } else { found.at("data") } }
+
+priv fn unnamed(id: str) -> bool needs { Host } fails { Threw } {
+    let found = inner(host("session.get", [obj([("sessionID", s(id))])])?)
+    hit("^New session - \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d\\.\\d{3}Z$", found.at("title").text())
+}
+/// Names a session whose app gave it the placeholder as its title. OpenCode takes that for a name somebody chose unless its
+/// time is exactly when the server made the session, which an app that makes sessions ahead of the server can't know.
+pub fn name_session(id: str) needs { Host } fails { Threw } {
+    if !unnamed(id)? { return }
+    for each in inner(host("session.context", [obj([("sessionID", s(id))])])?).items() {
+        if each.at("type").text() != "user" { continue }
+        let title = title_of(each.at("text").text())
+        // The user may have named it meanwhile.
+        if title != "" && unnamed(id)? { let _ = host("session.update", [obj([("sessionID", s(id)), ("title", s(title))])])? }
+        return
+    }
+}
+
+const MARK: str = "opopencode_check"
+const ASK: str = "You changed code and ran no check since. Before you finish, run the checks this project has for what you changed (its tests, types or lint), as few as cover it, and fix what your change broke. If it has none, read your diff once instead. Then give the user your whole answer again, with what you checked: they see this as one turn, and this note isn't from them."
+
+/// What may stand before the program itself.
+const BEFORE: str = r#"^(?:["'(]|\w+=\S*\s|(?:npx|bunx|uvx|env|time|sudo|(?:npm|pnpm|yarn|bun) (?:exec|dlx|x)|(?:uv|poetry|pdm|hatch) run|bundle exec|python[\d.]* -m|(?:ba|z)?sh)\s+(?:-\S+\s+)*)\s*"#
+const CHECKER: str = r"^(?:tsc|vue-tsc|vitest|jest|mocha|ava|playwright|pytest|unittest|mypy|pyright|ruff|flake8|pylint|tox|nox|eslint|oxlint|biome|rspec|rubocop|phpunit|phpstan|ctest|shellcheck|golangci-lint|swiftlint)(?:\s|$)"
+const RUNNER: str = r#"^(?:npm|pnpm|yarn|bun|node|deno|cargo|go|make|just|task|turbo|nx|rake|rails|mix|swift|zig|dotnet|composer|bazel|xcodebuild|(?:\S*\/)?(?:gradlew?|mvnw?))\s(?:.*[\s:-])?(?:tests?|check|checks|lint|type-?check|types|tsc|build|vet|clippy|verify)(?=[\s:'")-]|$)"#
+const SCRIPT: str = r"^\S*\/(?:[\w.-]*[_.-])?(?:tests?|check|lint|verify)(?:\.\w+)?(?:\s|$)"
+
+/// Whether a command runs a check, and not one that only names it, as in `cat test/a.ts`.
+pub fn checks(command: str) -> bool {
+    let before = re(BEFORE)
+    for part in command.replace("&&", "\n").replace("|", "\n").replace(";", "\n").split("\n") {
+        let rest = trim(part)
+        while before.find(std.bytes.of_str(rest)) is .Some(span) {
+            if span.hi == 0 { break }
+            rest = rest[span.hi..].clone()
+        }
+        if hit(CHECKER, rest) || hit(RUNNER, rest) || hit(SCRIPT, rest) { return true }
+    }
+    false
+}
+
+priv fn starts(message: Json) -> bool {
+    let kind = message.at("type").text()
+    kind == "user" || (kind == "idle" && message.has("outcome") && message.at("outcome").text() != "succeeded")
+}
+/// Nothing runs on these.
+priv fn prose(file: str) -> bool { hit(r"(?i)\.(md|rst|adoc)$", file) }
+priv fn code(files: Vec<str>) -> bool {
+    for each in files { if !prose(each) { return true } }
+    false
+}
+
+/// Whether the turn that is about to end changed code and didn't check it. Read from the chat, so it holds for every provider.
+pub fn unchecked(messages: Json) -> bool {
+    let all = messages.items()
+    // What was stopped or failed is over: a late result that wakes the chat doesn't bring it back.
+    let start = all.len()
+    for i in 0..all.len() { if starts(all[i]) { start = i } }
+    if start == all.len() { return false }
+    for i in start + 1..all.len() { if all[i].at("metadata").at(MARK).truthy() { return false } }
+    let changed = false
+    for i in start + 1..all.len() {
+        if all[i].at("type").text() != "assistant" { continue }
+        let checked = false
+        for part in all[i].at("content").items() {
+            if part.at("type").text() != "tool" || part.at("state").at("status").text() != "completed" { continue }
+            let input = part.at("state").at("input")
+            let name = part.at("name").text()
+            // How Antigravity's and Vibe's own edits are called when OpenCode has no card for them.
+            if hit("(?i)^agent_(?!mcp_).*(edit|write|replace|create|delete|move)", name) { changed = true }
+            else if name == "edit" || name == "write" { changed = changed || !prose(input.at("path").text()) }
+            else if name == "patch" { changed = changed || code(patched(input.at("patchText").text())) }
+            else if name == "run_check" || name.ends_with("_run_check") || (name == "shell" && checks(input.at("command").text())) {
+                changed = false
+                checked = true
+            }
+        }
+        // Files that a command changed. A check may write some itself.
+        if !checked && code(all[i].at("snapshot").at("files").texts()) { changed = true }
+    }
+    changed
+}
+priv fn patched(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in source.split("\n") {
+        if !hit(r"^\*\*\* (?:\w+ File|Move to): .", line) { continue }
+        let cut = line.find(": ") ?? 0
+        out.push(trim(line[cut + 2..]))
+    }
+    out
+}
+
+/// The chat since the last prompt, oldest first. The context OpenCode gives starts at the last compaction, which may be later.
+priv fn since_prompt(id: str) -> Json needs { Host } fails { Threw } {
+    let newest: Vec<Json> = []
+    let query = "order=desc"
+    for _page in 0..20u64 {
+        let found = host("own", [s("GET"), s("/api/session/${escape(id)}/message?limit=100&$query")])?
+        let done = false
+        for each in found.at("data").items() {
+            if starts(each) { done = true }
+            newest.push(each.clone())
+        }
+        let next = found.at("cursor").at("next").text()
+        if done || next == "" { break }
+        query = "cursor=${escape(next)}"
+    }
+    newest.reverse()
+    .List(move newest)
+}
+
+/// For OpenCode's hook that runs just before a session goes idle. What it adds runs in the same turn.
+pub fn check_before_done(event: Json) needs { Host } fails { Threw } {
+    let id = event.at("sessionID").text()
+    if !host("on", [])?.is_true() { return }
+    // Work that still runs wakes the session again when it is done.
+    for job in event.at("background").items() { if job.at("sessionID").text() == id { return } }
+    let session = inner(host("session.get", [obj([("sessionID", s(id))])])?)
+    // A subagent reports to an agent that is asked itself, and Plan changes nothing.
+    if session.at("parentID").truthy() || session.at("agent").text() == "plan" { return }
+    if unchecked(since_prompt(id)?) {
+        let _ = host("session.synthetic", [obj([("sessionID", s(id)), ("text", s(ASK)), ("description", s("Asked the agent to check its work")), ("metadata", obj([(MARK, b(true))]))])])?
+    }
+}
+
+const ROOM: f64 = 16000.0
+/// Where OpenCode compacts a window, with the `compaction.buffer` of its config.
+priv fn start_of(window: f64, buffer: Json) -> f64 {
+    if buffer is .Str(x) {
+        let share = lead(x)
+        if share >= 0.0 && share < 100.0 { return window - round(window * share / 100.0) }
+    }
+    if buffer is .Num(x) { if x >= 0.0 && x < window { return window - x } }
+    let usual = std.f64.floor(window * 0.15)
+    let least = if window >= 2.0 * ROOM { ROOM } else { 0.0 }
+    window - if usual > least { usual } else { least }
+}
+/// The number a text begins with, or -1.
+priv fn lead(v: str) -> f64 {
+    let found = re(r"^\s*\+?(\d+\.?\d*|\.\d+)").find(std.bytes.of_str(v))
+    if found is .Some(span) { std.num.parse_f64(trim(v[0..span.hi])) ?? -1.0 } else { -1.0 }
+}
+
+/// The input limit that makes OpenCode compact at `tokens`, or null when the model gets there earlier by itself.
+pub fn input_for(tokens: f64, limit: Json, buffer: Json) -> Json {
+    let context = limit.at("context").num() ?? 0.0
+    let input = limit.at("input").num() ?? 0.0
+    let window = if context > 0.0 && input > 0.0 { if context < input { context } else { input } } else if input > 0.0 { input } else { context }
+    if window > 0.0 && start_of(window, buffer) <= tokens { return .Null }
+    let low = tokens
+    let high = if window > 0.0 && window < tokens * 100.0 { window } else { tokens * 100.0 }
+    while high - low > 1.0 {
+        let middle = std.f64.floor((low + high) / 2.0)
+        if start_of(middle, buffer) < tokens { low = middle } else { high = middle }
+    }
+    .Num(high)
+}
+
+const MAX: u64 = 12000
+/// A failing check's output cut to the lines around what went wrong, and its end.
+pub fn distill(raw: str) -> str {
+    let plain = strip(raw).replace("\r\n", "\n")
+    let lines = plain.split("\n")
+    if lines.len() <= 60 { return last(trim(plain), MAX) }
+    let bad = re(r"(?i)\b(error|fail(ed|ure)?|fatal|panic|exception|assert\w*|expected|received|cannot|undefined reference)\b|✗|✘|×|❯|^\s*at .+:\d+|:\d+:\d+")
+    let keep: Vec<bool> = Vec.filled(lines.len(), false)
+    for i in 0..lines.len() {
+        if i + 15 >= lines.len() { keep[i] = true }
+        if bad.is_match(std.bytes.of_str(lines[i])) {
+            let from = if i < 2 { 0 } else { i - 2 }
+            for near in from..i + 4 { if near < keep.len() { keep[near] = true } }
+        }
+    }
+    let shown: Vec<str> = []
+    let skipped: u64 = 0
+    for i in 0..lines.len() {
+        if !keep[i] {
+            skipped += 1
+            continue
+        }
+        if skipped > 0 { shown.push("… $skipped lines left out …") }
+        skipped = 0
+        shown.push(lines[i].clone())
+    }
+    let out = trim(join(shown, "\n"))
+    if units(out) <= MAX { out } else { "${first(out, MAX / 2)}\n… cut …\n${last(out, MAX / 2)}" }
+}
+/// Without a terminal's colors.
+priv fn strip(raw: str) -> str { swap(re(r"\x1b\[[0-9;?]*[ -/]*[@-~]"), raw, "") }

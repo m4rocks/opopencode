@@ -1,0 +1,133 @@
+/// JSON as JavaScript has it: any shape, and every number a double. Reading and escaping are Blood's own.
+namespace op
+
+pub enum Json {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    List(Vec<Json>)
+    Obj(Vec<(str, Json)>)
+}
+
+priv fn from_value(v: std.json.Value) -> Json {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { value } => .Num(std.num.parse_f64(value.text) ?? 0.0),
+        .Str { value } => .Str(value.clone()),
+        .List { items } => .List([from_value(items[i]) for i in 0..items.len()]),
+        .Object { keys, values } => .Obj([(keys[i].clone(), from_value(values[i])) for i in 0..keys.len()]),
+    }
+}
+
+/// What a text says as JSON, or nothing when it isn't any.
+pub fn Json.read(source: str) -> Option<Json> {
+    let found = try std.json.Value.parse(source)
+    match found { .Ok(v) => .Some(from_value(v)), .Err(_) => .None }
+}
+pub fn parse(source: str) -> Json { Json.read(source) ?? .Null }
+
+priv fn write(v: Json, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(x) => out.push(if x { "true" } else { "false" }),
+        .Num(x) => write_num(x, mut out),
+        .Str(x) => out.push(std.json.encode(x)),
+        .List(all) => {
+            out.push("[")
+            for i in 0..all.len() {
+                if i > 0 { out.push(",") }
+                write(all[i], mut out)
+            }
+            out.push("]")
+        }
+        .Obj(all) => {
+            out.push("{")
+            for i in 0..all.len() {
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(all[i].0))
+                out.push(":")
+                write(all[i].1, mut out)
+            }
+            out.push("}")
+        }
+    }
+}
+/// A whole number has no point, as in JavaScript: some of these become text that people read.
+priv fn write_num(x: f64, mut out: str) {
+    if !std.f64.is_finite(x) { out.push("null") }
+    else if x == x.to_i64().to_f64() && x < 9007199254740992.0 && x > -9007199254740992.0 { out.push_i64(x.to_i64()) }
+    else { out.push_f64_shortest(x) }
+}
+pub fn Json.encode(v: Json) -> str {
+    let out = ""
+    write(v, mut out)
+    out
+}
+
+pub fn s(v: str) -> Json { .Str(v.clone()) }
+pub fn b(v: bool) -> Json { .Bool(v) }
+pub fn n(v: f64) -> Json { .Num(v) }
+pub fn strs(all: Vec<str>) -> Json { .List([s(each) for each in all]) }
+pub fn obj(move all: Vec<(str, Json)>) -> Json { .Obj(move all) }
+
+/// The value under a key, or null. Null has no keys, so a chain of these never fails.
+pub fn Json.at(v: Json, key: str) -> Json {
+    if v is .Obj(all) {
+        // Of a key given twice, JavaScript keeps the last.
+        for i in 0..all.len() { if all[all.len() - 1 - i].0 == key { return all[all.len() - 1 - i].1.clone() } }
+    }
+    .Null
+}
+pub fn Json.nth(v: Json, i: u64) -> Json {
+    if v is .List(all) { if i < all.len() { return all[i].clone() } }
+    .Null
+}
+pub fn Json.has(v: Json, key: str) -> bool {
+    if v is .Obj(all) { for each in all { if each.0 == key { return true } } }
+    false
+}
+pub fn Json.len(v: Json) -> u64 {
+    match v { .List(all) => all.len(), .Obj(all) => all.len(), _ => 0 }
+}
+/// The text, or none at all for anything else.
+pub fn Json.text(v: Json) -> str { if v is .Str(x) { x.clone() } else { "" } }
+pub fn Json.str(v: Json) -> Option<str> { if v is .Str(x) { .Some(x.clone()) } else { .None } }
+pub fn Json.num(v: Json) -> Option<f64> { if v is .Num(x) { .Some(x) } else { .None } }
+pub fn Json.is_true(v: Json) -> bool { if v is .Bool(x) { x } else { false } }
+pub fn Json.is_false(v: Json) -> bool { if v is .Bool(x) { !x } else { false } }
+pub fn Json.is_bool(v: Json) -> bool { v is .Bool(_) }
+pub fn Json.is_null(v: Json) -> bool { v is .Null }
+pub fn Json.is_str(v: Json) -> bool { v is .Str(_) }
+pub fn Json.is_list(v: Json) -> bool { v is .List(_) }
+pub fn Json.is_obj(v: Json) -> bool { v is .Obj(_) }
+pub fn Json.items(v: Json) -> Vec<Json> { if v is .List(all) { all.clone() } else { [] } }
+pub fn Json.texts(v: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List(all) { for each in all { if each is .Str(x) { out.push(x.clone()) } } }
+    out
+}
+pub fn Json.entries(v: Json) -> Vec<(str, Json)> { if v is .Obj(all) { all.clone() } else { [] } }
+
+/// The one in a list, where none at all differs from null.
+pub fn sole(v: Json) -> Option<Json> { if v.len() == 0 { .None } else { .Some(v.nth(0)) } }
+
+/// What JavaScript takes for true.
+pub fn Json.truthy(v: Json) -> bool {
+    match v { .Null => false, .Bool(x) => x, .Num(x) => x != 0.0, .Str(x) => x != "", _ => true }
+}
+
+/// The same object with this key set, where it stood or last.
+pub fn Json.with(v: Json, key: str, move value: Json) -> Json {
+    let all = v.entries()
+    for i in 0..all.len() {
+        if all[i].0 == key {
+            all[i] = (key.clone(), move value)
+            return .Obj(move all)
+        }
+    }
+    all.push((key.clone(), move value))
+    .Obj(move all)
+}
+pub fn Json.without(v: Json, key: str) -> Json { .Obj([each.clone() for each in v.entries() if each.0 != key]) }

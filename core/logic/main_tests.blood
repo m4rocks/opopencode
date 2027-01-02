@@ -1,0 +1,197 @@
+/// Every test asks by name and in JSON, as `src/core.ts` does, with a JavaScript half that is made up.
+namespace op
+
+/// What JavaScript would say to each thing it is asked: a list, whose last entry answers for good. It writes down what it was asked.
+priv layer Host.Fake(answers: Json): Host {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn ask(request: str) -> str {
+        let asked = parse(request)
+        log.with_mutex { mut all => answered(answers, asked, mut all) }
+    }
+}
+priv fn answered(answers: Json, asked: Json, mut log: Vec<str>) -> str {
+    let op = asked.at("op").text()
+    if op == "asked" { return join(log, "\n") }
+    if op != "all" { return faked(answers, asked, mut log).encode() }
+    let out: Vec<Json> = []
+    for each in asked.at("args").nth(0).items() { out.push(faked(answers, each, mut log)) }
+    obj([("value", .List(move out))]).encode()
+}
+priv fn faked(answers: Json, asked: Json, mut log: Vec<str>) -> Json {
+    let op = asked.at("op").text()
+    let before: u64 = 0
+    for line in log { if line.starts_with("$op ") { before += 1 } }
+    log.push("$op ${asked.at("args").encode()}")
+    let all = answers.at(op).items()
+    if all.len() == 0 { return obj([("error", s("Nothing here does $op")), ("code", s(""))]) }
+    let one = all[if before < all.len() { before } else { all.len() - 1 }].clone()
+    if one.at("throws").is_str() { obj([("error", one.at("throws")), ("code", one.at("code"))]) } else { obj([("value", one)]) }
+}
+
+priv fn played(name: str, args: str, answers: str) -> str {
+    provide { Host.Fake(parse(answers)) } {
+        let found = try dispatch(name, parse(args))
+        match found { .Ok(value) => value.encode(), .Err(e) => "fails: ${e.message}" }
+    }
+}
+/// What it asked JavaScript for, in order, a line each.
+priv fn asks(name: str, args: str, answers: str) -> str {
+    provide { Host.Fake(parse(answers)) } {
+        let _ = try dispatch(name, parse(args))
+        Host.ask("{\"op\":\"asked\"}")
+    }
+}
+/// For what needs nothing from JavaScript.
+priv fn says(name: str, args: str) -> str { played(name, args, "{}") }
+
+
+test "a name that isn't known is an error" { assert says("no.such", "[]").starts_with("fails: Blood has") }
+
+test "JSON comes back as it went, and broken JSON is nothing" {
+    for each in [r#"{"a":[1,-2.5,true,null,"ö😀\n\"\\"]}"#, r#"{"b":{"a":1},"a":[]}"#] { assert parse(each).encode() == each }
+    assert parse("{").is_null()
+    // The last of two equal keys counts, as in JavaScript.
+    assert parse(r#"{"a":1,"a":2}"#).at("a").encode() == "2"
+}
+
+test "texts are measured and cut as JavaScript does" {
+    assert units("a😀ö") == 4
+    assert first("a😀ö", 3) == "a😀"
+    assert last("a😀ö", 1) == "ö"
+    assert escape("a b/ö&'") == "a%20b%2F%C3%B6%26'"
+    assert until("a#b#c", "#") == "a"
+}
+
+test "patterns read as they do in JavaScript" {
+    assert hit(r"\bkey\b", "ékeyé") && !hit(r"^\w$", "é") && !hit(r"^\d$", "٣")
+    assert !hit("^a$", "a\n") && !hit("^a.b$", "a\rb") && hit(r"^\s$", "\u{feff}") && hit(r"^[\s.$]+$", ".$ \u{a0}")
+    assert trim("\u{feff}\u{a0} a😀 b \u{2003}\n") == "a😀 b" && trim(" \n") == "" && trim("") == ""
+}
+
+test "a search that the engine gives up on counts as danger, and not as allowed" {
+    let long = std.text.repeat("a", 60)
+    let endless = r"^(?:a|a)*b(?<=ab)"
+    assert danger(re(endless), long) && !hit(endless, long)
+}
+
+test "a session is named after its first message, and a name somebody chose stays" {
+    let fresh = r#"{"title":"New session - 2027-01-02T13:43:54.457Z"}"#
+    let context = r#"[{"type":"synthetic","text":"a notice"},{"type":"user","text":"add this please\n\nto the skills. push straight to main and wrap up."},{"type":"user","text":"and this"}]"#
+    assert asks("chat.name", r#"["x"]"#, r#"{"session.get":[<F>],"session.context":[<C>],"session.update":[null]}"#.replace("<F>", fresh).replace("<C>", context)).contains(r#"session.update [{"sessionID":"x","title":"add this please to the skills. push straight to main and wra"}]"#)
+    for title in ["Mine", "New session - about titles"] { assert !asks("chat.name", r#"["x"]"#, r#"{"session.get":[{"title":"<T>"}],"session.context":[<C>],"session.update":[null]}"#.replace("<T>", title).replace("<C>", context)).contains("session.update") }
+    // Named by the user meanwhile.
+    assert !asks("chat.name", r#"["x"]"#, r#"{"session.get":[<F>,{"title":"Mine"}],"session.context":[<C>],"session.update":[null]}"#.replace("<F>", fresh).replace("<C>", context)).contains("session.update")
+}
+
+test "a command counts as a check when it runs one, not when it names one" {
+    for command in ["npm test", "cd web && npm run check | tail -3", "CI=1 npx --yes tsc --noEmit", "python3 -m unittest", "uv run pytest -q", "cargo clippy", "go vet ./...", "./gradlew :app:test", "node --test test/a.test.ts", "bash scripts/test.sh", "make lint", "bash -c 'npm test'"] { assert checks(command) }
+    for command in ["cat test/check.test.ts", "git add test/check.test.ts", "echo 'npm test'", "npm install eslint", "grep -rn test src", "git commit -m 'npm test passes'", "ls ./test", "node index.js"] { assert !checks(command) }
+}
+
+test "an agent is asked once to check what it changed" {
+    let edit = r#"{"type":"assistant","content":[{"type":"tool","name":"edit","state":{"status":"completed","input":{"path":"a.ts"}}}]}"#
+    let run = r#"{"type":"assistant","content":[{"type":"tool","name":"shell","state":{"status":"completed","input":{"command":"npm test"}}}]}"#
+    assert says("chat.unchecked", r#"[[{"type":"user"},<E>]]"#.replace("<E>", edit)) == "true"
+    assert says("chat.unchecked", r#"[[{"type":"user"},<R>,<E>]]"#.replace("<E>", edit).replace("<R>", run)) == "true"
+    assert says("chat.unchecked", r#"[[{"type":"user"},<E>,<R>]]"#.replace("<E>", edit).replace("<R>", run)) == "false"
+    assert says("chat.unchecked", r#"[[{"type":"user"},<E>,{"type":"user"}]]"#.replace("<E>", edit)) == "false"
+}
+
+test "long output keeps its errors" {
+    let lines: Vec<str> = []
+    for i in 0..400 { lines.push(if i == 200 { "Error: boom" } else { "ok" }) }
+    let out = distill(join(lines, "\n"))
+    assert out.contains("Error: boom")
+    assert out.split("\n").len() < 40
+}
+
+test "pace and resets" {
+    assert says("limits.aheadOf", "[75,9000000,300,0]") == "25"
+    let plan = r#"{"id":"c","name":"C","windows":[{"label":"w","used":100,"resetsAt":5},{"label":"x","used":20,"resetsAt":99}]}"#
+    assert says("limits.resetOf", r#"[<P>,0,""]"#.replace("<P>", plan)) == "5"
+    let groups = r#"{"id":"antigravity","name":"Antigravity","windows":[{"label":"Gemini Models, 5 hours","used":100,"resetsAt":99},{"label":"Claude and GPT models, 5 hours","used":100,"resetsAt":22}]}"#
+    assert says("limits.resetOf", r#"[<P>,0,"claude-sonnet-5"]"#.replace("<P>", groups)) == "22"
+    assert says("limits.resetOf", r#"[<P>,0,"gemini-3-pro"]"#.replace("<P>", groups)) == "99"
+    assert is_limit_error("Claude Code subscription limit reached (seven day). Resets at 3:00.")
+    assert !is_limit_error("The file has reached its end")
+}
+
+test "a limit is told to the decimal it came with" {
+    assert says("limits.inWords", r#"[{"label":"Week","used":99.9,"resetsAt":null,"ahead":12.5},0]"#) == r#""Week: 99.9% used, 12.5 points ahead of pace""#
+}
+
+test "a header's line that starts with an emoji isn't taken for an indented one" {
+    assert frontmatter("---\ndescription: >\n  é\n😀=\nname: x\n---\n").encode() == r#"["x","é"]"#
+}
+
+test "Claude's readings use the fraction and the refused window" {
+    assert says("limits.claudeReadings", r#"[{"status":"rejected","rateLimitType":"seven_day_sonnet","resetsAt":1792833000}]"#) == r#"[{"id":"seven_day_sonnet","used":100,"resetsAt":1792833000000}]"#
+    assert says("limits.claudeReadings", r#"[{"status":"allowed","rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.35,"resetsAt":1792833000}}}]"#) == r#"[{"id":"five_hour","used":35,"resetsAt":1792833000000}]"#
+    assert says("limits.claudeReadings", r#"[{"status":"allowed","resetsAt":1792833000,"rateLimitType":"five_hour"}]"#) == "[]"
+}
+
+test "what counts as a secret" {
+    for each in [r#"{"apiKey":"a"}"#, r#"{"api_key":"a"}"#, r#"{"access-token":"a"}"#, r#"{"password":5}"#, r#"{"url":"https://u:p@h"}"#, r#"{"a":"sk-abc1abc1abc1abc1abc1abc1"}"#, r#"{"args":["--token","x"]}"#, r#"{"args":["-e","A=b"]}"#, r#"{"a":"0123456789abcdef0123456789abcdef"}"#, r#"{"Authorization":"Bearer x"}"#] {
+        let shared = share_out("x", parse(each))
+        assert shared.encode() != share_out("x", parse("{}")).encode() && !shared.encode().contains("sk-abc1abc1abc1abc1abc1abc1\"}}")
+    }
+    assert leaks("password = \"Ab3dEf9hKl2\"")
+    assert !leaks("Explain the token: what it is")
+}
+
+test "comments and layout outside a changed setting stay" {
+    let text = "{\r\n\t// my model\r\n\t\"model\": \"a/b\", // inline\r\n\t\"list\": [1, 2,], // end\r\n}\r\n"
+    assert edit_jsonc(text, "model", .Some(s("c/d")))? == text.replace("a/b", "c/d")
+    for before in ["{}", r#"{"a":1}"#, r#"{"a":1,}"#, "{ \"a\": 1 // note\n}", "\u{FEFF}{\n  \"a\": {\"b\": \"}\"}\n}\n"] {
+        assert parse_jsonc(edit_jsonc(before, "z", .Some(n(1.0)))?)?.at("z").encode() == "1"
+        assert !parse_jsonc(edit_jsonc(before, "a", .None)?)?.has("a")
+    }
+    assert (try parse_jsonc("[1]")) is .Err(_)
+}
+
+test "a name that could leave its folder is refused" {
+    for bad in ["", ".", "..", "a/b", "a\\b", "../a", "a\u{0}b"] { assert !safe_name(bad) }
+    for bad in ["", "/a", "../a", "a/../b", "a//b"] { assert !safe_path(bad) }
+    assert safe_name("a-b.md") && safe_path("a/b.md")
+}
+
+test "a newer version is told from an older one and a dev build" {
+    assert newer_version("2.7.0", "2.7.1") && newer_version("2.7.9", "2.7.10")
+    assert !newer_version("2.7.1", "2.7.0") && !newer_version("2.7.0", "2.7.0") && !newer_version("local", "2.7.1")
+}
+
+test "an updater that fails restarts nothing, and the outcome is written before a restart" {
+    let failed = asks("updates.upgrade", r#"["2.7.0"]"#, r#"{"upgrade":[{"code":1,"output":"no space"}],"last":[null],"restarting":[null],"restart":[null]}"#)
+    assert failed.contains(r#""ok":false"#) && !failed.contains("\nrestart ")
+    let went = asks("updates.upgrade", r#"["2.7.0"]"#, r#"{"upgrade":[{"code":0,"output":"done"}],"last":[null],"restarting":[null],"restart":[null]}"#)
+    assert (went.find("\nlast ") ?? 0) < (went.find("\nrestart ") ?? 0)
+}
+
+test "only the plugin's own tools are taken for its own" {
+    assert says("agents.ownCall", r#"[{"title":"x","rawInput":{"code":"1"},"_meta":{"tool_name":"opopencode_execute"}}]"#) == r#"{"name":"execute","input":{"code":"1"}}"#
+    assert says("agents.ownCall", r#"[{"name":"call_mcp_tool","rawInput":{"ServerName":"opopencode","ToolName":"usage_limits","Arguments":{}}}]"#) == r#"{"name":"usage_limits","input":{}}"#
+    for other in [r#"{"title":"opopencode_execute","_meta":{"tool_name":"bash"}}"#, r#"{"name":"call_mcp_tool","rawInput":{"ServerName":"other","ToolName":"usage_limits"}}"#, r#"{"name":"mcp_other_opopencode_run_check"}"#, r#"{"title":"mcp_opopencode_usage_limits"}"#] { assert own_call(parse(other)).is_null() }
+}
+
+test "input is checked as deep as the schema goes" {
+    let schema = parse(r#"{"type":"object","properties":{"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"}},"required":["label"]}},"count":{"type":"integer"}},"required":["options"],"additionalProperties":false}"#)
+    assert problem_with(schema, parse(r#"{"options":[{"label":"a"}],"count":2}"#), "input").is_null()
+    for bad in ["{}", r#"{"options":"a"}"#, r#"{"options":[{}]}"#, r#"{"options":[],"count":1.5}"#, r#"{"options":[],"extra":1}"#, r#"{"options":null}"#, "[]", "null"] { assert !problem_with(schema, parse(bad), "input").is_null() }
+}
+
+test "a risky command is told from one that only looks like it" {
+    let risky: Vec<(str, str)> = [("rm -rf x", "Deletes files"), ("find . -name a -delete", "Deletes files"), ("git push --force", "Overwrites"), ("git push origin +main", "Overwrites"), ("git push origin :x", "Deletes a branch or tag"), ("git reset HEAD~1 --hard", "Throws away"), ("git checkout .", "Throws away"), ("git -C . branch -D x", "Deletes a branch, also")]
+    for (command, why) in risky { assert risk_of(command).text().starts_with(why) }
+    for command in ["rm x", "docker run --rm -it -f x", "git push origin feature-f", "git push --follow-tags", "git checkout ./a", "git checkout .github", "git branch -d x", "git status"] { assert risk_of(command).is_null() }
+}
+
+test "the agent is told only what it hasn't heard" {
+    let talk = r#"[{"role":"user","text":"one"},{"role":"assistant","text":"1"},{"role":"user","text":"two"}]"#
+    assert says("agents.news", "[$talk,1,false]") == r#"{"before":"","parts":[2]}"#
+    assert says("agents.news", "[$talk,0,false]") == r#"{"before":"user: one\n\nassistant: 1","parts":[2]}"#
+}
+
+test "an error that an edit moved isn't a new one" {
+    let found = r#"[{"message":"old","range":{"start":{"line":4,"character":0}}},{"message":"new\n  one","range":{"start":{"line":1,"character":2}}}]"#
+    assert says("lsp.new", r#"["a.ts",<F>,["old"]]"#.replace("<F>", found)) == r#"["- a.ts:2:3 new one"]"#
+}

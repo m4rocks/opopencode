@@ -7,8 +7,9 @@ import { checkBeforeDone } from "./check.ts";
 import { lastOf, limitModels, relimit } from "./compact.ts";
 import { Computers } from "./computers.ts";
 import * as remote from "./computers.ts";
+import { blood } from "./core.ts";
 import * as github from "./github.ts";
-import { claudeEnv, claudeRateLimitOf, clock, inWords, isLimitError, knownLimits, limits as limitsFor, limitsOf, readGo, READERS, rememberClaude, resetOf, restoreClaude, windowsOf } from "./limits.ts";
+import { claudeEnv, claudeRateLimitOf, clock, isLimitError, limitWarning, knownLimits, limits as limitsFor, limitsOf, readGo, READERS, rememberClaude, resetOf, restoreClaude, windowsOf } from "./limits.ts";
 import { languageTools, stopLsp } from "./lsp-tools.ts";
 import { ownScheme, publishScheme, syncScheme } from "./appearance.ts";
 import { OpenSessions, servesWindows } from "./open.ts";
@@ -28,6 +29,8 @@ import { nameSession, titleOf } from "./title.ts";
 import { addTodo } from "./todo.ts";
 import { addTools, announcers, asked, baseTools, waiting } from "./tools.ts";
 
+export { limitWarning };
+
 type Json = any;
 
 const GUIDANCE = `Never add co-author trailers, "generated with" footers or other agent credits to commits or pull requests.`;
@@ -35,32 +38,11 @@ const GUIDANCE = `Never add co-author trailers, "generated with" footers or othe
 /** OpenCode's own words, unless its config has others. */
 const KEEP_ALIVE = "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK";
 
-/** `git`, with options of its own before the command: `git -C folder push`. */
-const GIT = String.raw`\bgit\s+(?:-[Cc]\s+\S+\s+|-(?![Cc]\s)\S+\s+)*`;
-/** The rest of one command, up to an argument. */
-const WITH = String.raw`\b[^|;&\n]*\s`;
-const RISKY: [RegExp, string][] = [
-  [/(?<![\w-])rm\s(?:[^|;&\n]*\s)?-(?:\w*[rf]\w*|-recursive|-force)(?![\w-])|\bfind\b[^|;&\n]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|Remove-Item\b.*-Recurse|\brd\s+\/s|\brmdir\s+\/s/i, "Deletes files or folders for good."],
-  [new RegExp(String.raw`${GIT}push${WITH}(?:--force|--mirror\b|-\w*f\w*(?![\w-])|\+\S)`, "i"), "Overwrites history on the remote."],
-  [new RegExp(String.raw`${GIT}push${WITH}(?:--delete\b|-d\b|:\S)`, "i"), "Deletes a branch or tag on the remote."],
-  [new RegExp(String.raw`${GIT}(?:reset${WITH}--hard|clean${WITH}-(?:\w*f|-force)|checkout${WITH}(?:--\s|\.(?!\S))|(?:checkout|switch)${WITH}(?:-f\b|--force\b|--discard-changes\b)|restore\s|stash\s+(?:drop|clear)\b)`, "i"), "Throws away uncommitted changes."],
-  // Not `-d`, which git refuses for work that is nowhere else.
-  [new RegExp(String.raw`${GIT}branch${WITH}-(?:\w*D|-delete\s+--force|-force\s+--delete)\b`), "Deletes a branch, also one that isn't merged."],
-  [/\b(curl|wget|iwr|irm)\b.*\|\s*(ba|z)?sh\b|\biex\b/i, "Runs a script straight from the internet."],
-  [/\b(npm|pnpm|yarn|cargo)\s+publish\b/i, "Publishes a package for everyone."],
-  [/\bdrop\s+(table|database)\b/i, "Deletes a database or table."],
-];
-export const riskOf = (command: string): string | undefined => RISKY.find(([pattern]) => pattern.test(command))?.[1];
-
-/** One paragraph for an agent that is spending too fast, or nothing. */
-export function limitWarning(providerID: string, all = knownLimits(), model?: string | null): string | null {
-  const windows = windowsOf(limitsOf(providerID, all), model).filter((window) => window.used >= 90 || (window.used >= 20 && (window.ahead ?? 0) >= 10));
-  if (windows.length === 0) return null;
-  return `Usage limit notice: ${windows.map((window) => inWords(window)).join("; ")}. Keep doing the task fully, but prefer focused reads over large dumps and avoid repeated retries.`;
-}
+/** What is dangerous about a command, or nothing. */
+export const riskOf = (command: string): string | undefined => blood("agents.risk", [command]) ?? undefined;
 
 /** The sessions a message mentions, each once: `@session:ses_…`, as the composer writes them. */
-export const mentioned = (text: string): string[] => [...new Set([...text.matchAll(/@session:(ses_[A-Za-z0-9]{26})(?![\w/-])/g)].map((match) => match[1]!))];
+export const mentioned = (text: string): string[] => blood("agents.mentioned", [text]);
 
 const any = {} as const;
 const SKILLS = ["list", "catalog", "preview", "install", "installRepo", "updates", "update", "remove", "toggle", "read"] as const;

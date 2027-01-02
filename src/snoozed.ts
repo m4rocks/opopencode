@@ -2,6 +2,8 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
+import { blood } from "./core.ts";
+
 type Json = any;
 /** The database is a few megabytes. Far beyond that it is something else, and not worth copying. */
 const MOST = 256 * 1024 * 1024;
@@ -10,14 +12,7 @@ const MOST = 256 * 1024 * 1024;
 export interface SavedAccept { on: boolean; projects: Record<string, boolean> }
 /** Null when it can't be told; it is never guessed. */
 export async function savedAccept(dir: string): Promise<SavedAccept | null> {
-  try {
-    const saved = (await stateOf(dir, ["settings.v3"]))?.map((row) => JSON.parse(row.value)?.permissions).find(isObject);
-    if (typeof saved?.autoApprove !== "boolean") return null;
-    const projects: Json = isObject(saved.autoApproveProjects) ? saved.autoApproveProjects : {};
-    return { on: saved.autoApprove, projects: Object.fromEntries(Object.entries(projects).filter((each): each is [string, boolean] => typeof each[1] === "boolean")) };
-  } catch {
-    return null;
-  }
+  return blood("window.accept", [(await stateOf(dir, ["settings.v3"])) ?? []]);
 }
 
 export interface SavedTabs { on: boolean; snoozed: string[]; tabs: string[] }
@@ -30,7 +25,7 @@ export interface SavedTabs { on: boolean; snoozed: string[]; tabs: string[] }
  */
 export async function savedTabs(dir: string): Promise<SavedTabs | null> {
   const rows = await stateOf(dir, ["tabs", "rune.snoozedTabs", "rune.settings"]);
-  try { return rows && parse(rows); } catch { return null; }
+  return rows && blood("window.tabs", [rows]);
 }
 
 /** Rows of the app's own record, read from a copy. */
@@ -53,27 +48,6 @@ async function stateOf(dir: string, keys: string[]): Promise<Array<{ key: string
   } finally {
     if (folder) await rm(folder, { recursive: true, force: true }).catch(() => {});
   }
-}
-
-const isObject = (value: Json) => typeof value === "object" && value !== null && !Array.isArray(value);
-
-/** Throws, or answers with nothing, at anything unexpected: a guess here could archive a snoozed session. */
-function parse(rows: Array<{ key: string; value: string }>): SavedTabs | null {
-  const values = (key: string): Json[] => rows.filter((row) => row.key === key).map((row) => JSON.parse(row.value));
-  const settings = values("rune.settings");
-  const strips = values("tabs");
-  const away = values("rune.snoozedTabs").filter((list) => list !== null);
-  if (settings.length + strips.length === 0) return null;
-  if (!settings.every((each) => isObject(each) && [undefined, true, false].includes(each.snoozeTabs))) return null;
-  const tabs: Json[] = strips.flat();
-  const snoozed: Json[] = away.flat().map((each) => each?.tab);
-  const known = (tab: Json) => isObject(tab) && typeof tab.type === "string" && (tab.type !== "session" || typeof tab.sessionId === "string");
-  if (!tabs.every(known) || !snoozed.every((tab) => known(tab) && typeof tab.sessionId === "string")) return null;
-  return {
-    on: away.length > 0 || settings.some((each) => each.snoozeTabs === true),
-    snoozed: snoozed.map((tab) => tab.sessionId),
-    tabs: tabs.filter((tab) => tab.type === "session").map((tab) => tab.sessionId),
-  };
 }
 
 /** OpenCode's server runs on Bun, and the tests on Node. */

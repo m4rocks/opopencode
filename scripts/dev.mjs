@@ -115,10 +115,10 @@ if (!stopping) {
   if (!process.argv.includes("--no-window")) start("The window", desktop, ["--server", URL_, "--directory", project, "--plugin-dir", join(stage, "gui"), "--plugin-hot"], () => stop());
   const loaded = await within(30, `/api/rpc/opopencode/name?location%5Bdirectory%5D=${encodeURIComponent(project)}`, { method: "POST", body: '{"input":{}}' });
   if (!loaded && !stopping) console.error("The plugin did not load. Its error is in .dev/home/data/opencode/log.");
-  console.log(`\nDev OpenCode: ${URL_}, user "opencode", password in .dev/password. Ctrl+C stops it.\nSaving in src/, web/ or gui/ rebuilds and reloads the plugin.\n`);
+  console.log(`\nDev OpenCode: ${URL_}, user "opencode", password in .dev/password. Ctrl+C stops it.\nSaving in core/, src/, web/ or gui/ rebuilds and reloads the plugin.\n`);
 
   let timer, busy = Promise.resolve();
-  for (const folder of ["src", "web", "gui"]) watch(join(root, folder), { recursive: true }, (_, name) => {
+  for (const folder of ["core", "src", "web", "gui"]) watch(join(root, folder), { recursive: true }, (_, name) => {
     // The build writes this one itself.
     if (name === "github.page.js") return;
     clearTimeout(timer);

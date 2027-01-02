@@ -1,0 +1,106 @@
+/// What decides where a moved session goes and what of it is let in. `src/move.ts` carries it: a conversation can be
+/// 100 MB, which has no business being copied in here.
+namespace op
+
+/// A remote's address as one name, however it is reached: git@host:a/b.git and https://me:key@host/a/b are the same.
+pub fn remote_name(given: str) -> Option<str> needs { Host } {
+    let raw = trim(given)
+    let name = ""
+    let path = ""
+    if caught(r"^(?:[^@/\\:]+@)?([^/\\:]{2,}):(?!//)(.+)\z", raw) is .Some(scp) {
+        name = scp[1].clone()
+        path = scp[2].clone()
+    } else {
+        let url = host("url", [s(raw)]) catch { Threw { .. } => .Null }
+        if url.at("host").text() == "" { return .None }
+        name = url.at("hostname").text()
+        path = url.at("pathname").text()
+    }
+    path = swap(re(r"^/+|/+\z"), path, "")
+    path = swap(re(r"(?i)\.git\z"), path, "")
+    if name == "" || path == "" { .None } else { .Some(std.text.lower("$name/$path")) }
+}
+
+priv fn by_name(all: Vec<Json>, name: str) -> Vec<Json> { [each.clone() for each in all if same(each.at("name").text(), name)] }
+/// The one place that is this project.
+pub fn choose_place(places: Vec<Json>, source: Json, computer: str) -> Json fails { Threw } {
+    let name = source.at("name").text()
+    let remote = source.at("remote")
+    let exact: Vec<Json> = if remote.is_null() { [] } else { [each.clone() for each in places if each.at("remote").text() == remote.text()] }
+    let found = exact.clone()
+    // A folder of the same name with another remote is another project.
+    if exact.len() == 0 { found = [each.clone() for each in by_name(places, name) if remote.is_null() || each.at("remote").is_null()] }
+    else if exact.len() > 1 && by_name(exact, name).len() == 1 { found = by_name(exact, name) }
+    if found.len() == 1 { return found[0].clone() }
+    let list = join([each.at("directory").text() for each in if found.len() > 0 { found.clone() } else { places.clone() }], ", ")
+    fail threw(if found.len() > 1 { "$computer has $name in several folders. Say which: $list" } else { "$computer doesn't have the project $name. Get it there and open it in OpenCode once, or name a folder. It knows: ${if list == "" { "none yet" } else { list }}" })
+}
+
+/// A path inside the project, and nothing git or Windows reads as something else.
+pub fn is_inside(path: str) -> bool {
+    if path == "" || hit(r"[\x00\\]|^[a-zA-Z]:", path) { return false }
+    let odd = re(r"(?i)^(\.+|\.git|git~\d+)[. ]*(:.*)?\z")
+    for part in path.split("/") { if part == "" || odd.is_match(std.bytes.of_str(part)) { return false } }
+    true
+}
+/// What separates two commits, as `git diff-tree -z --raw` lists it.
+pub fn changes_of(raw: str) -> Json {
+    let parts = raw.split("\0")
+    let out: Vec<Json> = []
+    let at: u64 = 0
+    while at + 1 < parts.len() {
+        let words = parts[at].split(" ")
+        out.push(obj([("path", s(parts[at + 1])), ("status", s(if words.len() > 4 { words[4].clone() } else { "" })), ("mode", s(if words.len() > 1 { words[1].clone() } else { "" }))]))
+        at += 2
+    }
+    .List(move out)
+}
+/// The first path that may not be written: one that leaves the project, or goes through a link that comes along.
+pub fn refused_path(changes: Vec<Json>) -> Json {
+    let links = ["${std.text.lower(each.at("path").text())}/" for each in changes if each.at("mode").text() == "120000"]
+    for each in changes {
+        let path = each.at("path").text()
+        if !is_inside(path) { return s(path) }
+        let low = std.text.lower(path)
+        for link in links { if low.starts_with(link) { return s(path) } }
+    }
+    .Null
+}
+
+/// Whether the other computer holds every message of a session and its subagents, so that the original may go.
+pub fn all_arrived(here: Vec<Json>, there: Vec<Json>, same_id: bool) -> bool {
+    if !same_id {
+        // Under a new id its messages have new ids too, so they are counted.
+        let mine: u64 = 0
+        let theirs: u64 = 0
+        for each in here { mine += each.at("messages").len() }
+        for each in there { theirs += each.at("messages").len() }
+        return there.len() >= here.len() && theirs >= mine
+    }
+    for each in here {
+        let held: Option<Vec<str>> = .None
+        for other in there { if held.is_none() && other.at("id").text() == each.at("id").text() { held = .Some(other.at("messages").texts()) } }
+        if held is .Some(ids) {
+            ids.sort_by { a, other => std.text.cmp(a, other) }
+            let own = each.at("messages").texts()
+            own.sort_by { a, other => std.text.cmp(a, other) }
+            let at: u64 = 0
+            for id in own {
+                while at < ids.len() && std.text.cmp(ids[at], id) is .Less { at += 1 }
+                if at >= ids.len() || ids[at] != id { return false }
+            }
+        } else { return false }
+    }
+    true
+}
+
+/// Why a session can't move right now, or null. `last`: an earlier move of it. `archived`: it is meant to be in the archive.
+pub fn cant_move(session: Json, last: Json, archived: bool) -> Json {
+    let moved = last.at("stage").text() == "done"
+    let to = "That session was already moved to ${last.at("computer").text()}"
+    if session.is_null() { return s(if moved { to } else { "There is no such session on this computer" }) }
+    if session.at("parentID").truthy() { return s("That is a subagent's session. Move the session that started it; its subagents go along") }
+    if session.at("time").has("archived") && !archived { return s(if moved { to } else { "That session is archived. Restore it first" }) }
+    if session.at("revert").truthy() { return s("That session has an undo that isn't finished. Redo it or send a message first") }
+    .Null
+}

@@ -2,6 +2,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { blood } from "../core.ts";
 import { isInside } from "./servers.ts";
 
 type Json = any;
@@ -50,21 +51,7 @@ export function references(found: Place[], total: number): string {
 
 const KIND = ["symbol", "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface", "fn", "var", "const", "string", "number", "boolean", "array", "object", "key", "null", "enum_member", "struct", "event", "operator", "type"];
 const kindOf = (each: Json) => KIND[each.kind] ?? "symbol";
-const lineOf = (each: Json): number => (each.selectionRange ?? each.range ?? each.location?.range)?.start.line ?? 0;
-const inOrder = (all: Json[] | null | undefined) => [...(all ?? [])].sort((a, b) => lineOf(a) - lineOf(b));
-
-export function outline(path: string, all: Json[] | null): string {
-  const lines: string[] = [];
-  let left = 0;
-  const add = (each: Json, depth: number) => {
-    if (lines.length < 120) lines.push(`${"  ".repeat(depth)}- ${kindOf(each)} ${each.name} (L${lineOf(each) + 1})`);
-    else left++;
-    // What is inside a function is its own business.
-    if (!["fn", "method", "constructor"].includes(kindOf(each))) for (const child of inOrder(each.children)) add(child, depth + 1);
-  };
-  for (const each of inOrder(all)) add(each, 0);
-  return lines.length === 0 ? `${path}: no symbols.` : [`${path}:`, ...lines, ...(left > 0 ? [`… and ${left} more`] : [])].join("\n");
-}
+export const outline = (path: string, all: Json[] | null): string => blood("lsp.outline", [path, all ?? []]);
 
 export function symbols(project: string, all: Json[] | null): string {
   const found = all ?? [];
@@ -72,8 +59,4 @@ export function symbols(project: string, all: Json[] | null): string {
   return lines.length === 0 ? "No matching symbols." : [...lines, ...(found.length > 40 ? [`… and ${found.length - 40} more`] : [])].join("\n");
 }
 
-export function hover(answer: Json): string {
-  const contents = answer?.contents;
-  const parts = (Array.isArray(contents) ? contents : [contents]).map((each) => (typeof each === "string" ? each : each?.value ?? ""));
-  return parts.join("\n\n").trim() || "Nothing is known about this position. Point at the name itself.";
-}
+export const hover = (answer: Json): string => blood("lsp.hover", [answer ?? null]);

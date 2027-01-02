@@ -1,0 +1,8 @@
+/// What the plugin decides. `src/` does for it what needs JavaScript.
+Package {
+    name: "op"
+    src: "."
+    deps: [Dep { name: "regex", source: .Blood }]
+    caps: []
+    test_caps: []
+}

@@ -1,10 +1,14 @@
 import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import { build } from "esbuild";
 
+import { core } from "./scripts/core.mjs";
+
 // The server half in one file, so an update is never half old and half new. The language server it starts is a program
 // of its own, found beside it.
 await rm("dist", { recursive: true, force: true });
 await mkdir("dist");
+// CI builds the WebAssembly once, as the same file serves every system.
+if (process.env.OPOPENCODE_WASM) await copyFile(process.env.OPOPENCODE_WASM, "dist/core.wasm"); else await core();
 await build({ entryPoints: ["src/index.ts"], bundle: true, platform: "node", format: "esm", target: "es2023", external: ["bun:sqlite", "@opencode/*"], outfile: "dist/server.js", logLevel: "warning" });
 for (const name of ["typescript-language-server.mjs", "typescript-language-server.LICENSE"]) await copyFile(`src/lsp/${name}`, `dist/${name}`);
 

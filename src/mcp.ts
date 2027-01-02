@@ -3,6 +3,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
+import { blood } from "./core.ts";
 import type { Tool } from "./tools.ts";
 
 type Json = any;
@@ -34,34 +35,10 @@ export const WAIT: Offered = {
 };
 
 /** The plugin's tool an ACP tool call names, and what it was given. Null for any other tool, whatever its title says. */
-export function ownCall(call: Json): { name: string; input: Json } | null {
-  const raw = call?.rawInput ?? call?.args ?? {};
-  // Vibe has no name on a call and says it beside it.
-  const called = call?.name ?? call?._meta?.tool_name;
-  // Antigravity calls a server's tool through its own one when it hasn't loaded the server.
-  if (called === "call_mcp_tool") return raw.ServerName === SERVER && typeof raw.ToolName === "string" ? { name: raw.ToolName, input: raw.Arguments ?? {} } : null;
-  const name = /^(?:mcp_)?opopencode_(\w+)$/.exec(String(called ?? ""))?.[1];
-  // Antigravity adds a summary of its own to every call and takes it out again.
-  const { toolSummary: _, ...input } = raw;
-  return name === undefined ? null : { name, input };
-}
+export const ownCall = (call: Json): { name: string; input: Json } | null => blood("agents.ownCall", [call ?? null]);
 
 /** What is wrong with a tool's input, or null. OpenCode checks it for its own agents, and the tools count on that. */
-export function problemWith(schema: Json, value: Json, at = "input"): string | null {
-  const type = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
-  if (schema.type !== undefined && schema.type !== type && !(schema.type === "integer" && Number.isInteger(value))) return `${at} must be ${/^[aio]/.test(schema.type) ? "an" : "a"} ${schema.type}`;
-  if (schema.enum !== undefined && !schema.enum.includes(value)) return `${at} must be one of ${schema.enum.join(", ")}`;
-  if (type === "array" && schema.items) for (const [index, each] of value.entries()) { const problem = problemWith(schema.items, each, `${at}[${index}]`); if (problem) return problem; }
-  if (type !== "object") return null;
-  const properties = schema.properties ?? {};
-  for (const key of schema.required ?? []) if (!Object.hasOwn(value, key)) return `${at}.${key} is missing`;
-  for (const [key, each] of Object.entries(value)) {
-    if (!Object.hasOwn(properties, key)) { if (schema.additionalProperties === false) return `${at}.${key} is not known`; continue; }
-    const problem = problemWith(properties[key], each, `${at}.${key}`);
-    if (problem) return problem;
-  }
-  return null;
-}
+export const problemWith = (schema: Json, value: Json, at = "input"): string | null => blood("agents.problem", [schema, value, at]);
 
 const said = (text: string, isError = false) => ({ content: [{ type: "text", text }], ...(isError ? { isError } : {}) });
 const digest = (text: string) => createHash("sha256").update(text).digest();

@@ -1,12 +1,37 @@
 name: Check
 on:
   push:
-    branches: [main]
+    branches: [main, blood]
   pull_request:
 permissions:
   contents: read
 jobs:
+  # One file for every system, so it is built and tested once.
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - name: Install Blood
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          curl -fsSLo "$RUNNER_TEMP/blood.tar.gz" https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          blood=$(find "$RUNNER_TEMP/blood" -maxdepth 2 -name blood -type f | head -1)
+          "$blood" --version
+          dirname "$blood" >> "$GITHUB_PATH"
+      - run: npm run check:core
+      - run: npm run test:core
+      - run: node scripts/core.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: core
+          path: dist/core.wasm
   check:
+    needs: core
     strategy:
       fail-fast: false
       matrix:
@@ -19,6 +44,12 @@ jobs:
           node-version: 26
           cache: npm
       - run: npm ci
+      - uses: actions/download-artifact@v7
+        with:
+          name: core
+          path: wasm
       - run: npm run build
+        env:
+          OPOPENCODE_WASM: wasm/core.wasm
       - run: npm run check
       - run: npm test

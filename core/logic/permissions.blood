@@ -1,0 +1,293 @@
+/// The two switches of the message box: what they decide. `src/permissions.ts` stores the choices and asks the user, and
+/// `src/write-block.ts` looks at the disk. What can't be told here fails, and a request that failed isn't allowed.
+namespace op
+
+/// Decisions that are the user's alone, whatever is switched on.
+const ASKED: [str; 3] = ["question", "artifact_publish", "handoff"]
+/// What the lock understands. Anything else, such as an MCP server's tool, runs outside it, so it asks unless auto-accept is on.
+const KNOWN: [str; 15] = ["read", "glob", "grep", "list", "edit", "shell", "external_directory", "webfetch", "websearch", "subagent", "skill", "todowrite", "question", "execute", "lsp"]
+/// With these an agent could go on without the lock: in another session, on another computer, or in a folder whose plugins OpenCode then runs. Auto-accept doesn't answer them.
+const ESCAPES: [str; 4] = ["opencode_session_create", "opencode_session_prompt", "opencode_session_move", "opopencode_computer"]
+const WRITERS: [str; 4] = ["edit", "write", "patch", "apply_patch"]
+const LOCKED: str = "\"Only write in this project\" is on for this chat."
+
+/// The stored choices. Earlier versions kept one for each project: the latest counts from now on, for all, and is kept
+/// at once, since read anew a later time would leave out the chats started until then.
+pub fn perm_stored(found: Json, now: f64) -> Json {
+    let last: Json = .Null
+    for (_, each) in found.at("folders").entries() {
+        if last.is_null() || (each.at("time").num() ?? 0.0) > (last.at("time").num() ?? 0.0) { last = each.clone() }
+    }
+    let next = found.at("next")
+    if next.is_null() { next = obj([("auto", last.at("auto")), ("lock", b(last.at("lock").is_true())), ("time", n(now))]) }
+    let sessions = if found.at("sessions").is_obj() { found.at("sessions") } else { obj([]) }
+    obj([("all", obj([("sessions", move sessions), ("next", move next)])), ("keep", b(!found.has("next") && !last.is_null()))])
+}
+
+/// A session takes up what new ones started with, unless it has a choice by now.
+pub fn perm_adopt(all: Json, root: str, held: Json) -> Json {
+    if all.at("sessions").has(root) { all.clone() } else { all.with("sessions", all.at("sessions").with(root, held.clone())) }
+}
+pub fn perm_drop(all: Json, id: str) -> Json { all.with("sessions", all.at("sessions").without(id)) }
+pub fn perm_any_locked(all: Json) -> bool {
+    for (_, each) in all.at("sessions").entries() { if each.at("lock").is_true() { return true } }
+    all.at("next").at("lock").is_true()
+}
+
+/// What holds for a session: its own choice, or what new ones started with, from the session it belongs to.
+pub fn perm_of(id: str, cwd: str) -> Json needs { Host } fails { Threw } {
+    let all = host("stored", [])?
+    // Not caught: a session that can't be looked up must not pass for one without a lock.
+    let info = host("session", [s(id)])?
+    let at = info.at("directory").str() ?? cwd.clone()
+    let root = id.clone()
+    let depth: u64 = 0
+    while info.at("parentID").text() != "" && depth < 10 {
+        root = info.at("parentID").text()
+        info = host("session", [s(root)])?
+        depth += 1
+    }
+    let _ = host("root", [s(id), s(root)])?
+    let held = all.at("sessions").at(root)
+    if held.is_null() && info.truthy() {
+        let next = all.at("next")
+        if (!next.at("auto").is_null() || next.at("lock").is_true()) && info.at("created") is .Num(created) {
+            if created >= (next.at("time").num() ?? 0.0) {
+                let dir = host("real", [s(cwd), s(info.at("directory").str() ?? cwd.clone())])?
+                held = host("change", [s("permissions.adopt"), s(root), obj([("auto", next.at("auto")), ("lock", next.at("lock")), ("dir", move dir)])])?.at("sessions").at(root)
+            }
+        }
+    }
+    if held.is_null() { held = obj([("auto", .Null), ("lock", b(false)), ("dir", s(""))]) }
+    held.with("root", s(root)).with("at", s(at))
+}
+
+priv fn refused(why: str) -> Option<str> { .Some("$why. $LOCKED") }
+
+/// Why the lock refuses a request, or nothing.
+priv fn refusal(event: Json, dir: str, at: str) -> Option<str> needs { Host } fails { Threw } {
+    let action = event.at("action").text()
+    // File tools then take paths from a folder this can't see.
+    if event.at("metadata").at("cd").truthy() { return refused("That folder is outside this project") }
+    if event.at("metadata").at("automation").truthy() { return refused("Scheduled commands run outside the project lock") }
+    if action == "opencode_api" { return refused("OpenCode's own API runs commands outside the project lock") }
+    if action == "external_directory" && WRITERS.to_vec().contains(host("call", [event.at("source").at("id")])?.text()) { return refused("That file is outside this project") }
+    if action != "edit" { return .None }
+    let rules = host("rules", [s(dir), event.at("sessionID")]) catch {
+        Threw { message, .. } => return refused("The project lock could not be readied ($message)")
+    }
+    let resources = event.at("resources").texts()
+    for resource in resources {
+        // A file on a paired machine is written there, where nothing holds it.
+        if hit(r"^[\w.-]{2,}:", resource) { return refused("That file is on another machine") }
+        // A relative path is the session's folder now, which may have moved since.
+        if host("outside", [rules.clone(), s(at), s(resource)])? is .Str(why) { return refused(why) }
+        // Asked about the project's own folder before OpenCode makes a worktree of it.
+        if host("real", [s(at), s(resource)])?.text() == rules.at("project").text() && !host("plainWorktrees", [s(dir)])?.is_true() {
+            return refused("The project's .git leads out of it, so a worktree would be made in another repository")
+        }
+    }
+    // Asked before OpenCode removes a worktree, which Windows refuses while a file in git's folder for it is held.
+    if event.at("effect").text() != "deny" && event.at("agent").text() != "plan" {
+        for resource in resources { let _ = host("letGo", [rules.clone(), s(at), s(resource)])? }
+    }
+    .None
+}
+
+/// Whether a request only reaches into the locked project or a worktree OpenCode made of it: a path there, which is
+/// outside for a session that moved, or moving this same session there. The lock holds in all of them, so it is no
+/// reason to ask or refuse.
+priv fn in_worktree(event: Json, held: Json, cwd: str) -> bool needs { Host } {
+    let moves = event.at("action").text() == "opencode_session_move"
+    let meta = event.at("metadata")
+    // After a `cd`, file tools take paths from a folder this can't see.
+    if (!moves && event.at("action").text() != "external_directory") || meta.at("cd").truthy() || meta.at("automation").truthy() || event.at("resources").len() == 0 { return false }
+    only_inside(event, held, cwd, moves) catch { Threw { .. } => false }
+}
+priv fn only_inside(event: Json, held: Json, cwd: str, moves: bool) -> bool needs { Host } fails { Threw } {
+    let rules = host("rules", [held.at("dir"), event.at("sessionID")])?
+    let tail = re(r"[\\/]\*+\z")
+    let paths = [swap(tail, each, "") for each in event.at("resources").texts()]
+    // One on a paired machine is not here, and a pattern or a bare drive (`C:\*`) is more than one folder.
+    for path in paths { if path == "" || hit(r"(?i)[*?]|^[a-z]:(?![\\/])|^[\w.-]{2,}:", path) { return false } }
+    for path in paths {
+        let full = host("real", [held.at("at"), s(path)])?
+        if moves {
+            if !host("movable", [rules.clone(), move full])?.is_true() { return false }
+            continue
+        }
+        let roots = rules.at("worktrees").items()
+        roots.push(rules.at("project"))
+        let inside = false
+        for root in roots { if !inside && host("within", [full.clone(), root.clone()])?.is_true() { inside = true } }
+        if !inside { return false }
+    }
+    if !moves { return true }
+    let moved = event.at("metadata").at("input").at("sessionID")
+    moved.is_str() && perm_of(moved.text(), cwd)?.at("root").text() == held.at("root").text()
+}
+
+/// The permission hook: the effect, and a message where there is one to give. `must`: the user is asked whatever the app's own auto-accept says.
+pub fn perm_evaluate(given: Json, cwd: str) -> Json needs { Host } fails { Threw } {
+    let event = given.clone()
+    let action = event.at("action").text()
+    let plan = event.at("agent").text() == "plan"
+    let ask_first = event.at("metadata").at("askFirst").truthy()
+    if ask_first && event.at("effect").text() == "allow" { event = event.with("effect", s("ask")) }
+    let held = perm_of(event.at("sessionID").text(), cwd)?
+    let out = obj([("effect", event.at("effect"))])
+    let escapes = false
+    let must = held.at("auto").is_false()
+    if held.at("lock").is_true() {
+        if in_worktree(event, held, cwd) {
+            // Plan's own rules and "Ask first" are no matter of the lock.
+            if event.at("effect").text() == "ask" && !must && !plan && !ask_first { out = out.with("effect", s("allow")) }
+        } else {
+            if refusal(event, held.at("dir").text(), held.at("at").text())? is .Some(why) { return obj([("effect", s("deny")), ("message", s(why))]) }
+            escapes = ESCAPES.to_vec().contains(action)
+            // What runs outside the lock asks even where the rules allow it. A deny they gave stays a deny.
+            if !KNOWN.to_vec().contains(action) && event.at("effect").text() != "deny" {
+                out = out.with("effect", s("ask")).with("message", s("Runs outside this project's write lock."))
+                must = must || escapes
+            }
+        }
+    }
+    if out.at("effect").text() != "ask" { return out }
+    // Plan keeps its restrictions: a session's own choice never upgrades what Plan would ask about.
+    if held.at("auto").is_true() && !plan && !escapes && !ASKED.to_vec().contains(action) { return out.with("effect", s("allow")) }
+    for resource in event.at("resources").texts() {
+        let risk = host("risk", [s(resource)])?
+        if risk.truthy() {
+            out = out.with("message", move risk)
+            break
+        }
+    }
+    out.with("must", b(must))
+}
+
+/// What a draft or a session is switched to. A locked session may have moved since. The lock stays where it was switched on.
+pub fn perm_choose(all: Json, held: Json, change: Json, dir: str, now: f64) -> Json {
+    let root = held.at("root").text()
+    let own = if held.is_null() { Json.Null } else if all.at("sessions").has(root) { all.at("sessions").at(root) } else { held.clone() }
+    let was = if own.is_null() { all.at("next") } else { own.clone() }
+    let next = obj([("auto", if change.has("auto") { change.at("auto") } else { was.at("auto") }), ("lock", if change.at("lock").is_null() { was.at("lock") } else { change.at("lock") })])
+    if held.is_null() { return all.with("next", next.with("time", n(now))) }
+    all.with("sessions", all.at("sessions").with(root, next.with("dir", if own.at("lock").is_true() { own.at("dir") } else { s(dir) })))
+}
+
+/// Switches, and answers which sessions' files are to be written anew, with the folder it was about.
+pub fn perm_set(given: Json, cwd: str) -> Json needs { Host } fails { Threw } {
+    let id = given.at("sessionID").text()
+    let held: Json = if id == "" { .Null } else { perm_of(id, cwd)? }
+    let folder = if held.is_null() { given.at("directory").str() ?? cwd.clone() } else { host("session", [held.at("root")])?.at("directory").str() ?? cwd.clone() }
+    let dir = host("real", [s(cwd), s(folder)])?.text()
+    if given.at("lock").is_true() {
+        let _ = host("recheck", [])?
+        if host("useless", [s(dir)])? is .Str(why) { fail threw(why) }
+        // A command that waits for an answer has its shell already, without the launcher. It asks for the folder first.
+        let ids: Vec<str> = []
+        if !held.is_null() {
+            ids.push(held.at("root").text())
+            for (each, root) in host("roots", [])?.entries() { if root.text() == held.at("root").text() && !ids.contains(each) { ids.push(each.clone()) } }
+        }
+        for each in ids {
+            for waiting in host("waiting", [s(each)])?.texts() {
+                if waiting == "shell" || waiting == "external_directory" { fail threw("This session is waiting for your answer. Answer it first, then switch this on") }
+            }
+        }
+    }
+    let all = host("change", [s("permissions.choose"), held.clone(), given.clone(), s(dir), host("now", [])?])?
+    // Subagents at work go by the new choice from their next command on. With the first lock, other sessions' commands
+    // that are about to start need a file that says they are open.
+    let files: Vec<str> = []
+    for (each, root) in host("roots", [])?.entries() {
+        if given.at("lock").is_true() || (!held.is_null() && root.text() == held.at("root").text()) { files.push(each.clone()) }
+    }
+    obj([("directory", s(dir)), ("locked", b(perm_any_locked(all))), ("files", strs(files))])
+}
+
+/// A schedule may send a prompt to any session of the project, and OpenCode asks nobody about that.
+pub fn perm_schedule(id: str, tool: str, input: Json, cwd: str) needs { Host } fails { Threw } {
+    if !hit(r"^automation\W?_?(create|update)\z", tool) { return }
+    let action = input.at("action")
+    if action is .Str(words) { action = parse(words) }
+    let to = action.at("to").at("session").text()
+    if to == "" || to == id { return }
+    let held = perm_of(id, cwd)?
+    if held.at("lock").is_true() && perm_of(to, cwd)?.at("root").text() != held.at("root").text() { fail threw("That session is not held to this project. $LOCKED") }
+}
+
+// The write block on macOS: rules in sandbox-exec's own language.
+
+/// Programs outside the lock that run whatever they are asked over a socket: Docker and its like, and the servers of
+/// tmux, screen and zellij. By name, since each Docker app has a folder of its own. Others, such as the SSH agent's, stay open.
+const RUNNERS: [str; 5] = ["/(docker|podman|containerd|buildkitd)[^/]*[.]sock$$", "/com[.]docker[.]docker/", "/tmux-[0-9]+/", "/([.]screen|uscreens)/", "/zellij-[0-9]+/"]
+
+priv fn quoted(path: str) -> str { "\"${std.text.replace(std.text.replace(path, "\\", "\\\\"), "\"", "\\\"")}\"" }
+priv fn folder_of(path: str) -> str {
+    let at = std.text.rfind(path, "/") ?? 0
+    if at == 0 { "/" } else { path[0..at].clone() }
+}
+priv fn ended(path: str) -> str { std.text.lower(if path.ends_with("/") { path.clone() } else { "$path/" }) }
+priv fn rule(mut out: Vec<str>, what: str, filters: Vec<str>) { if filters.len() > 0 { out.push("($what ${join(filters, " ")})") } }
+priv fn add(mut all: Vec<str>, move one: str) { if !all.contains(one) { all.push(move one) } }
+priv fn paths_of(name: str, all: Vec<str>) -> Vec<str> needs { Host } fails { Threw } { host(name, [strs(all)])?.texts() }
+
+/// The last rule that matches decides. `caches` are what package managers keep between projects.
+pub fn mac_rules(given: Json, home: str, caches: Vec<str>) -> str needs { Host } fails { Threw } {
+    let writable: Vec<str> = [given.at("project").text()]
+    for each in given.at("worktrees").texts() { writable.push(each.clone()) }
+    if given.at("repository").text() != "" { writable.push(given.at("repository").text()) }
+    writable.push(given.at("scratch").text())
+    for each in given.at("state").texts() { writable.push(each.clone()) }
+    for each in caches { writable.push(each.clone()) }
+    let open = paths_of("reals", writable)?
+    let roots = [ended(each) for each in open]
+    let kept = given.at("kept").texts()
+    let secret = given.at("secret").texts()
+    let named = (paths_of("lexicals", kept)?, paths_of("lexicals", secret)?)
+    let meant = (paths_of("reals", kept)?, paths_of("reals", secret)?)
+
+    // A folder above a protected path must not be renamed away from its rule.
+    let pinned: Vec<str> = []
+    for each in open { add(mut pinned, each.clone()) }
+    if given.at("gitDir").text() != "" { add(mut pinned, given.at("gitDir").text()) }
+    let both = named.0.clone()
+    for each in named.1 { both.push(each.clone()) }
+    for path in both {
+        let at = folder_of(path)
+        while at != "/" {
+            let inside = ended(at)
+            for root in roots { if inside.starts_with(root) {
+                add(mut pinned, at.clone())
+                break
+            } }
+            at = folder_of(at)
+        }
+    }
+
+    let allowed: Vec<str> = ["(subpath \"/dev\")"]
+    for each in open { add(mut allowed, "(subpath ${quoted(each)})") }
+    // A keychain item is replaced by the program that renews a sign-in, through a file of the same start.
+    if given.at("state").len() > 0 { for name in ["login.keychain-db", ".fl"] { allowed.push("(prefix ${quoted("$home/Library/Keychains/$name")})") } }
+    let out: Vec<str> = ["(version 1)", "(allow default)", "(deny file-write*)"]
+    rule(mut out, "allow file-write*", allowed)
+    rule(mut out, "deny file-write*", name_and_target(named.0, meant.0))
+    rule(mut out, "deny file-write-unlink", ["(literal ${quoted(each)})" for each in pinned])
+    rule(mut out, "deny file-read* file-write*", name_and_target(named.1, meant.1))
+    // Another program could write for it: an app it opens or scripts, or a job it leaves with the system.
+    for name in RUNNERS { out.push("(deny network-outbound (remote unix-socket (path-regex #\"$name\")))") }
+    out.push("(deny lsopen)")
+    out.push("(deny appleevent-send)")
+    out.push("(deny job-creation)")
+    join(out, "\n")
+}
+/// Both the name (unlinking a link) and what it points to (writing through it).
+priv fn name_and_target(named: Vec<str>, meant: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..named.len() {
+        add(mut out, "(subpath ${quoted(named[i])})")
+        add(mut out, "(subpath ${quoted(meant[i])})")
+    }
+    out
+}

@@ -13,6 +13,7 @@ import { basename, dirname, join, resolve } from "node:path";
 
 import { KINDS } from "./acp.ts";
 import { ask, type Computer, type Computers, ownName, plugin, type Store } from "./computers.ts";
+import { blood } from "./core.ts";
 import type { Choice } from "./permissions.ts";
 import { run } from "./run.ts";
 import { assert, object, text, type Tool } from "./tools.ts";
@@ -125,12 +126,8 @@ export class Moves {
     if (sent?.stage !== "done" || sent.mark === undefined) return;
     const here = await this.family(sessionID);
     const there: Held[] = await far(await this.deps.computers.named(moved.computer), "move.holds", { sessionID: moved.sessionID }, 60_000);
-    const all = (held: Held[]) => held.reduce((sum, each) => sum + each.messages.length, 0);
     const mine = here.map(({ info, messages }) => ({ id: info.id as string, messages: messages.map((each) => each.id as string) }));
-    // Under a new id its messages have new ids too, so they are counted.
-    const arrived = moved.sessionID === sessionID
-      ? mine.every(({ id, messages }) => { const has = new Set(there.find((each) => each.id === id)?.messages); return there.some((each) => each.id === id) && messages.every((each) => has.has(each)); })
-      : there.length >= mine.length && all(there) >= all(mine);
+    const arrived: boolean = blood("move.arrived", [mine, there, moved.sessionID === sessionID]);
     if (!arrived) return;
     // OpenCode deletes side threads along, and those don't move.
     for (const { info } of here) if ((await this.deps.own("GET", `/api/experimental/session/${info.id}/side`)).data.length > 0) return;
@@ -186,12 +183,8 @@ export class Moves {
   private async ready(sessionID: string, archived = false): Promise<Copy[]> {
     const session = await this.find(sessionID);
     const last = ((await this.deps.store.get(SENT)) ?? {})[sessionID] as Sent | undefined;
-    if (session === null) throw new Error(last?.stage === "done" ? `That session was already moved to ${last.computer}` : "There is no such session on this computer");
-    if (session.parentID) throw new Error("That is a subagent's session. Move the session that started it; its subagents go along");
-    if (session.time?.archived !== undefined && !archived) {
-      throw new Error(last?.stage === "done" ? `That session was already moved to ${last.computer}` : "That session is archived. Restore it first");
-    }
-    if (session.revert) throw new Error("That session has an undo that isn't finished. Redo it or send a message first");
+    const why: string | null = blood("move.cant", [session && { parentID: session.parentID, time: session.time, revert: Boolean(session.revert) }, last && { stage: last.stage, computer: last.computer }, archived]);
+    if (why !== null) throw new Error(why);
     const sessions = await this.family(sessionID);
     await this.idle(sessions.map((each) => each.info.id));
     await this.quiet(sessions);
@@ -343,8 +336,8 @@ export class Moves {
     if ((await git(root, ["rev-parse", refOf(id)])) !== snapshot || !(await git(root, ["rev-parse", `${snapshot}^@`])).startsWith(head)) throw new Error("The files didn't arrive whole");
     const index = `${snapshot}^2`;
     const changes = [...(await changesOf(root, head, snapshot)), ...(await changesOf(root, head, index))];
-    const links = changes.filter((each) => each.mode === "120000").map((each) => `${each.path.toLowerCase()}/`);
-    for (const { path } of changes) if (!isSafe(path) || links.some((link) => path.toLowerCase().startsWith(link))) throw new Error(`Refused the path ${path}`);
+    const refused: string | null = blood("move.refused", [changes]);
+    if (refused !== null) throw new Error(`Refused the path ${refused}`);
 
     // The project's own folder is used only when that can't touch anything: same commit and branch, nothing changed
     // in it, and nothing (ignored files included) where a new file goes. Anything else gets a folder of its own.
@@ -611,24 +604,10 @@ function renamed(sessions: Copy[]): Copy[] {
 }
 
 /** A remote's address as one name, however it is reached: git@host:a/b.git and https://me:key@host/a/b are the same. */
-export function remoteName(url: string): string | null {
-  const scp = /^(?:[^@/\\:]+@)?([^/\\:]{2,}):(?!\/\/)(.+)$/.exec(url.trim());
-  const parsed = scp ? null : URL.canParse(url.trim()) ? new URL(url.trim()) : null;
-  const [host, path] = scp ? [scp[1]!, scp[2]!] : parsed !== null && parsed.host !== "" ? [parsed.hostname, parsed.pathname] : ["", ""];
-  const name = path.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
-  return host === "" || name === "" ? null : `${host}/${name}`.toLowerCase();
-}
+export const remoteName = (url: string): string | null => blood("move.remote", [url]);
 
 /** The one place that is this project. */
-export function choose(places: Place[], source: { name: string; remote: string | null }, computer: string): Place {
-  const named = (all: Place[]) => all.filter((each) => each.name.toLowerCase() === source.name.toLowerCase());
-  const exact = source.remote === null ? [] : places.filter((each) => each.remote === source.remote);
-  // A folder of the same name with another remote is another project.
-  const found = exact.length === 0 ? named(places).filter((each) => source.remote === null || each.remote === null) : exact.length === 1 ? exact : named(exact).length === 1 ? named(exact) : exact;
-  if (found.length === 1) return found[0]!;
-  const list = (found.length > 0 ? found : places).map((each) => each.directory).join(", ");
-  throw new Error(found.length > 1 ? `${computer} has ${source.name} in several folders. Say which: ${list}` : `${computer} doesn't have the project ${source.name}. Get it there and open it in OpenCode once, or name a folder. It knows: ${list || "none yet"}`);
-}
+export const choose = (places: Place[], source: { name: string; remote: string | null }, computer: string): Place => blood("move.choose", [places, { name: source.name, remote: source.remote }, computer]);
 
 // ---- git
 
@@ -717,10 +696,7 @@ async function treesOf(root: string): Promise<Trees> {
 
 /** What separates two commits: each path once, a rename as one gone and one new. */
 async function changesOf(root: string, from: string, to: string): Promise<{ path: string; status: string; mode: string }[]> {
-  const parts = (await git(root, ["diff-tree", "-r", "-z", "--no-renames", "--raw", "--no-commit-id", from, to])).split("\0");
-  const changes = [];
-  for (let at = 0; at + 1 < parts.length; at += 2) { const [, mode, , , status] = parts[at]!.split(" "); changes.push({ path: parts[at + 1]!, status: status!, mode: mode! }); }
-  return changes;
+  return blood("move.changes", [await git(root, ["diff-tree", "-r", "-z", "--no-renames", "--raw", "--no-commit-id", from, to])]);
 }
 
 /** The uncommitted work as a commit on top of HEAD, with the index as its second parent, and what of it the other side lacks. */
@@ -753,7 +729,7 @@ async function pack(source: NonNullable<Source["git"]>, known: string, id: strin
 }
 
 /** A path inside the project, and nothing git or Windows reads as something else. */
-export const isSafe = (path: string) => path !== "" && !/[\0\\]/.test(path) && !/^[a-z]:/i.test(path) && path.split("/").every((part) => part !== "" && !/^(\.+|\.git|git~\d+)[. ]*(:.*)?$/i.test(part));
+export const isSafe = (path: string): boolean => blood("move.inside", [path]);
 
 /** Whether new files can go here without replacing one, or going through a link to somewhere else. */
 async function isFree(root: string, paths: string[]): Promise<boolean> {

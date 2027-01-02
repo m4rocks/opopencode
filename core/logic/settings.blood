@@ -1,0 +1,49 @@
+/// The options of this plugin: defaults from opencode.json, overridden by the OPopencode settings page.
+namespace op
+
+/// In thousands of tokens. Below the least, the instructions and tools alone would fill it.
+const LEAST: f64 = 20.0
+const MOST: f64 = 10000.0
+const USUAL: f64 = 400.0
+
+priv fn switches() -> Vec<str> { ["autoHideMissing", "showLeft", "limitNudge", "cacheNotice", "noCredits", "checkDone"] }
+priv fn on_limit(v: str) -> bool { v == "wait" || v == "switch" || v == "stop" }
+priv fn compactable(v: Json) -> bool { v.is_null() || (v.num().is_some() && whole(v, LEAST, MOST)) }
+pub fn whole(v: Json, least: f64, most: f64) -> bool { if v is .Num(x) { x == std.f64.floor(x) && x >= least && x <= most } else { false } }
+
+/// What is saved, with the usual value for everything that isn't.
+pub fn settings_read(saved: Json, options: Json) -> Json {
+    let fallback = if options.at("onLimit").text() == "stop" { "stop" } else { "wait" }
+    let chosen = saved.at("onLimit").text()
+    obj([
+        ("autoHideMissing", b(!saved.at("autoHideMissing").is_false())),
+        ("onLimit", s(if on_limit(chosen) { chosen } else { fallback })),
+        ("backup", if saved.at("backup").is_str() { saved.at("backup") } else { .Null }),
+        ("showLeft", b(saved.at("showLeft").is_true())),
+        ("limitNudge", b(!saved.at("limitNudge").is_false())),
+        ("cacheNotice", b(!saved.at("cacheNotice").is_false())),
+        ("compactAt", if saved.has("compactAt") && compactable(saved.at("compactAt")) { saved.at("compactAt") } else { n(USUAL) }),
+        ("noCredits", b(saved.at("noCredits").is_true())),
+        ("checkDone", b(saved.at("checkDone").is_true())),
+    ])
+}
+
+/// Throws at what can't be a setting, before anything is saved.
+pub fn settings_valid(patch: Json) fails { Threw } {
+    if !patch.is_obj() { fail threw("Settings have to be an object") }
+    if patch.has("onLimit") && !on_limit(patch.at("onLimit").text()) { fail threw("onLimit has to be wait, switch or stop") }
+    if patch.has("backup") && !patch.at("backup").is_null() && !hit(r"^[^/\s]+\/\S+$", patch.at("backup").text()) { fail threw("backup has to be provider/model, or null") }
+    for name in switches() { if patch.has(name) && !patch.at(name).is_bool() { fail threw("$name has to be true or false") } }
+    if patch.has("compactAt") && !compactable(patch.at("compactAt")) {
+        fail threw("The Auto-compact limit has to be a whole number from ${LEAST.to_i64()} to ${MOST.to_i64()}, in thousands of tokens")
+    }
+}
+
+/// What is saved after a change. Keys this version doesn't know stay, and new ones aren't taken.
+pub fn settings_next(saved: Json, patch: Json) -> Json {
+    let next: Json = if saved.is_obj() { saved.clone() } else { obj([]) }
+    let names = switches()
+    for name in ["onLimit", "backup", "compactAt"] { names.push(name.clone()) }
+    for name in names { if patch.has(name) { next = next.with(name, patch.at(name)) } }
+    next
+}

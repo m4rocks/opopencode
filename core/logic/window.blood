@@ -1,0 +1,284 @@
+/// What windows share: the sessions open in them, the color scheme, the app's own record, and the phone's commands.
+namespace op
+
+const MOST_OPEN: u64 = 200
+/// How many closes are remembered, for windows that slept through them.
+const REMEMBERED: u64 = 500
+
+priv fn push_new(mut all: Vec<str>, one: str) { if !all.contains(one) { all.push(one.clone()) } }
+
+/// Earlier versions saved the ids alone.
+priv fn open_state() -> Json needs { Host } fails { Threw } {
+    let found = host("store.get", [s("sessions.open")])?
+    let ids = if found.is_list() { found.texts() } else { found.at("ids").texts() }
+    obj([("rev", n(found.at("rev").num() ?? 0.0)), ("ids", strs(ids)), ("closed", strs(found.at("closed").texts()))])
+}
+priv fn open_save(saved: Json, ids: Vec<str>, closed: Vec<str>) -> Json needs { Host } fails { Threw } {
+    let listed = join(ids, ",") != join(saved.at("ids").texts(), ",")
+    if !listed && join(closed, ",") == join(saved.at("closed").texts(), ",") { return saved.clone() }
+    // The clock keeps revisions growing even if the saved one is ever lost.
+    let next = (saved.at("rev").num() ?? 0.0) + 1.0
+    let clock = host("now", [])?.num() ?? 0.0
+    let rev = if next > clock { next } else { clock }
+    let state = obj([("rev", n(rev)), ("ids", strs(ids)), ("closed", strs(closed))])
+    let _ = host("store.set", [s("sessions.open"), state.clone()])?
+    if listed { let _ = host("changed", [state.without("closed")])? }
+    state
+}
+
+/// What a window reports. `given` are the tabs it has, which may be stale, so one closed since stays closed and is named
+/// in the answer's `closed`. `opened` are those the user opened just now, which wins over an earlier close. Archived
+/// sessions and subagents' stay off the list.
+pub fn open_add(given: Json, opened: Json) -> Json needs { Host } fails { Threw } {
+    let saved = open_state()?
+    let again = opened.texts()
+    let closed = [id.clone() for id in saved.at("closed").texts() if !again.contains(id)]
+    let all = saved.at("ids").texts()
+    let before = all.clone()
+    for id in again { if id.starts_with("ses_") { push_new(mut all, id) } }
+    for id in given.texts() { if id.starts_with("ses_") && !closed.contains(id) { push_new(mut all, id) } }
+    let found = host_all([("session", [s(id)]) for id in all])?
+    let ids: Vec<str> = []
+    for i in 0..all.len() {
+        let answer = found[i].at("value")
+        let session = if answer.at("data").is_null() { answer } else { answer.at("data") }
+        // One that can't be read right now keeps its place, since leaving the list closes its tabs.
+        let shown = if session.is_null() { before.contains(all[i]) } else { !session.at("time").has("archived") && !session.has("parentID") }
+        // With the list full a new one stays off it: dropping an old one would close its tabs.
+        if shown && ids.len() < MOST_OPEN { ids.push(all[i].clone()) }
+    }
+    let state = open_save(saved, ids, closed)?
+    let gone = state.at("closed").texts()
+    state.with("closed", strs([id.clone() for id in given.texts() if gone.contains(id)]))
+}
+
+pub fn open_remove(id: str) -> Json needs { Host } fails { Threw } {
+    let saved = open_state()?
+    let closed = saved.at("closed").texts()
+    if !closed.contains(id) {
+        closed.push(id.clone())
+        while closed.len() > REMEMBERED { closed = closed.slice(1, closed.len()) }
+    }
+    open_save(saved, [each.clone() for each in saved.at("ids").texts() if each != id], closed)?.without("closed")
+}
+
+priv fn scheme_valid(v: Json) -> bool {
+    let name = v.at("scheme").text()
+    (name == "light" || name == "dark" || name == "system" || name == "off") && whole(v.at("time"), 0.0, 9007199254740990.0)
+}
+priv fn newer(a: Json, than: Json) -> bool {
+    let mine = a.at("time").num() ?? 0.0
+    let other = than.at("time").num() ?? 0.0
+    mine > other || (mine == other && std.text.cmp(a.at("scheme").text(), than.at("scheme").text()) is .Greater)
+}
+priv fn scheme(name: str, time: f64) -> Json { obj([("scheme", s(name)), ("time", n(time))]) }
+priv fn bare(v: Json) -> Json { scheme(v.at("scheme").text(), v.at("time").num() ?? 0.0) }
+/// What a computer uses beyond the scheme. No plugin can set these, so the others are only told.
+priv fn look(v: Json) -> Json {
+    let out = obj([])
+    for name in ["theme", "font", "code"] { if v.at(name) is .Str(x) { out = out.with(name, s(first(x, 100))) } }
+    out
+}
+
+/// Keeps the newer of what is stored and this. One writer at a time.
+pub fn scheme_publish(next: Json) -> Json needs { Host } fails { Threw } {
+    if !scheme_valid(next) { fail threw("Invalid scheme") }
+    let old = host("store.get", [s("appearance")])?
+    if old.truthy() && !newer(next, old) { return old }
+    let _ = host("store.set", [s("appearance"), bare(next)])?
+    next.clone()
+}
+/// What another computer reads from this one.
+pub fn scheme_own() -> Json needs { Host } fails { Threw } {
+    let saved = host("store.get", [s("appearance")])?
+    if !saved.truthy() { return .Null }
+    saved.with("look", look(host("store.get", [s("appearance.look")])?))
+}
+
+/// One round for a window: takes its scheme, reads every linked computer's, keeps the newest and hands it to the ones
+/// that are behind. Reading and handing over both happen, so a link that only works one way is enough.
+pub fn scheme_sync(computers: Json, input: Json) -> Json needs { Host } fails { Threw } {
+    if !scheme_valid(input) { fail threw("Invalid scheme") }
+    let mine = bare(input)
+    if input.at("look").truthy() { let _ = host("store.set", [s("appearance.look"), look(input.at("look"))])? }
+    let stored = host("scheme.publish", [mine.clone()])?
+    // The user just chose this, or keeps this computer out: it goes past whatever was there.
+    if stored.at("scheme").text() != mine.at("scheme").text() && (input.at("edited").is_true() || mine.at("scheme").text() == "off") {
+        // The clock, but always past what it replaces, so a slow clock can't lose the change.
+        let past = (stored.at("time").num() ?? 0.0) + 1.0
+        let clock = host("now", [])?.num() ?? 0.0
+        stored = host("scheme.publish", [scheme(mine.at("scheme").text(), if clock > past { clock } else { past })])?
+    }
+    if stored.at("scheme").text() == "off" { return stored.with("peers", .List([])) }
+    let all = computers.items()
+    let found = host_all([("ask", [each.clone(), s("scheme.get"), obj([])]) for each in all])?
+    let best = bare(stored)
+    let changed = false
+    for each in found {
+        let value = each.at("value")
+        if scheme_valid(value) && value.at("scheme").text() != "off" && newer(value, best) {
+            best = bare(value)
+            changed = true
+        }
+    }
+    // Publishing may find a change the user made while the others were asked; that one is then the newest.
+    if changed { best = host("scheme.publish", [best.clone()])? }
+    let behind: Vec<u64> = []
+    for i in 0..all.len() {
+        let value = found[i].at("value")
+        // Unreachable, or kept out of it by its user. One that was never asked anything has nothing yet.
+        if found[i].has("error") || best.at("scheme").text() == "off" { continue }
+        if scheme_valid(value) && (value.at("scheme").text() == "off" || !newer(best, value)) { continue }
+        behind.push(i)
+    }
+    let handed = host_all([("ask", [all[i].clone(), s("scheme.set"), bare(best)]) for i in behind])?
+    let peers: Vec<Json> = []
+    for i in 0..all.len() {
+        let peer = obj([("name", all[i].at("name"))])
+        if found[i].has("error") { peer = peer.with("problem", found[i].at("error")) }
+        else { for (key, value) in look(found[i].at("value").at("look")).entries() { peer = peer.with(key, value.clone()) } }
+        for at in 0..behind.len() { if behind[at] == i && handed[at].has("error") { peer = peer.with("problem", handed[at].at("error")) } }
+        peers.push(move peer)
+    }
+    bare(best).with("peers", .List(move peers))
+}
+
+priv fn values(rows: Json, key: str) -> Vec<Json> { [parse(row.at("value").text()) for row in rows.items() if row.at("key").text() == key] }
+
+/// OpenCode's own "Auto-accept permissions" in the app's record, or null when it can't be told; it is never guessed.
+pub fn saved_accept(rows: Json) -> Json {
+    for row in rows.items() {
+        let saved = parse(row.at("value").text()).at("permissions")
+        if !saved.is_obj() { continue }
+        if !saved.at("autoApprove").is_bool() { return .Null }
+        return obj([("on", saved.at("autoApprove")), ("projects", .Obj([each.clone() for each in saved.at("autoApproveProjects").entries() if each.1.is_bool()]))])
+    }
+    .Null
+}
+
+priv fn tab_known(tab: Json) -> bool { tab.at("type").is_str() && (tab.at("type").text() != "session" || tab.at("sessionId").is_str()) }
+/// What the desktop app has saved about its tabs, or null at anything unexpected: a guess here could archive a snoozed session.
+pub fn saved_tabs(rows: Json) -> Json {
+    for row in rows.items() { if Json.read(row.at("value").text()).is_none() { return .Null } }
+    let settings = values(rows, "rune.settings")
+    let strips = values(rows, "tabs")
+    if settings.len() + strips.len() == 0 { return .Null }
+    let on = false
+    for each in settings {
+        if !each.is_obj() || (each.has("snoozeTabs") && !each.at("snoozeTabs").is_bool()) { return .Null }
+        if each.at("snoozeTabs").is_true() { on = true }
+    }
+    let tabs: Vec<str> = []
+    for strip in strips {
+        let found: Vec<Json> = if strip.is_list() { strip.items() } else { [strip.clone()] }
+        for tab in found {
+            if !tab_known(tab) { return .Null }
+            if tab.at("type").text() == "session" { tabs.push(tab.at("sessionId").text()) }
+        }
+    }
+    let snoozed: Vec<str> = []
+    for away in values(rows, "rune.snoozedTabs") {
+        if away.is_null() { continue }
+        on = true
+        let found: Vec<Json> = if away.is_list() { away.items() } else { [away.clone()] }
+        for each in found {
+            if !tab_known(each.at("tab")) || !each.at("tab").at("sessionId").is_str() { return .Null }
+            snoozed.push(each.at("tab").at("sessionId").text())
+        }
+    }
+    obj([("on", b(on)), ("snoozed", strs(snoozed)), ("tabs", strs(tabs))])
+}
+
+// Slash commands for the phone, whose app shows no plugin windows. They ask with a form, and no model is involved.
+const BAR: u64 = 10
+priv fn choice(title: str, description: str, options: Vec<str>) -> Json {
+    obj([("key", s("answer")), ("type", s("string")), ("title", s(title)), ("description", s(description)), ("required", b(true)), ("custom", b(false)), ("options", .List([obj([("value", s(each)), ("label", s(each))]) for each in options]))])
+}
+/// The phone's app shows a form as plain text, so a limit is drawn with characters.
+priv fn drawn(name: str, window: Json, left: bool, now: f64) -> str {
+    let used = window.at("used").num() ?? 0.0
+    let raw = round(if left { 100.0 - used } else { used })
+    let share = if raw < 0.0 { 0.0 } else if raw > 100.0 { 100.0 } else { raw }
+    let near = round(share / 10.0).to_u64()
+    // Only an empty or full one looks it.
+    let filled = if share == 0.0 { 0 } else if share == 100.0 { BAR } else if near < 1 { 1 } else if near > BAR - 1 { BAR - 1 } else { near }
+    let reset = if window.at("resetsAt") is .Num(x) { " resets in ${duration(x - now)}" } else { "" }
+    "$name: ${share.to_i64()}% ${if left { "left" } else { "used" }}\n${std.text.repeat("▰", filled)}${std.text.repeat("▱", BAR - filled)}$reset"
+}
+/// "Gemini Models, week" is long for a phone.
+priv fn short(label: str) -> str {
+    let at = std.text.find_fold_from(label, " models, ", 0) ?? label.len()
+    if at == label.len() { label.clone() } else { "${label[0..at]}, ${label[at + 9..]}" }
+}
+
+/// Each plan's limits: all of them, or only the one that stops the agent first.
+pub fn limit_lines(plans: Json, left: bool, every: bool, now: f64) -> str {
+    let out: Vec<str> = []
+    for plan in plans.items() {
+        let windows = plan.at("windows").items()
+        let name = plan.at("name").text()
+        if windows.len() == 0 { continue }
+        if every {
+            let lines: Vec<str> = [std.text.upper(name)]
+            for each in windows { lines.push(drawn(short(each.at("label").text()), each, left, now)) }
+            out.push(join(lines, "\n"))
+            continue
+        }
+        let worst = windows[0].clone()
+        for each in windows { if (each.at("used").num() ?? 0.0) > (worst.at("used").num() ?? 0.0) { worst = each.clone() } }
+        out.push(drawn("$name, ${short(worst.at("label").text())}", worst, left, now))
+    }
+    for plan in plans.items() { if plan.at("windows").len() == 0 { out.push("${plan.at("name").text()}: ${plan.at("error").str() ?? "Nothing known yet"}") } }
+    if out.len() == 0 { "No connected plan tells its limits." } else { join(out, "\n\n") }
+}
+
+priv fn form(id: str, title: str, fields: Vec<Json>) -> Json needs { Host } fails { Threw } { host("ask", [s(id), s(title), .List(fields.clone())])? }
+
+pub fn command_limits(id: str) needs { Host } fails { Threw } {
+    let plans = host("limits", [b(false)])?
+    let every = false
+    loop {
+        let more = ""
+        for plan in plans.items() { if plan.at("windows").len() > 1 { more = if every { "Overview" } else { "Every limit" } } }
+        let options: Vec<str> = if more == "" { [] } else { [more.clone()] }
+        options.push("Refresh")
+        options.push("Close")
+        let lines = limit_lines(plans, host("showLeft", [])?.is_true(), every, host("now", [])?.num() ?? 0.0)
+        let answer = form(id, "Plan limits", [choice("Plan limits", lines, options)])?.at("answer").text()
+        if answer == "Refresh" { plans = host("limits", [b(true)])? }
+        else if answer != "" && answer == more { every = !every }
+        else { return }
+    }
+}
+
+pub fn command_permissions(id: str) needs { Host } fails { Threw } {
+    let now = host("switches.get", [obj([("sessionID", s(id))])])?
+    let auto = now.at("auto").is_true()
+    let fields: Vec<Json> = [obj([("key", s("auto")), ("type", s("boolean")), ("title", s("Auto-accept permissions")), ("description", s("Answers what the agent would ask you.")), ("default", b(auto))])]
+    if now.at("problem").is_null() || now.at("lock").is_true() {
+        fields.push(obj([("key", s("lock")), ("type", s("boolean")), ("title", s("Only write in this project")), ("description", s("The agent and its commands can't change files anywhere else.")), ("default", now.at("lock"))]))
+    }
+    let answer = form(id, "Permissions of this session", fields)?
+    let change = obj([("sessionID", s(id))])
+    // Left as it was, a session that follows OpenCode's own setting goes on doing so.
+    if answer.at("auto").is_bool() && answer.at("auto").is_true() != auto { change = change.with("auto", answer.at("auto")) }
+    if answer.at("lock").is_bool() && answer.at("lock").is_true() != now.at("lock").is_true() { change = change.with("lock", answer.at("lock")) }
+    if change.len() > 1 { let _ = host("switches.set", [move change])? }
+}
+
+pub fn command_move(id: str, said: str) needs { Host } fails { Threw } {
+    let names = [each.at("name").text() for each in host("computers.list", [])?.items()]
+    if names.len() == 0 {
+        let _ = form(id, "Move this session", [choice("Move this session", "No computer is linked yet. Link one in OpenCode on your computer: Settings, Server, Linked computers.", ["OK"])])?
+        return
+    }
+    let target = ""
+    for name in names { if target == "" && std.text.lower(name) == std.text.lower(trim(said)) { target = name.clone() } }
+    if target == "" {
+        let options = names.clone()
+        options.push("Cancel")
+        target = form(id, "Move this session", [choice("Move this session to", "Its conversation and uncommitted changes go along. Once it has arrived, the session is deleted here. The files stay.", options)])?.at("answer").text()
+    }
+    if names.contains(target) { let _ = host("moves.send", [s(id), s(target)])? }
+}
+pub fn command_failed(id: str, title: str, why: str) needs { Host } fails { Threw } { let _ = form(id, title, [choice(title, "That didn't work: $why", ["OK"])])? }

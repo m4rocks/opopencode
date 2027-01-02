@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 
+import { blood } from "./core.ts";
 import * as format from "./lsp/format.ts";
 import { type Server, serverFor } from "./lsp/server.ts";
 import { isInside, type Language, LANGUAGES, languageNamed, languageOf, someFile, startFor, usable } from "./lsp/servers.ts";
@@ -14,7 +15,6 @@ const real = (path: string) => { try { return realpathSync.native(path); } catch
 /** How long an edit may wait for what it broke, in milliseconds. What comes too late is told after the next one. */
 export const PATIENCE = { before: 1_500, after: 3_000 };
 const EDITS = new Set(["edit", "write", "patch"]);
-const SHOWN = 10;
 
 /** What the language servers installed here are used for: tools, and telling an agent at once what its edit broke. */
 export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): Promise<void>; after(event: Json): Promise<void> } {
@@ -132,7 +132,7 @@ export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): 
     const timer = setTimeout(() => { stop.abort(); resolve(null); }, patience);
     errorsIn(file, stop.signal).catch(() => null).then((found) => { clearTimeout(timer); resolve(found); });
   });
-  const messageOf = (each: Json) => String(each.message?.value ?? each.message);
+  const messagesOf = (found: Json[] | null | undefined): string[] | null => (found ? blood("lsp.errors", [found]) : null);
   const here = new Set<Language | undefined>(languages.map((each) => each.language));
   /** A language whose first files came after the plugin has no server yet when it looks. */
   const served = (language: Language | undefined) => {
@@ -142,12 +142,8 @@ export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): 
   /** The files of an edit that a server here knows, each with where it was before. */
   const edited = (event: Json): { file: string; was: string }[] => {
     if (!EDITS.has(event.tool) || event.codemode) return [];
-    const named: { path: unknown; was: unknown }[] = [];
-    if (event.tool !== "patch") named.push({ path: event.input?.path, was: event.input?.path });
-    else for (const [, kind, path] of String(event.input?.patchText ?? "").matchAll(/^\*\*\* (Add File|Update File|Move to): (.+)$/gm)) {
-      if (kind === "Move to" && named.length > 0) named.push({ path: path!.trim(), was: named.at(-1)!.path });
-      else named.push({ path: path!.trim(), was: path!.trim() });
-    }
+    const own = event.input?.path;
+    const named: { path: unknown; was: unknown }[] = event.tool === "patch" ? blood("lsp.patched", [String(event.input?.patchText ?? "")]) : [{ path: own, was: own }];
     const files = new Map<string, string>();
     for (const { path, was } of named) {
       const file = typeof path === "string" ? real(resolve(project, path)) : null;
@@ -163,7 +159,7 @@ export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): 
       const files = edited(event);
       if (files.length === 0) return;
       // Read anew each time: a command or a person may have changed the file since.
-      const found = await Promise.all(files.map(async ({ file, was }) => [was, late.has(file) ? null : (await soon(file, PATIENCE.before))?.map(messageOf) ?? null] as const));
+      const found = await Promise.all(files.map(async ({ file, was }) => [was, late.has(file) ? null : messagesOf(await soon(file, PATIENCE.before))] as const));
       baselines.set(event.id, new Map(found.flatMap(([was, errors]) => [[was, errors], [real(was) ?? was, errors]])));
       // An edit that was refused never gets to `after`.
       if (baselines.size > 100) baselines.delete(baselines.keys().next().value!);
@@ -179,14 +175,12 @@ export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): 
         late.delete(file);
         // A file that wasn't there had no errors.
         const known = before?.has(was) ? before.get(was)! : before?.has(file) ? before.get(file)! : [];
-        const old = [...(known ?? [])];
-        const own = found.filter((each) => { const at = old.indexOf(messageOf(each)); if (at >= 0) old.splice(at, 1); return at < 0; });
+        const own: string[] = blood("lsp.new", [shown(file), found, known ?? []]);
         if (known === null && own.length > 0) sure = false;
-        return own.map((each) => `- ${shown(file)}:${each.range.start.line + 1}:${each.range.start.character + 1} ${messageOf(each).replace(/\s*\n\s*/g, " ")}`);
+        return own;
       }))).flat();
       if (said.length === 0) return;
-      const title = sure ? "New errors after this edit:" : "Errors in what was edited, some maybe older than this edit:";
-      const text = `${title}\n${said.slice(0, SHOWN).join("\n")}${said.length > SHOWN ? `\n… and ${said.length - SHOWN} more` : ""}`;
+      const text: string = blood("lsp.note", [said, sure]);
       const { content } = event.result;
       event.result = { ...event.result, content: typeof content === "string" ? `${content}\n\n${text}` : [...(content ?? []), { type: "text", text }] };
     }),

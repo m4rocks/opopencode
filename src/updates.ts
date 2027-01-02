@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ask, type Computer, type Computers, plugin } from "./computers.ts";
+import { blood, flow, type Hands } from "./core.ts";
 import { ownServer } from "./move.ts";
 import { run } from "./run.ts";
 
@@ -41,7 +42,6 @@ const shared: SharedUpdates = ((globalThis as Json).__opopencode_updates ??= { j
 const LAST_KEY = "updates.last";
 const GIT_TTL = 30_000;
 const LATEST_TTL = 60_000;
-const OUTPUT_TAIL = 2_000;
 const CHOICES = ["all", "opencode", "plugin"] as const;
 type Choice = (typeof CHOICES)[number];
 
@@ -69,25 +69,9 @@ export interface UpdateOptions {
 }
 
 /** Whether `latest` is a newer version than `current`. Dev and non-numeric versions never count. */
-export function newerVersion(current: string, latest: string): boolean {
-  if (latest === "" || latest === current) return false;
-  const parts = (value: string) => value.replace(/^v/, "").split("-")[0]!.split(".").map((part) => (/^\d+$/.test(part) ? Number(part) : NaN));
-  const [a, b] = [parts(current), parts(latest)];
-  if ([...a, ...b].some((part) => Number.isNaN(part))) return false;
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const [x, y] = [a[i] ?? 0, b[i] ?? 0];
-    if (x !== y) return y > x;
-  }
-  return false;
-}
+export const newerVersion = (current: string, latest: string): boolean => blood("updates.newer", [current, latest]);
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-const tail = (text: string): string => {
-  const clean = text.trim();
-  return clean.length <= OUTPUT_TAIL ? clean : `…${clean.slice(-(OUTPUT_TAIL - 1))}`;
-};
-const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? "" : "s"}`;
-const firstLine = (text: string): string => text.trim().split(/\r?\n/)[0] ?? "";
 
 async function defaultLatest(version: string, channel: string): Promise<string | null> {
   // The same fixed release endpoint and query as OpenCode's CLI updater, packages/cli/src/services/updater.ts:326-330.
@@ -163,53 +147,20 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
     } catch { return "unknown"; }
   }
 
-  async function computeGit(fetchRemote: boolean): Promise<PluginState> {
-    const version = await readPluginVersion();
-    const fail = (state: PluginGit["state"], reason: string): PluginState =>
-      ({ version, git: { state, ahead: 0, behind: 0, canPull: false, message: reason } });
-    const call = async (args: string[], timeout = 30_000) => {
-      try { return await git(args, timeout); } catch (error) { return { code: 1, stdout: "", stderr: message(error) }; }
-    };
-    // OpenCode updates what it installed itself.
-    const installed = await packageOf("GET", "/api/plugin").catch(() => null);
-    if (installed !== null) {
-      try {
-        const outdated = (await packageOf("POST", "/api/plugin/check", { target: installed.target }))?.outdated === true;
-        return { version, git: { state: outdated ? "behind" : "up-to-date", ahead: 0, behind: outdated ? 1 : 0, canPull: outdated, message: outdated ? "update available" : "up to date" } };
-      } catch (error) { return fail("error", `couldn't check for a new version: ${message(error)}`); }
-    }
-    // The checkout's own top, not one the folder happens to be in, such as a home folder kept in git.
-    const within = await call(["rev-parse", "--show-prefix"]);
-    if (within.code !== 0 || within.stdout.trim() !== "") return fail("not-git", "not a git checkout; update it where it was installed");
-    const status = await call(["status", "--porcelain"]);
-    if (status.code !== 0) return fail("error", `couldn't check its git checkout: ${firstLine(status.stderr || status.stdout) || "git failed"}`);
-    if (status.stdout.trim() !== "") return fail("changed", "local changes; not updated automatically");
-    const upstream = await call(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
-    if (upstream.code !== 0) return fail("no-upstream", "no upstream branch; can't tell if it's up to date");
-    if (fetchRemote) {
-      const fetched = await call(["fetch", "--quiet"], 30_000);
-      if (fetched.code !== 0) return fail("error", `couldn't check its git remote: ${firstLine(fetched.stderr || fetched.stdout) || "git fetch failed"}`);
-    }
-    const count = async (range: string): Promise<number> => {
-      const ran = await call(["rev-list", "--count", range]);
-      const value = Number.parseInt(ran.stdout.trim(), 10);
-      return ran.code === 0 && Number.isFinite(value) ? value : 0;
-    };
-    const [behind, ahead] = await Promise.all([count("HEAD..@{u}"), count("@{u}..HEAD")]);
-    if (ahead > 0) {
-      const both = behind > 0 ? ` and ${plural(behind, "new commit")}` : "";
-      return { version, git: { state: "unpushed", ahead, behind, canPull: false, message: `has ${plural(ahead, "unpushed commit")}${both}; not updated automatically` } };
-    }
-    if (behind > 0) return { version, git: { state: "behind", ahead, behind, canPull: true, message: `update available: ${plural(behind, "new commit")} (git pull --ff-only)` } };
-    return { version, git: { state: "up-to-date", ahead: 0, behind: 0, canPull: false, message: "up to date" } };
-  }
+  const hands: Hands = {
+    "plugin.version": readPluginVersion, package: packageOf, git, own, now, latest: latestFn, upgrade: upgradeFn, restart: restartFn,
+    ask: (computer, method, path, body, timeout) => askFn(computer, method, path, body ?? undefined, timeout), plugin: pluginFn,
+    "git.seen": (value: PluginState | null) => { const remote = remoteFor(); if (value === null) delete remote.git; else remote.git = { value, at: now() }; },
+    last: (last: Last) => writeLast({ ...last, at: now() }), restarting: () => { const { job } = remoteFor(); if (job !== null) job.phase = "restarting"; },
+    patience: () => ({ restart: restartTimeoutMs, upgrade: upgradeTimeoutMs }), pause: () => sleep(pollMs),
+  };
 
   async function pluginState(refresh: boolean): Promise<PluginState> {
     const remote = remoteFor();
     const version = await readPluginVersion();
     const cached = remote.git;
     if (!refresh && cached !== undefined && now() - cached.at < GIT_TTL && cached.value.version === version) return cached.value;
-    const value = await computeGit(true);
+    const value: PluginState = await flow("updates.plugin", [true], hands);
     remote.git = { value, at: now() };
     return value;
   }
@@ -220,19 +171,7 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
     const key = `${version}|${channel}`;
     const remote = remoteFor();
     if (!refresh && remote.latest !== undefined && remote.latest.key === key && now() - remote.latest.at < LATEST_TTL) return remote.latest.value;
-    let value: { latest: string | null; available: boolean | null; error: string | null };
-    if (channel === "local" || version === "local" || !/^\d+\.\d+/.test(version)) {
-      value = { latest: null, available: null, error: "this copy runs from a source checkout or dev build and doesn't update itself" };
-    } else {
-      try {
-        const latest = await latestFn(version, channel);
-        value = latest === null
-          ? { latest: null, available: null, error: "OpenCode's update service didn't name a version" }
-          : { latest, available: newerVersion(version, latest), error: null };
-      } catch (error) {
-        value = { latest: null, available: null, error: `couldn't reach OpenCode's update service: ${message(error)}` };
-      }
-    }
+    const value = await flow("updates.latest", [version, channel], hands);
     remote.latest = { key, value, at: now() };
     return value;
   }
@@ -254,84 +193,20 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
     const remote = remoteFor();
     if (remote.job !== null) return { started: false, text: "An OpenCode update is already running on this computer." };
     const from = String(app.version ?? "unknown");
-    const job: NonNullable<RemoteState["job"]> = { kind: "opencode", phase: "upgrading", startedAt: now() };
-    remote.job = job;
-    void (async () => {
-      try {
-        const ran = await upgradeFn();
-        const output = tail(ran.output);
-        if (ran.code !== 0) {
-          await writeLast({ kind: "opencode", ok: false, from, at: now(), text: output || `OpenCode's updater exited with code ${ran.code}` });
-          remote.job = null;
-          return;
-        }
-        const skipped = /upgrade skipped|already installed/i.test(output);
-        // Write the outcome before the restart stops this process; the new process reads it from storage.
-        await writeLast({ kind: "opencode", ok: true, restarting: true, skipped, from, at: now(), text: output });
-        job.phase = "restarting";
-        await restartFn();
-        remote.job = null;
-      } catch (error) {
-        await writeLast({ kind: "opencode", ok: false, from, at: now(), text: `OpenCode's update failed: ${message(error)}` });
-        remote.job = null;
-      }
-    })();
+    remote.job = { kind: "opencode", phase: "upgrading", startedAt: now() };
+    void flow("updates.upgrade", [from], hands).catch(() => {}).finally(() => { remote.job = null; });
     return { started: true };
   }
 
   async function pullPlugin(): Promise<Json> {
     const running = shared.pulling.get(pluginDir);
     if (running !== undefined) return running;
-    const work = (async (): Promise<Json> => {
-      const remote = remoteFor();
-      const before = await computeGit(true);
-      remote.git = { value: before, at: now() };
-      const version = before.version;
-      if (!before.git.canPull) return { ok: true, updated: false, skipped: true, version, state: before.git.state, message: before.git.message };
-      const installed = await packageOf("GET", "/api/plugin").catch(() => null);
-      if (installed !== null) {
-        try { await own("POST", "/api/plugin/update", { targets: [installed.target] }); }
-        catch (error) { return { ok: false, updated: false, version, text: message(error) }; }
-        delete remote.git;
-        return { ok: true, updated: true, version: "the newest version", from: version };
-      }
-      let pulled: { code: number | null; stdout: string; stderr: string };
-      try { pulled = await git(["pull", "--ff-only"], 120_000); }
-      catch (error) { return { ok: false, updated: false, version, text: `git pull --ff-only failed: ${message(error)}` }; }
-      if (pulled.code !== 0) {
-        return { ok: false, updated: false, version, text: `git pull --ff-only failed: ${tail([pulled.stderr, pulled.stdout].filter(Boolean).join("\n")) || `git exited with code ${pulled.code}`}` };
-      }
-      const after = await computeGit(false);
-      remote.git = { value: after, at: now() };
-      return { ok: true, updated: true, version: after.version, from: version };
-    })().finally(() => shared.pulling.delete(pluginDir));
+    const work = flow("updates.pull", [], hands).finally(() => shared.pulling.delete(pluginDir));
     shared.pulling.set(pluginDir, work);
     return work;
   }
 
-  /** How many sessions run on that computer now; "unknown" when it answered badly, "unreachable" when it didn't answer. */
-  async function activeOn(computer: Computer): Promise<number | "unknown" | "unreachable"> {
-    try {
-      const answer = await askFn(computer, "GET", "/api/session/active", undefined, 8_000);
-      return Object.keys(answer?.data ?? {}).length;
-    } catch (error) {
-      return /can't be reached/.test(message(error)) ? "unreachable" : "unknown";
-    }
-  }
-
-  async function needsConfirm(all: Computer[]): Promise<{ name: string; sessions: number | null }[]> {
-    const checks = await Promise.all(all.map(async (computer) => ({ name: computer.name, active: await activeOn(computer) })));
-    return checks
-      .filter((each) => each.active === "unknown" || (typeof each.active === "number" && each.active > 0))
-      .map((each) => ({ name: each.name, sessions: typeof each.active === "number" ? each.active : null }));
-  }
-
-  function explain(error: unknown, name: string): string {
-    const text = message(error);
-    if (text.includes("rpc.method_not_found")) return `OPopencode on ${name} is too old to update from here. Update it there first.`;
-    if (text.includes("doesn't have OPopencode")) return `OPopencode isn't running on ${name}.`;
-    return text;
-  }
+  const needsConfirm = (all: Computer[]): Promise<{ name: string; sessions: number | null }[]> => flow("updates.confirm", [all], hands);
 
   function publicJob(name: string): Job | null {
     const found = shared.jobs.get(jobKey(name));
@@ -363,153 +238,12 @@ export function updateHandlers(ctx: Json, computers: Computers, options: UpdateO
   }
 
   async function runJob(job: Job, computer: Computer, choice: Choice): Promise<void> {
-    let ok = true;
-    if (choice === "all" || choice === "plugin") {
-      job.phase = "plugin";
-      job.text = `Updating OPopencode on ${computer.name}…`;
-      try {
-        const answer = await pluginFn(computer, "updates.plugin", {}, 150_000);
-        if (answer.ok === false) {
-          ok = false;
-          addLine(job, `Couldn't update OPopencode on ${computer.name}: ${answer.text || "git pull --ff-only failed"}`);
-        } else if (answer.updated) {
-          addLine(job, answer.from && answer.from !== answer.version
-            ? `Updated OPopencode on ${computer.name} from ${answer.from} to ${answer.version}.`
-            : `Pulled OPopencode on ${computer.name} (version ${answer.version}).`);
-        } else {
-          addLine(job, `OPopencode on ${computer.name} ${pulledNote(answer) || "is already up to date"}.`);
-        }
-      } catch (error) {
-        ok = false;
-        addLine(job, `Couldn't update OPopencode on ${computer.name}: ${explain(error, computer.name)}`);
-      }
-    }
-    if (choice === "all" || choice === "opencode") {
-      job.phase = "opencode-upgrade";
-      job.text = `Updating OpenCode on ${computer.name}…`;
-      const result = await updateOpenCode(job, computer);
-      addLine(job, result.text);
-      if (!result.ok) ok = false;
-    }
-    finish(job, ok);
-  }
-
-  function pulledNote(answer: Json): string {
-    switch (answer.state) {
-      case "changed": return "has local changes, so it was left as it is";
-      case "unpushed": return "has unpushed commits, so it was left as it is";
-      case "not-git": return "isn't a git checkout, so update it where it was installed";
-      case "no-upstream": return "has no upstream branch, so git pull can't update it";
-      case "error": return `couldn't check its git checkout: ${String(answer.message ?? "").replace(/^couldn't check its git checkout: /, "")}`;
-      default: return "is already up to date";
-    }
-  }
-
-  async function updateOpenCode(job: Job, computer: Computer): Promise<{ ok: boolean; text: string }> {
-    let before: Json;
-    try { before = await askFn(computer, "GET", "/api/info", undefined, 8_000); }
-    catch (error) { return { ok: false, text: `Couldn't reach ${computer.name}: ${message(error)}` }; }
-    let baselineAt = 0;
-    try {
-      const state = await pluginFn(computer, "updates.state", { refresh: false }, 30_000);
-      baselineAt = typeof state?.last?.at === "number" ? state.last.at : 0;
-      const started = await pluginFn(computer, "updates.opencode", {}, 20_000);
-      if (started?.started === false) return { ok: false, text: started.text || `An OpenCode update is already running on ${computer.name}.` };
-    } catch (error) {
-      return { ok: false, text: `Couldn't update OpenCode on ${computer.name}: ${explain(error, computer.name)}` };
-    }
-
-    const startedAt = now();
-    let restartSeenAt: number | null = null;
-    let skipped = false;
-    const startRestartClock = () => {
-      if (restartSeenAt !== null) return;
-      restartSeenAt = now();
-      job.phase = "opencode-restart";
-      job.text = `Restarting OpenCode on ${computer.name}…`;
-    };
-
-    for (;;) {
-      let info: Json = null;
-      try { info = await askFn(computer, "GET", "/api/info", undefined, 5_000); } catch {}
-      if (info !== null && typeof info.version === "string") {
-        const changed = info.version !== before.version || (info.pid !== undefined && before.pid !== undefined && info.pid !== before.pid);
-        if (changed) {
-          return {
-            ok: true,
-            text: info.version !== before.version
-              ? `Updated OpenCode on ${computer.name} from ${before.version} to ${info.version}.`
-              : skipped
-                ? `OpenCode on ${computer.name} was already the newest version (${info.version}).`
-                : `OpenCode on ${computer.name} restarted on version ${info.version}.`,
-          };
-        }
-        // Still the old process: see what its updater says, so a failure is shown without waiting for the timeout.
-        try {
-          const state = await pluginFn(computer, "updates.state", { refresh: false }, 5_000);
-          if (state?.job?.kind === "opencode") {
-            job.phase = state.job.phase === "restarting" ? "opencode-restart" : "opencode-upgrade";
-            job.text = state.job.phase === "restarting" ? `Restarting OpenCode on ${computer.name}…` : `Updating OpenCode on ${computer.name}…`;
-            if (state.job.phase === "restarting") startRestartClock();
-          }
-          const last = state?.last;
-          if (last !== null && last !== undefined && last.kind === "opencode" && (last.at ?? 0) > baselineAt) {
-            if (last.ok === false) return { ok: false, text: `Couldn't update OpenCode on ${computer.name}: ${last.text || "the updater failed"}` };
-            skipped ||= last.skipped === true;
-            if (last.restarting || last.ok === true) startRestartClock();
-          }
-        } catch {}
-      } else {
-        startRestartClock();
-      }
-
-      const current = now();
-      if (restartSeenAt !== null && current - restartSeenAt >= restartTimeoutMs) {
-        const seconds = Math.round(restartTimeoutMs / 100) / 10;
-        return {
-          ok: false,
-          text: info !== null
-            ? `OpenCode on ${computer.name} didn't restart (it still answers as version ${info.version}). Restart it there by hand.`
-            : `OpenCode on ${computer.name} didn't come back within ${seconds} seconds of restarting. It may still be starting; check it there.`,
-        };
-      }
-      if (current - startedAt >= upgradeTimeoutMs) {
-        return { ok: false, text: `Updating OpenCode on ${computer.name} didn't finish within ${Math.round(upgradeTimeoutMs / 60_000)} minutes.` };
-      }
-      await sleep(pollMs);
-    }
+    finish(job, await flow("updates.job", [computer, choice], { ...hands, job: (now: Partial<Job>) => { Object.assign(job, now); }, "job.line": (line: string) => { addLine(job, line); } }));
   }
 
   async function list(input: Json): Promise<Json> {
-    const refresh = input?.refresh === true;
     const all = await computers.list();
-    return Promise.all(all.map(async (computer) => {
-      const [infoR, activeR, stateR] = await Promise.allSettled([
-        askFn(computer, "GET", "/api/info", undefined, 8_000),
-        activeOn(computer),
-        pluginFn(computer, "updates.state", { refresh }, 30_000),
-      ]);
-      const info = infoR.status === "fulfilled" ? (infoR.value as Json) : null;
-      const active = activeR.status === "fulfilled" && typeof activeR.value === "number" ? activeR.value : null;
-      const job = publicJob(computer.name);
-      if (stateR.status === "fulfilled") {
-        const state = stateR.value as Json;
-        return {
-          name: computer.name, url: computer.url, active, job,
-          opencode: { version: info?.version ?? state.opencode.version, latest: state.opencode.latest, available: state.opencode.available, error: state.opencode.error ?? null },
-          plugin: state.plugin,
-        };
-      }
-      const error = explain(stateR.reason, computer.name);
-      return {
-        name: computer.name, url: computer.url, active, job, error,
-        opencode: {
-          version: info?.version ?? null, latest: null, available: null,
-          error: info ? "update OPopencode there first to check and update OpenCode from here" : null,
-        },
-        plugin: null,
-      };
-    }));
+    return flow("updates.list", [all, all.map((computer) => publicJob(computer.name)), input?.refresh === true], hands);
   }
 
   function choiceOf(input: unknown): Choice {

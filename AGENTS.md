@@ -1,12 +1,12 @@
 # OPopencode
 
-An OpenCode 2.7 plugin with two halves. `src/` is the server half and `gui/` is the desktop half. `web/` is the GitHub page, which the build bundles into `gui/github.page.js`. The table at the end of `README.md` says what each file holds.
+An OpenCode 2.7 plugin with two halves. `src/` is the server half, whose decisions are written in Blood in `core/`, and `gui/` is the desktop half. `web/` is the GitHub page, which the build bundles into `gui/github.page.js`. The table at the end of `README.md` says what each file holds.
 
 ## The OpenCode you run in is the user's own
 
 It loads the released plugin (`github:m4rocks/opopencode#release`), not this checkout. Try changes in the dev OpenCode:
 
-- `npm run dev` opens a second OpenCode window with this checkout's plugin. Saving in `src/`, `web/` or `gui/` rebuilds and reloads it. Closing the window or pressing Ctrl+C stops it.
+- `npm run dev` opens a second OpenCode window with this checkout's plugin. Saving in `core/`, `src/`, `web/` or `gui/` rebuilds and reloads it. Closing the window or pressing Ctrl+C stops it.
 - `npm run dev -- --no-window` starts only its server. Agents should use this unless the window matters, and run it in the background.
 - The server is at `http://127.0.0.1:4597`. The user name is `opencode` and the password is in `.dev/password`, new at each start. Don't print it.
 - To call a method of the plugin, send `POST /api/rpc/opopencode/<method>?location[directory]=<absolute path of the scratch project>` with the body `{"input":{}}`.
@@ -24,6 +24,8 @@ Never do these to the user's own OpenCode:
 
 ## Checks
 
+- `npm run build` comes first: the tests use `dist/core.wasm`. After a change in `core/`, `node scripts/core.mjs` is enough. Don't build while tests run, as the build empties `dist/`.
+- `npm run check:core` and `npm run test:core` check and test `core/`.
 - `npm run check` checks the types of `src/`, `web/`, `test/` and `gui/`.
 - `npm run test:quick` runs all tests but the slow ones of moving a session. Run `npm test` after changing `src/move.ts` and before a release.
 - `node --test test/<name>.test.ts` runs one file.
@@ -32,6 +34,11 @@ Never do these to the user's own OpenCode:
 
 ## Code
 
+- A rule, a decision or a sentence the user reads belongs in `core/logic/`. `src/` holds what needs JavaScript: files, programs, OpenCode's API, locks and shared state.
+- To add something to the core, write it in `core/logic/`, name it in `dispatch` in `main.blood`, and run `node scripts/core.mjs`, which writes `src/core-names.ts`. A wrong name then fails `npm run check`.
+- `blood(name, args)` answers at once. `flow(name, args, hands)` may wait, and `hands` are the things the core may ask JavaScript to do.
+- In the core, patterns go through `re`, which reads them as JavaScript does, and white space through `trim`. Blood's own count other characters. For something dangerous use `danger`, which counts a search that took too long as found.
+- All files of `core/logic/` share one namespace, so names must be unique. Read Blood's skill (`skills/blood/SKILL.md` in its repository) before writing it.
 - Node runs the `.ts` files directly. Import with the `.ts` ending, and use only syntax that can be erased: no enums, namespaces or parameter properties.
 - `gui/*.js` is plain CommonJS with JSDoc types, and is not bundled.
 - The plugin has no runtime dependencies. Ask before adding any package.

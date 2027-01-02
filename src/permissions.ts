@@ -9,6 +9,7 @@ import { rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { blood, flow, type Hands, type CoreName } from "./core.ts";
 import * as block from "./write-block.ts";
 
 type Json = any;
@@ -33,15 +34,6 @@ interface Shared {
 const shared: Shared = ((globalThis as Json).__opopencode_permissions3 ??= { changes: Promise.resolve(), roots: new Map(), calls: new Map(), listeners: new Set() });
 
 const KEY = "permissions";
-const OFF: Choice = { auto: null, lock: false };
-/** Decisions that are the user's alone, whatever is switched on. */
-const ASKED = new Set(["question", "artifact_publish", "handoff"]);
-/** What the lock understands. Anything else, such as an MCP server's tool, runs outside it, so it asks unless auto-accept is on. */
-const KNOWN = new Set(["read", "glob", "grep", "list", "edit", "shell", "external_directory", "webfetch", "websearch", "subagent", "skill", "todowrite", "question", "execute", "lsp"]);
-/** With these an agent could go on without the lock: in another session, on another computer, or in a folder whose plugins OpenCode then runs. Auto-accept doesn't answer them. */
-const ESCAPES = new Set(["opencode_session_create", "opencode_session_prompt", "opencode_session_move", "opopencode_computer"]);
-const WRITERS = new Set(["edit", "write", "patch", "apply_patch"]);
-
 /** Called when a switch changed, so a running agent process can be restarted under it. */
 export const onChange = (listener: () => void) => { shared.listeners.add(listener); return () => void shared.listeners.delete(listener); };
 
@@ -50,41 +42,32 @@ export function permissions(ctx: Json) {
   // Read each time: another OpenCode on this computer, such as one in a terminal, keeps its choices in the same place.
   const stored = async (): Promise<Stored> => {
     const found = await ctx.storage.get(KEY);
-    // Earlier versions kept one for each project: the latest counts from now on, for all.
-    const last = Object.values<Json>(found?.folders ?? {}).sort((a, b) => b.time - a.time)[0];
-    const all: Stored = { sessions: { ...found?.sessions }, next: { ...(found?.next ?? { ...(last ? { auto: last.auto, lock: last.lock } : OFF), time: Date.now() }) } };
-    // Kept at once: read anew, a later time would leave out the chats started until then.
-    if (found?.next === undefined && last) await ctx.storage.set(KEY, all);
+    const { all, keep } = blood("permissions.stored", [found ?? null, Date.now()]);
+    if (keep) await ctx.storage.set(KEY, all);
     return all;
   };
-  const change = <T>(work: (all: Stored) => T): Promise<T> => {
-    const next = shared.changes.catch(() => {}).then(async () => { const all = await stored(); const result = work(all); await ctx.storage.set(KEY, all); return result; });
+  /** Has Blood make the choices anew from those stored now. */
+  const change = (name: CoreName, ...args: Json[]): Promise<Stored> => {
+    const next = shared.changes.catch(() => {}).then(async () => { const all = blood(name, [await stored(), ...args]); await ctx.storage.set(KEY, all); return all; });
     shared.changes = next;
     return next;
   };
   const session = async (id: string) => { const found = await ctx.session.get({ sessionID: id }); return found?.data ?? found; };
 
+  const hands: Hands = {
+    stored, change, root: (id, root) => { shared.roots.set(id, root); }, roots: () => Object.fromEntries(shared.roots),
+    session: async (id) => { const info = await session(id); return info ? { parentID: info.parentID, directory: info.location?.directory, created: Number(new Date(info.time?.created)) } : null; },
+    call: (id) => shared.calls.get(id),
+    waiting: async (id) => { const found = await ctx.permission.list({ sessionID: id }); return (found?.data ?? found).map((each: Json) => each.action); },
+    real: (at, path) => block.real(resolve(at, path)), within: block.within, rules: (dir, id) => block.rulesFor(dir, id), movable: block.movable, plainWorktrees: block.plainWorktrees,
+    letGo: (rules, at, path) => { block.letGo(rules, resolve(at, path)); }, recheck: () => { block.recheck(); }, useless: block.useless,
+    // The Plan agent's own folder for its plans.
+    outside: (rules, at, path) => block.outsideRules(rules, resolve(at, path), [join(homedir(), ".opencode", "plan")]),
+  };
   /** What holds for a session: its own choice, or what new ones started with, from the session it belongs to. */
-  async function of(sessionID: string): Promise<Held & { root: string; at: string }> {
-    const all = await stored();
-    // Not caught: a session that can't be looked up must not pass for one without a lock.
-    let info = await session(sessionID);
-    const at: string = info?.location?.directory ?? cwd;
-    let root = sessionID;
-    for (let depth = 0; info?.parentID && depth < 10; depth++) info = await session(root = info.parentID);
-    shared.roots.set(sessionID, root);
-    let held = all.sessions[root];
-    if (held === undefined && info) {
-      const { auto, lock, time } = all.next;
-      if ((auto !== null || lock) && Number(new Date(info.time?.created)) >= time) {
-        const dir = block.real(info.location?.directory ?? cwd);
-        held = await change((now) => (now.sessions[root] ??= { auto, lock, dir }));
-      }
-    }
-    return { ...(held ?? { ...OFF, dir: "" }), root, at };
-  }
+  const of = (sessionID: string): Promise<Held & { root: string; at: string }> => flow("permissions.of", [sessionID, cwd], hands);
 
-  const anyLocked = async () => { const all = await stored(); return [...Object.values(all.sessions), all.next].some((each) => each.lock); };
+  const anyLocked = async (): Promise<boolean> => blood("permissions.anyLocked", [await stored()]);
 
   /** The file that says what a session's commands may write, brought up to date. Null when nothing is locked anywhere. */
   async function file(sessionID: string, agent?: { state: string[]; settings: string[] }): Promise<string | null> {
@@ -98,56 +81,6 @@ export function permissions(ctx: Json) {
       rmSync(join(block.sessions, id.replace(/[^\w-]/g, "_")), { force: true });
       throw error;
     }
-  }
-
-  /** Why the lock refuses a request, or null. */
-  function refusal(event: Json, dir: string, at: string): string | null {
-    const no = (why: string) => `${why}. "Only write in this project" is on for this chat.`;
-    // File tools then take paths from a folder this can't see.
-    if (event.metadata?.cd) return no("That folder is outside this project");
-    if (event.metadata?.automation) return no("Scheduled commands run outside the project lock");
-    if (event.action === "opencode_api") return no("OpenCode's own API runs commands outside the project lock");
-    if (event.action === "external_directory" && WRITERS.has(shared.calls.get(event.source?.id) ?? "")) return no("That file is outside this project");
-    if (event.action !== "edit") return null;
-    let rules: ReturnType<typeof block.rulesFor>;
-    try {
-      rules = block.rulesFor(dir, event.sessionID);
-    } catch (error) {
-      return no(`The project lock could not be readied (${error instanceof Error ? error.message : String(error)})`);
-    }
-    for (const resource of event.resources) {
-      // A file on a paired machine is written there, where nothing holds it.
-      if (/^[\w.-]{2,}:/.test(resource)) return no("That file is on another machine");
-      // The Plan agent's own folder for its plans. A relative path is the session's folder now, which may have moved since.
-      const why = block.outsideRules(rules, resolve(at, resource), [join(homedir(), ".opencode", "plan")]);
-      if (why !== null) return no(why);
-      // Asked about the project's own folder before OpenCode makes a worktree of it.
-      if (block.real(resolve(at, resource)) === rules.project && !block.plainWorktrees(dir)) return no("The project's .git leads out of it, so a worktree would be made in another repository");
-    }
-    // Asked before OpenCode removes a worktree, which Windows refuses while a file in git's folder for it is held.
-    if (event.effect !== "deny" && event.agent !== "plan") for (const resource of event.resources) block.letGo(rules, resolve(at, resource));
-    return null;
-  }
-
-  /**
-   * Whether a request only reaches into the locked project or a worktree OpenCode made of it: a path there, which is
-   * outside for a session that moved, or moving this same session there. The lock holds in all of them, so it is no
-   * reason to ask or refuse.
-   */
-  async function inWorktree(event: Json, held: Held & { root: string; at: string }): Promise<boolean> {
-    const moves = event.action === "opencode_session_move";
-    // After a `cd`, file tools take paths from a folder this can't see.
-    if ((!moves && event.action !== "external_directory") || event.metadata?.cd || event.metadata?.automation || event.resources.length === 0) return false;
-    try {
-      const rules = block.rulesFor(held.dir, event.sessionID);
-      const paths: string[] = event.resources.map((each: string) => each.replace(/[\\/]\*+$/, ""));
-      // One on a paired machine is not here, and a pattern or a bare drive (`C:\*`) is more than one folder.
-      if (paths.some((each) => each === "" || /[*?]|^[a-z]:(?![\\/])|^[\w.-]{2,}:/i.test(each))) return false;
-      const full = paths.map((each) => block.real(resolve(held.at, each)));
-      if (!moves) return full.every((at) => [rules.project, ...rules.worktrees].some((root) => block.within(at, root)));
-      const moved = event.metadata?.input?.sessionID;
-      return full.every((each) => block.movable(rules, each)) && typeof moved === "string" && (await of(moved)).root === held.root;
-    } catch { return false; }
   }
 
   /** Calls that were asked about here and allowed: OpenCode may look at the same one more than once. */
@@ -187,33 +120,19 @@ export function permissions(ctx: Json) {
 
   /** The permission hook. `risk` says what is dangerous about a command that still asks. */
   async function evaluate(event: Json, risk: (resource: string) => string | undefined) {
-    if (event.metadata?.askFirst && event.effect === "allow") event.effect = "ask";
-    const held = await of(event.sessionID);
-    let escapes = false;
-    let must = held.auto === false;
-    if (held.lock && await inWorktree(event, held)) {
-      // Plan's own rules and "Ask first" are no matter of the lock.
-      if (event.effect === "ask" && !must && event.agent !== "plan" && !event.metadata?.askFirst) event.effect = "allow";
-    } else if (held.lock) {
-      const why = refusal(event, held.dir, held.at);
-      if (why !== null) { event.effect = "deny"; event.message = why; return; }
-      escapes = ESCAPES.has(event.action);
-      // What runs outside the lock asks even where the rules allow it. A deny they gave stays a deny.
-      if (!KNOWN.has(event.action) && event.effect !== "deny") { event.effect = "ask"; event.message = "Runs outside this project's write lock."; must ||= escapes; }
-    }
-    if (event.effect !== "ask") return;
-    // Plan keeps its restrictions: a session's own choice never upgrades what Plan would ask about.
-    if (held.auto && event.agent !== "plan" && !escapes && !ASKED.has(event.action)) { event.effect = "allow"; return; }
-    const found = event.resources.map(risk).find(Boolean);
-    if (found) event.message = found;
-    if (must) await mustAsk(event);
+    const { sessionID, action, resources, effect, agent, source, metadata } = event;
+    const asks = { sessionID, action, resources, effect, agent, source: { id: source?.id }, metadata: { askFirst: metadata?.askFirst, cd: metadata?.cd, automation: metadata?.automation, input: { sessionID: metadata?.input?.sessionID } } };
+    const found = await flow("permissions.evaluate", [asks, cwd], { ...hands, risk });
+    event.effect = found.effect;
+    if (found.message !== undefined) event.message = found.message;
+    if (found.must) await mustAsk(event);
   }
 
   /** A deleted session can't be locked, and as long as any is, every command goes through the launcher. */
   async function forget(sessionID: string) {
     shared.roots.delete(sessionID);
     if ((await stored()).sessions[sessionID] === undefined) return;
-    await change((all) => { delete all.sessions[sessionID]; });
+    await change("permissions.drop", sessionID);
     if (!(await anyLocked())) block.release();
   }
 
@@ -229,51 +148,18 @@ export function permissions(ctx: Json) {
     return { auto: held.auto, lock: held.lock, problem: block.useless(directory) };
   }
 
-  async function set({ sessionID, directory, auto, lock }: { sessionID?: string; directory?: string } & Partial<Choice>) {
-    const held = sessionID ? await of(sessionID) : null;
-    const dir = held ? block.real((await session(held.root)).location?.directory ?? cwd) : folderOf({ directory });
-    if (lock === true) {
-      block.recheck();
-      const why = block.useless(dir);
-      if (why !== null) throw new Error(why);
-      // A command that waits for an answer has its shell already, without the launcher. It asks for the folder first.
-      const ids = held ? [held.root, ...[...shared.roots].filter(([, root]) => root === held.root).map(([id]) => id)] : [];
-      for (const id of new Set(ids)) {
-        const found = await ctx.permission.list({ sessionID: id });
-        if ((found?.data ?? found).some((each: Json) => each.action === "shell" || each.action === "external_directory")) throw new Error("This session is waiting for your answer. Answer it first, then switch this on");
-      }
-    }
-    await change((all) => {
-      const own = held ? all.sessions[held.root] ?? held : null;
-      const was = own ?? all.next;
-      const next = { auto: auto === undefined ? was.auto : auto, lock: lock ?? was.lock };
-      // A locked session may have moved since. The lock stays where it was switched on.
-      if (held && own) all.sessions[held.root] = { ...next, dir: own.lock ? own.dir : dir };
-      else all.next = { ...next, time: Date.now() };
-    });
-    // Subagents at work go by the new choice from their next command on. With the first lock, other sessions' commands
-    // that are about to start need a file that says they are open.
-    if (await anyLocked()) await Promise.all([...shared.roots].filter(([, root]) => lock === true || root === held?.root).map(([id]) => file(id).catch(() => {})));
+  async function set(input: { sessionID?: string; directory?: string } & Partial<Choice>) {
+    const { directory, locked, files } = await flow("permissions.set", [input, cwd], hands);
+    if (locked) await Promise.all(files.map((id: string) => file(id).catch(() => {})));
     else block.release();
     for (const listener of shared.listeners) listener();
-    return get({ ...(sessionID ? { sessionID } : { directory: dir }) });
-  }
-
-  /** A schedule may send a prompt to any session of the project, and OpenCode asks nobody about that. */
-  async function refuseSchedule(event: Json) {
-    if (!/^automation\W?_?(create|update)$/.test(event.tool)) return;
-    let action = event.input?.action;
-    if (typeof action === "string") try { action = JSON.parse(action); } catch { return; }
-    const to = action?.to?.session;
-    if (typeof to !== "string" || to === event.sessionID) return;
-    const held = await of(event.sessionID);
-    if (held.lock && (await of(to)).root !== held.root) throw new Error('That session is not held to this project. "Only write in this project" is on for this chat.');
+    return get(input.sessionID ? { sessionID: input.sessionID } : { directory });
   }
 
   async function register() {
     await stored();
     await ctx.tool.hook("execute.before", async (event: Json) => {
-      await refuseSchedule(event);
+      if (/^automation/.test(event.tool)) await flow("permissions.schedule", [event.sessionID, event.tool, event.input ?? null, cwd], hands);
       shared.calls.set(event.id, event.tool);
       if (shared.calls.size > 500) shared.calls.delete(shared.calls.keys().next().value!);
       // Ahead of the command, which the launcher holds by this file. Failing removes it, and then nothing runs.

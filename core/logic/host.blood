@@ -1,0 +1,31 @@
+/// What the logic asks of JavaScript. A call waits for JavaScript's promise, so what reads in order runs in order.
+namespace op
+
+/// An error that JavaScript threw, or that it is to throw.
+pub struct Threw {
+    pub message: str
+    pub code: str = ""
+}
+
+/// What Blood asks of JavaScript, as JSON both ways. Tests put a layer of their own here.
+pub service Host {
+    fn ask(request: str) -> str
+}
+
+/// Calls one of the handlers that came with this call.
+pub fn host(name: str, args: Vec<Json>) -> Json needs { Host } fails { Threw } {
+    let answer = parse(Host.ask(obj([("op", s(name)), ("args", .List(args.clone()))]).encode()))
+    if answer.has("error") {
+        fail Threw { message: answer.at("error").text(), code: answer.at("code").text() }
+    }
+    answer.at("value")
+}
+
+/// Several of them at once. Each answer has a `value` or an `error`, in the order asked. `flow` starts another of Blood's own.
+pub fn host_all(move calls: Vec<(str, Vec<Json>)>) -> Vec<Json> needs { Host } fails { Threw } {
+    if calls.len() == 0 { return [] }
+    host("all", [.List([obj([("op", s(each.0)), ("args", .List(each.1.clone()))]) for each in calls])])?.items()
+}
+
+/// For an error that only needs words.
+pub fn threw(message: str) -> Threw { Threw { message: message.clone() } }

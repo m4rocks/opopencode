@@ -1,12 +1,11 @@
 // OpenCode's `subagent` tool for the agents that run through ACP. OpenCode's own tool does the work, so its permission,
 // its depth limit and its message when the child is done are the same as for its own agents.
 import type { Offered } from "./mcp.ts";
-import { pickModel } from "./more-tools.ts";
+import { blood } from "./core.ts";
 import { effectOf } from "./skills.ts";
 import { assert, object, text } from "./tools.ts";
 
 type Json = any;
-const SHOWN = 12;
 
 const ABOUT = [
   "Start another agent in a child session, on any model the user has in OpenCode, also of another provider.",
@@ -15,18 +14,7 @@ const ABOUT = [
 ].join("\n");
 
 /** The model as OpenCode's tool takes it. These agents can't look one up, so a part of a name answers with those that have it. */
-export function modelFor(models: Json[], wanted: string): string {
-  const [name, effort, ...more] = wanted.split("#").map((each) => each.trim()) as [string, string | undefined, ...string[]];
-  if (more.length > 0) throw new Error(`${wanted} names more than one effort. Write provider/model#effort`);
-  const names = models.map((model) => `${model.providerID}/${model.id}`);
-  if (!names.includes(name)) {
-    const words = name.toLowerCase().split(/[^a-z0-9.]+/).filter(Boolean);
-    const near = words.length === 0 ? [] : names.filter((each) => words.every((word) => each.toLowerCase().includes(word)));
-    if (near.length > 0) throw new Error(`No model is called ${name}. Those with that in their name: ${near.slice(0, SHOWN).join(", ")}${near.length > SHOWN ? `, and ${near.length - SHOWN} more` : ""}`);
-  }
-  const { providerID, id, variant } = pickModel(models, null, name, effort || undefined);
-  return `${providerID}/${id}${variant ? `#${variant}` : ""}`;
-}
+export const modelFor = (models: Json[], wanted: string): string => blood("agents.modelFor", [models.map(({ providerID, id, variants }) => ({ providerID, id, variants })), wanted]);
 
 /** A plain no comes without words, and an agent told only that it failed would try again. */
 const because = (error: Json): never => { throw new Error(error?.error?.feedback || error?.feedback || error?.message || "The user did not allow this subagent"); };

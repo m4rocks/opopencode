@@ -1,0 +1,203 @@
+/// JSON with comments, changed one key at a time so that the rest of the user's file stays as it is.
+namespace op
+
+/// The end of the string that starts at `at`, just past its quote, or `at` when it doesn't end.
+priv fn string_end(raw: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < raw.len {
+        if raw[i] == 92 { i += 2 } else if raw[i] == 34 { return i + 1 } else { i += 1 }
+    }
+    at
+}
+/// Comments become spaces, so every offset still fits the original text.
+priv fn blank(text: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    let out = Vec.filled(raw.len(), 32)
+    let i: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    while i < raw.len() {
+        let c = raw[i]
+        let end = i + 1
+        let hide = false
+        if c == 34 { end = string_end(raw, i) }
+        else if c == 47 && i + 1 < raw.len() && raw[i + 1] == 47 {
+            hide = true
+            while end < raw.len() && raw[end] != 10 && raw[end] != 13 { end += 1 }
+        } else if c == 47 && i + 1 < raw.len() && raw[i + 1] == 42 {
+            let close = text[i + 2..].find("*/") ?? raw.len()
+            if close < raw.len() {
+                hide = true
+                end = i + 4 + close
+            }
+        }
+        if end <= i { end = i + 1 }
+        for at in i..end { if !hide || raw[at] == 10 || raw[at] == 13 { out[at] = raw[at] } }
+        i = end
+    }
+    out
+}
+priv fn space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+
+/// A key given twice counts as its last, as in JavaScript.
+priv fn tidy(v: Json) -> Json {
+    match v {
+        .Obj(all) => {
+            let out: Vec<(str, Json)> = []
+            for each in all {
+                let value = tidy(each.1)
+                let known = false
+                for i in 0..out.len() { if out[i].0 == each.0 {
+                    out[i] = (each.0.clone(), value.clone())
+                    known = true
+                } }
+                if !known { out.push((each.0.clone(), value)) }
+            }
+            .Obj(move out)
+        }
+        .List(all) => .List([tidy(each) for each in all]),
+        _ => v.clone(),
+    }
+}
+pub fn parse_jsonc(text: str) -> Json fails { Threw } {
+    let clean = blank(text)
+    let i: u64 = 0
+    while i < clean.len() {
+        if clean[i] == 34 {
+            let end = string_end(clean, i)
+            i = if end > i { end } else { i + 1 }
+            continue
+        }
+        // A comma with nothing after it.
+        if clean[i] == 44 {
+            let next = i + 1
+            while next < clean.len() && space(clean[next]) { next += 1 }
+            if next < clean.len() && (clean[next] == 93 || clean[next] == 125) { clean[i] = 32 }
+        }
+        i += 1
+    }
+    match Json.read(std.text.from_utf8_lossy(clean)) {
+        .Some(v) => if v.is_obj() { tidy(v) } else { fail threw("The config is not an object") },
+        .None => fail Threw { message: "The config isn't valid JSON", code: "syntax" },
+    }
+}
+
+/// Where a top-level key is: its name, its value, and the comma after it (the text's length when there is none).
+struct Place { name: str, start: u64, value: u64, end: u64, comma: u64 }
+priv fn places(text: str) -> (Vec<Place>, u64) {
+    let clean = blank(text)
+    let none = clean.len()
+    let all: Vec<Place> = []
+    let depth: u64 = 0
+    let close = none
+    let open = false
+    let now = Place { name: "", start: 0, value: 0, end: 0, comma: none }
+    let i: u64 = 0
+    while i < clean.len() {
+        let c = clean[i]
+        let next = i + 1
+        if c == 34 {
+            next = string_end(clean, i)
+            if next <= i { next = i + 1 }
+            if depth == 1 && !open {
+                open = true
+                now = Place { name: parse(std.text.from_utf8_lossy(clean[i..next])).text(), start: i, value: 0, end: 0, comma: none }
+            }
+        } else if c == 123 || c == 91 { depth += 1 }
+        else if (c == 125 || c == 93) && depth > 0 { depth -= 1 }
+        else if c == 58 && depth == 1 && open && now.value == 0 {
+            now.value = next
+            while now.value < clean.len() && space(clean[now.value]) { now.value += 1 }
+        }
+        let over = (c == 125 || c == 93) && depth == 0
+        if open && (over || (c == 44 && depth == 1)) {
+            let end = i
+            while end > now.value && space(clean[end - 1]) { end -= 1 }
+            now.end = end
+            now.comma = if over { none } else { i }
+            all.push(Place { name: now.name.clone(), start: now.start, value: now.value, end: now.end, comma: now.comma })
+            open = false
+        }
+        if over { close = i }
+        i = next
+    }
+    (all, close)
+}
+
+/// JSON.stringify with an indent.
+priv fn pretty(v: Json, indent: str, from: str, mut out: str) {
+    let inner = "$from$indent"
+    match v {
+        .List(all) => if all.len() == 0 { out.push("[]") } else {
+            out.push("[")
+            for i in 0..all.len() {
+                out.push(if i == 0 { inner } else { ",$inner" })
+                pretty(all[i], indent, inner, mut out)
+            }
+            out.push("$from]")
+        },
+        .Obj(all) => if all.len() == 0 { out.push("{}") } else {
+            out.push("{")
+            for i in 0..all.len() {
+                out.push(if i == 0 { inner } else { ",$inner" })
+                out.push("${s(all[i].0).encode()}: ")
+                pretty(all[i].1, indent, inner, mut out)
+            }
+            out.push("$from}")
+        },
+        _ => out.push(v.encode()),
+    }
+}
+
+/// Whether two values are the same, whatever the order of their keys.
+pub fn alike(a: Json, other: Json) -> bool {
+    match a {
+        .Obj(mine) => {
+            if !other.is_obj() || other.len() != mine.len() { return false }
+            for each in mine { if !other.has(each.0) || !alike(each.1, other.at(each.0)) { return false } }
+            true
+        }
+        .List(mine) => {
+            if !other.is_list() || other.len() != mine.len() { return false }
+            for i in 0..mine.len() { if !alike(mine[i], other.nth(i)) { return false } }
+            true
+        }
+        _ => a.encode() == other.encode(),
+    }
+}
+
+/// Sets one top-level key, or removes it with no value. Comments outside that key's value stay.
+pub fn edit_jsonc(text: str, key: str, value: Option<Json>) -> str fails { Threw } {
+    let expected = parse_jsonc(text)?
+    let line = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let indent = if caught("\\n([ \\t]+)\"", text) is .Some(found) { found[1].clone() } else { "  " }
+    let (all, close) = places(text)
+    let at = all.len()
+    let same: u64 = 0
+    for i in 0..all.len() { if all[i].name == key {
+        at = i
+        same += 1
+    } }
+    let result = ""
+    if value is .Some(given) {
+        let body = ""
+        pretty(given, first(indent, 10), "$line$indent", mut body)
+        if at < all.len() { result = "${text[0..all[at].value]}$body${text[all[at].end..]}" } else {
+            let from = if all.len() == 0 { close } else { all[all.len() - 1].end }
+            let comma = all.len() > 0 && all[all.len() - 1].comma >= text.len()
+            result = "${text[0..from]}${if comma { "," } else { "" }}${std.text.trim_end(text[from..close])}$line$indent${s(key).encode()}: $body$line${text[close..]}"
+        }
+        expected = expected.with(key, given.clone())
+    } else {
+        if at == all.len() { return text.clone() }
+        let last = all[at].comma >= text.len()
+        let end = if last { all[at].end } else { all[at].comma + 1 }
+        let head = if last && at > 0 { "${text[0..all[at - 1].comma]}${text[all[at - 1].comma + 1..all[at].start]}" } else { text[0..all[at].start].clone() }
+        let tail = text[end..].clone()
+        if hit(r"\n[ \t]*\z", head) && hit(r"^[ \t]*\r?\n", tail) {
+            result = "${swap(re(r"[ \t]+\z"), head, "")}${tail[(tail.find("\n") ?? 0) + 1..]}"
+        } else { result = "$head$tail" }
+        expected = expected.without(key)
+        if same > 1 { return edit_jsonc(result, key, .None)? }
+    }
+    if !alike(parse_jsonc(result)?, expected) { fail threw("Couldn't change $key in the config safely") }
+    result
+}

@@ -24,6 +24,17 @@ jobs:
           version=$(node -p "require('./package.json').version")
           test "v$version" = "$GITHUB_REF_NAME"
           test "$version" = "$(node -p "const lock = require('./package-lock.json'); lock.version === lock.packages[''].version ? lock.version : 'two versions'")"
+      - name: Install Blood
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          curl -fsSLo "$RUNNER_TEMP/blood.tar.gz" https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          blood=$(find "$RUNNER_TEMP/blood" -maxdepth 2 -name blood -type f | head -1)
+          "$blood" --version
+          dirname "$blood" >> "$GITHUB_PATH"
+      - run: npm run check:core
+      - run: npm run test:core
       - run: npm run build
       - name: The window half has a new version if it changed, and only then
         run: node scripts/window-version.ts | tee /tmp/notes.md
