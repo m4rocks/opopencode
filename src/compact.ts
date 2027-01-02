@@ -41,9 +41,14 @@ export async function limitModels(ctx: Json, compactAt: () => Promise<number | n
       if (input !== undefined) editor.update(model.providerID, model.id, (each: Json) => { each.limit = { ...each.limit, input }; });
     }
   });
+  let turn = 0;
   const follow = async () => {
-    limit = await compactAt();
-    await config().then((found) => { room = bufferIn(found); }, () => {});
+    const mine = ++turn;
+    const [at, found] = [await compactAt(), await config().catch(() => null)];
+    // An answer that comes after a later one is out of date.
+    if (mine !== turn) return;
+    limit = at;
+    if (found !== null) room = bufferIn(found);
     await ctx.model.reload();
   };
   listeners.add(follow);

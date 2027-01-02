@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
@@ -79,7 +80,7 @@ test("a skill's record goes along, and with its skill", async () => {
   const [a, b] = await pair();
   const record = "skills/one/.opopencode-skill.json";
   await a.put("skills/one/SKILL.md", "one", 5);
-  await a.put(record, json({ source: "o/r", commit: "a".repeat(40), files: { "SKILL.md": "b".repeat(64) } }), 5);
+  await a.put(record, json({ source: "o/r", commit: "a".repeat(40), files: { "SKILL.md": createHash("sha256").update("one").digest("hex") } }), 5);
   // One that came before records did gets its own.
   await b.put("skills/one/SKILL.md", "one", 5);
   await a.run();

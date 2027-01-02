@@ -36,9 +36,11 @@ export const WAIT: Offered = {
 /** The plugin's tool an ACP tool call names, and what it was given. Null for any other tool, whatever its title says. */
 export function ownCall(call: Json): { name: string; input: Json } | null {
   const raw = call?.rawInput ?? call?.args ?? {};
+  // Vibe has no name on a call and says it beside it.
+  const called = call?.name ?? call?._meta?.tool_name;
   // Antigravity calls a server's tool through its own one when it hasn't loaded the server.
-  if (call?.name === "call_mcp_tool") return raw.ServerName === SERVER && typeof raw.ToolName === "string" ? { name: raw.ToolName, input: raw.Arguments ?? {} } : null;
-  const name = /^(?:mcp_)?opopencode_(\w+)$/.exec(String(call?.name ?? ""))?.[1];
+  if (called === "call_mcp_tool") return raw.ServerName === SERVER && typeof raw.ToolName === "string" ? { name: raw.ToolName, input: raw.Arguments ?? {} } : null;
+  const name = /^(?:mcp_)?opopencode_(\w+)$/.exec(String(called ?? ""))?.[1];
   // Antigravity adds a summary of its own to every call and takes it out again.
   const { toolSummary: _, ...input } = raw;
   return name === undefined ? null : { name, input };

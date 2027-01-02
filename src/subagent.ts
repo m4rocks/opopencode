@@ -28,6 +28,9 @@ export function modelFor(models: Json[], wanted: string): string {
   return `${providerID}/${id}${variant ? `#${variant}` : ""}`;
 }
 
+/** A plain no comes without words, and an agent told only that it failed would try again. */
+const because = (error: Json): never => { throw new Error(error?.error?.feedback || error?.feedback || error?.message || "The user did not allow this subagent"); };
+
 export function subagentTool(ctx: Json): Offered {
   const all = async (domain: Json): Promise<Json[]> => { const found = await domain.list(); return found?.data ?? found; };
   /** What OpenCode's rules for `agent` say about starting each of the agents that can be started. */
@@ -59,13 +62,13 @@ export function subagentTool(ctx: Json): Offered {
       // The child goes by OpenCode's rules, which allow most things: under "Ask first" it would do unasked what this agent
       // has to ask for. OpenCode's tool can't carry that. Where its rules ask already, once is enough, and an agent that
       // can't be started it refuses itself.
-      if (call.metadata?.askFirst && (await startable(call.agent)).find((each) => each.id === input.agent)?.effect === "allow") {
-        // A plain no comes without words, and an agent told only that it failed would try again.
-        await assert(ctx, call, "subagent", [input.agent], order).catch((error: Json) => { throw new Error(error?.error?.feedback || error?.feedback || error?.message || "The user did not allow this subagent"); });
-      }
-      if (call.signal?.aborted) throw new Error("Stopped");
+      const asks = call.metadata?.askFirst && (await startable(call.agent)).find((each) => each.id === input.agent)?.effect === "allow";
+      const going = () => { if (call.signal?.aborted) throw new Error("Stopped"); };
+      going();
+      if (asks) await assert(ctx, call, "subagent", [input.agent], order).catch(because);
+      going();
       // The child's progress is in its own session, and ACP has no place for it here.
-      return { content: (await own.execute(order, { ...call, progress: async () => {} })).content };
+      return { content: (await own.execute(order, { ...call, progress: async () => {} }).catch(because)).content };
     },
   };
 }

@@ -20,8 +20,9 @@ const SHOWN = 10;
 export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): Promise<void>; after(event: Json): Promise<void> } {
   const cwd: string = ctx.location.directory;
   const project = real(cwd);
-  if (project === null || usable(project).length === 0) return { tools: [], before: async () => {}, after: async () => {} };
+  if (project === null) return { tools: [], before: async () => {}, after: async () => {} };
 
+  const languages = usable(project);
   const shown = (file: string) => relative(project, file).replaceAll("\\", "/");
   // The same rules as for reading those files, since their text is shown.
   const mayRead = (call: Json, files: string[]) => (files.length === 0 ? undefined : assert(ctx, call, "read", [...new Set(files.map(shown))]));
@@ -113,8 +114,8 @@ export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): 
     },
   ];
 
-  /** The errors there were before each running edit, by what they say: an edit moves the lines of the others. Null when that can't be told. */
-  const baselines = new Map<string, string[] | null>();
+  /** The errors there were in each file before a running edit, by what they say: an edit moves the lines of the others. Null when that can't be told. */
+  const baselines = new Map<string, Map<string, string[] | null>>();
   /** Files whose last edit was never answered for. */
   const late = new Set<string>();
   const errorsIn = async (file: string): Promise<Json[] | null> => {
@@ -122,7 +123,7 @@ export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): 
     const server = await serverFor(cwd, language, startFor(language, dirname(file), project));
     const found = await server.diagnostics(await server.open(file));
     // What it finds while it loads the project is mostly that the rest isn't there yet.
-    return server.busy ? null : (found?.filter((each) => (each.severity ?? 1) === 1) ?? null);
+    return server.busy ? null : (found?.filter((each) => (each?.severity ?? 1) === 1 && each?.range?.start !== undefined) ?? null);
   };
   /** Null when it takes too long or can't be told: an edit is never held up or failed by this. */
   const soon = (file: string, patience: number) => new Promise<Json[] | null>((resolve) => {
@@ -130,39 +131,60 @@ export function languageTools(ctx: Json): { tools: Tool[]; before(event: Json): 
     errorsIn(file).catch(() => null).then((found) => { clearTimeout(timer); resolve(found); });
   });
   const messageOf = (each: Json) => String(each.message?.value ?? each.message);
-  const edited = (event: Json): string[] => {
-    if (!EDITS.has(event.tool) || event.codemode) return [];
-    const named = event.tool === "patch" ? [...String(event.input?.patchText ?? "").matchAll(/^\*\*\* (?:(?:Add|Update) File|Move to): (.+)$/gm)].map((match) => match[1]!.trim()) : [event.input?.path];
-    const files = named.flatMap((path) => (typeof path === "string" ? real(resolve(project, path)) ?? [] : []));
-    return [...new Set(files)].filter((file) => isInside(file, project) && here.has(languageOf(file))).slice(0, 5);
+  const here = new Set<Language | undefined>(languages.map((each) => each.language));
+  /** A language whose first files came after the plugin has no server yet when it looks. */
+  const served = (language: Language | undefined) => {
+    if (language !== undefined && !here.has(language)) for (const each of usable(project)) here.add(each.language);
+    return here.has(language);
   };
-  const here = new Set<Language | undefined>(usable(project).map((each) => each.language));
+  /** The files of an edit that a server here knows, each with where it was before. */
+  const edited = (event: Json): { file: string; was: string }[] => {
+    if (!EDITS.has(event.tool) || event.codemode) return [];
+    const named: { path: unknown; was: unknown }[] = [];
+    if (event.tool !== "patch") named.push({ path: event.input?.path, was: event.input?.path });
+    else for (const [, kind, path] of String(event.input?.patchText ?? "").matchAll(/^\*\*\* (Add File|Update File|Move to): (.+)$/gm)) {
+      if (kind === "Move to" && named.length > 0) named.push({ path: path!.trim(), was: named.at(-1)!.path });
+      else named.push({ path: path!.trim(), was: path!.trim() });
+    }
+    const files = new Map<string, string>();
+    for (const { path, was } of named) {
+      const file = typeof path === "string" ? real(resolve(project, path)) : null;
+      if (file !== null && isInside(file, project) && served(languageOf(file))) files.set(file, resolve(project, String(was)));
+    }
+    return [...files].map(([file, was]) => ({ file, was }));
+  };
+  /** Whatever goes wrong here is no reason for an edit to fail. */
+  const safely = (work: (event: Json) => Promise<void>) => (event: Json) => work(event).catch(() => {});
   return {
-    tools,
-    async before(event) {
+    tools: languages.length === 0 ? [] : tools,
+    before: safely(async (event) => {
       const files = edited(event);
       if (files.length === 0) return;
-      // Read anew each time: a command or a person may have changed the file since. One for the whole edit, as a patch can move a file.
-      const found = await Promise.all(files.map((file) => (late.has(file) ? null : soon(file, PATIENCE.before))));
-      baselines.set(event.id, found.includes(null) ? null : found.flatMap((each) => each!.map(messageOf)));
-    },
-    async after(event) {
-      const files = event.status === "completed" ? edited(event) : [];
-      // An edit that only makes new files had none to look at before.
-      const old = baselines.has(event.id) ? baselines.get(event.id)! : [];
+      // Read anew each time: a command or a person may have changed the file since.
+      const found = await Promise.all(files.map(async ({ file, was }) => [was, late.has(file) ? null : (await soon(file, PATIENCE.before))?.map(messageOf) ?? null] as const));
+      baselines.set(event.id, new Map(found.flatMap(([was, errors]) => [[was, errors], [real(was) ?? was, errors]])));
+    }),
+    after: safely(async (event) => {
+      const before = baselines.get(event.id);
       baselines.delete(event.id);
-      const said = (await Promise.all(files.map(async (file) => {
+      if (event.status !== "completed") return;
+      let sure = true;
+      const said = (await Promise.all(edited(event).map(async ({ file, was }) => {
         const found = await soon(file, PATIENCE.after);
         if (found === null) { late.add(file); return []; }
         late.delete(file);
-        return found.filter((each) => { const at = old?.indexOf(messageOf(each)) ?? -1; if (at >= 0) old!.splice(at, 1); return at < 0; })
-          .map((each) => `- ${shown(file)}:${each.range.start.line + 1}:${each.range.start.character + 1} ${messageOf(each).replace(/\s*\n\s*/g, " ")}`);
+        // A file that wasn't there had no errors.
+        const known = before?.has(was) ? before.get(was)! : before?.has(file) ? before.get(file)! : [];
+        const old = [...(known ?? [])];
+        const own = found.filter((each) => { const at = old.indexOf(messageOf(each)); if (at >= 0) old.splice(at, 1); return at < 0; });
+        if (known === null && own.length > 0) sure = false;
+        return own.map((each) => `- ${shown(file)}:${each.range.start.line + 1}:${each.range.start.character + 1} ${messageOf(each).replace(/\s*\n\s*/g, " ")}`);
       }))).flat();
       if (said.length === 0) return;
-      const title = old === null ? "Errors in what was edited, some maybe older than this edit:" : "New errors after this edit:";
+      const title = sure ? "New errors after this edit:" : "Errors in what was edited, some maybe older than this edit:";
       const text = `${title}\n${said.slice(0, SHOWN).join("\n")}${said.length > SHOWN ? `\n… and ${said.length - SHOWN} more` : ""}`;
       const { content } = event.result;
       event.result = { ...event.result, content: typeof content === "string" ? `${content}\n\n${text}` : [...(content ?? []), { type: "text", text }] };
-    },
+    }),
   };
 }

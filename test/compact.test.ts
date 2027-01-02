@@ -85,3 +85,21 @@ test("an agent's new session keeps OpenCode's summary, and a summary is of every
   const all = unseen(prompt, nothing, true)!;
   for (let n = 0; n < 20; n++) assert.ok(all.before.includes(`<${n}>`));
 });
+
+test("an older config read finishing late doesn't change the new threshold",async t=>{
+  let edit:any, input=0;
+  const ctx = { event:{subscribe:async function*(){}},model:{transform:async (fn:any)=>{edit=fn},reload:async()=>{
+    const m={providerID:"p",id:"m",limit:{context:1000000,input:1000000}};
+    edit({list:()=>[m],update:(_:any,__:any,f:any)=>f(m)});
+    input=m.limit.input;
+  }}};
+  const config=(buffer:string)=>[{info:{compaction:{buffer}}}];
+  const old = Promise.withResolvers<any>();
+  let calls=0;
+  t.after(await limitModels(ctx,async()=>400,async()=> ++calls===1?old.promise:config("50%")));
+  await relimit();
+  const fresh=input;
+  old.resolve(config("20%"));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(input,fresh);
+});

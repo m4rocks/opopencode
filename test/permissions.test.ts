@@ -323,6 +323,44 @@ test("a relative edit path is the session's folder, not the plugin's", async () 
   } finally { unlockIt("ses_sub"); }
 });
 
+test("a running agent is started anew once the project has another worktree, and only then", { skip: cannot ?? false }, async (t) => {
+  const { AGY, endChat, KINDS, languageModel } = await import("../src/acp.ts");
+  const script = join(project, "pid-agent.mjs");
+  writeFileSync(script, `
+import { createInterface } from "node:readline";
+const write = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "initialize") return write({ id, result: { agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+  if (method === "session/prompt") { write({ method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: String(process.pid) } } } }); return write({ id, result: { stopReason: "end_turn" } }); }
+  if (id !== undefined) write({ id, result: { sessionId: "one" } });
+}).on("close", () => process.exit());
+`);
+  const kind = { ...KINDS[AGY]! };
+  Object.assign(KINDS[AGY]!, { program: process.execPath, args: [script], files: () => ({ state: [], settings: [] }) });
+  const sid = session("ses_later");
+  await switches.set({ sessionID: sid, lock: true });
+  t.after(() => { endChat(sid); Object.assign(KINDS[AGY]!, kind); unlockIt(sid); });
+  const host = {
+    cwd: project, instructions: async () => "", keepAlive: async () => "", load: async () => undefined, save: async () => {}, permit: async () => {},
+    ask: async () => null, settle: async () => {}, refer: async () => [], wake: async () => {}, tools: () => [],
+    auto: async () => false, locked: switches.locked, holding: switches.holding, messageOf: async () => undefined,
+  };
+  const prompt: Json[] = [];
+  const say = async () => {
+    prompt.push({ role: "user", content: [{ type: "text", text: "who?" }] });
+    const done = await languageModel(AGY, "default", host).doGenerate({ prompt: [...prompt], headers: { "x-opopencode-session": sid, "x-opopencode-kind": "primary", "x-opopencode-agent": "build" } });
+    prompt.push({ role: "assistant", content: done.content });
+    return done.content[0].text as string;
+  };
+  const first = await say();
+  assert.equal(await say(), first);
+  worktree("later");
+  const second = await say();
+  assert.notEqual(second, first);
+  assert.equal(await say(), second);
+});
+
 test("Antigravity's own mode follows auto-accept, and Plan's never does", async (t) => {
   const { AGY, endChat, KINDS, languageModel, remode } = await import("../src/acp.ts");
   const log = join(folder, "acp.log");

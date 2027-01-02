@@ -174,7 +174,11 @@ export class Server {
     } else if (id !== undefined) {
       // A server may wait for these. None of our answers carries a setting.
       this.send({ id, result: method === "workspace/configuration" ? (params?.items ?? []).map(() => null) : method === "workspace/workspaceFolders" ? [{ uri: pathToFileURL(this.start.root).href, name: basename(this.start.root) }] : null });
-    } else if (method === "textDocument/publishDiagnostics") this.found.set(keyOf(params.uri), { at: ++this.published, items: params.diagnostics ?? [] });
+    } else if (method === "textDocument/publishDiagnostics") {
+      // About the file as it was before the last change.
+      if (params.version < (this.docs.get(keyOf(params.uri))?.version ?? 0)) return;
+      this.found.set(keyOf(params.uri), { at: ++this.published, items: params.diagnostics ?? [] });
+    }
     else if (method === "experimental/serverStatus") this.quiet = params.quiescent === true;
     else if (method === "$/progress") {
       if (params.value?.kind === "begin") this.loading.add(String(params.token));
