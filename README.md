@@ -40,23 +40,30 @@ To link both ways, each computer must be able to reach the other. Best share Ope
 
 ## Work on it
 
+The rules whose mistakes would cost you work or secrets are written in [Blood](https://github.com/anomalyco/blood) in `core/`: what a permission request gets, how risky a command is, what a sync may share, and what a moved session may write. They are built into one WebAssembly file that is the same on every system. Everything else is TypeScript in `src/`, which asks the rules through `src/core.ts`. People who install the plugin don't need Blood.
+
+To build it, install Blood 0.0.30 or newer and a Clang and `wasm-ld` that can build WebAssembly. On macOS, `brew install llvm@22 lld@22` is found by itself; on Linux, install `clang` and `lld`. To build without Blood, set `OPOPENCODE_WASM` to a built `core.wasm`, such as the one in `dist/` on the `release` branch from 0.2.0 on.
+
 Clone it, run `npm install`, then `npm run dev`. A second OpenCode opens with your copy of the plugin, beside the one you work in, and reloads it when you save. It has its own settings, sign-ins and sessions in `.dev/`; delete that folder to start afresh. Connect a provider in it once to try the plugin with a model. `npm run dev -- --no-window` starts its server alone. If OpenCode is not in its usual place, set `OPOPENCODE_DEV_CLI` and `OPOPENCODE_DEV_DESKTOP` to its two programs.
 
-`npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types.
+Run `npm run build` once before the tests. `npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types. `npm run check:core` and `npm run test:core` do the same for `core/`.
 
 To release, set the new version in `package.json` and `package-lock.json`. The window part has a version of its own in `gui/plugin.toml`, because OpenCode asks everyone to enable the plugin again when any of its files changes: after `npm run build`, `node scripts/window-version.ts` says whether to raise it. Commit, and push a tag such as `v0.1.0`. GitHub tests it and builds it onto the `release` branch.
 
 | Path | What it holds |
 |---|---|
+| `core/logic/` | The rules, by topic, and their tests. `main.blood` lists everything they answer |
+| `core/wasm/` | The WebAssembly file around the rules |
+| `src/core.ts`, `src/core-types.ts` | Asks the rules. What each takes and answers is written by `scripts/core.mjs` |
 | `src/index.ts` | The server half: hooks, providers and the calls the window makes |
 | `src/agents.ts`, `gui/agents.js` | Antigravity and Vibe as providers, and their slash commands |
 | `src/acp.ts`, `src/cards.ts` | Antigravity and Vibe through their own ACP modes, unmodified |
 | `src/tools.ts` | Tools the agents get, and which of them are in Code Mode |
 | `src/mcp.ts` | Lends those tools to Antigravity and Vibe |
+| `src/shared.ts` | Queues, so that each thing has one writer, and files that are replaced whole |
 | `src/run.ts` | Runs programs, and stops them with all they started |
 | `src/move.ts` | Moves a session to a linked computer |
 | `src/skills.ts`, `gui/skills.js` | The Skills page in Settings |
-| `src/updates.ts`, `gui/updates.js` | Updates OpenCode and this plugin, here and on linked computers |
 | `src/commands.ts` | `/limits`, `/permissions` and `/move` for the phone |
 | `src/more-tools.ts` | Tools to close a session, switch its model, and search linked computers |
 | `src/lsp-tools.ts`, `src/lsp/` | Tells an agent what its edit broke, and finds definitions and uses, through language servers |

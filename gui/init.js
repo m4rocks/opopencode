@@ -1,7 +1,6 @@
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const appearancePage = require("./appearance.js");
-const updatesPage = require("./updates.js");
 const skillsPage = require("./skills.js");
 
 const ID = "opopencode";
@@ -78,7 +77,6 @@ module.exports = plugin.defineWindow((ctx) => {
 	/** What each plan's line in the sidebar shows: nothing, or one model group instead of the tightest of all. */
 	const shown = ctx.GetService("Store").Value("usage", {});
 	const link = ctx.CreateEditor();
-	const updates = updatesPage.setup(ctx, { ui, callHome, attempt, task, changed, say, Dialog });
 
 	async function loadLimits(refresh) {
 		const input = { refresh: refresh === true };
@@ -165,7 +163,7 @@ module.exports = plugin.defineWindow((ctx) => {
 		entries: [{ id: "link-computer", title: "Link a computer", keywords: "pair remote computer link" }],
 		render: (view) => {
 			if (!state.computers) { task.spawn(() => attempt(loadComputers)()); }
-			const computers = ui.settingsList({ title: "Linked computers" }, [
+			return ui.settingsList({ title: "Linked computers" }, [
 				ui.settingsRow({ id: "appearance", title: "Sync color scheme", description: describe((state.computers || []).length > 0) }, ui.switch({
 					key: "appearance", label: "Sync color scheme", checked: appearance.Get().scheme !== "off",
 					onChange: view.Handler((event) => { remember(event.checked ? Theme.Scheme() : "off"); changed.Fire(); task.spawn(() => syncAppearance().catch(() => {})); }),
@@ -192,11 +190,9 @@ module.exports = plugin.defineWindow((ctx) => {
 					})) }),
 					ui.button({ text: "Forget", onPress: view.Handler(attempt(async () => { await callHome("computers.forget", { name: each.name }); await Promise.all([loadComputers(), loadLinked()]); })) }),
 				])))));
-			return (state.computers || []).length === 0 ? computers : ui.col({ w: "full", gap: 32 }, [computers, ui.settingsList({ title: "Updates on linked computers" }, updates.rows(view))]);
 		},
 	});
 	link.Changed.Connect(() => changed.Fire());
-	updates.watch();
 	skillsPage.setup(ctx, { ui, home, callHome, attempt, task, changed, events });
 	ctx.AddServerSource({
 		id: "linked", title: "Linked computers",

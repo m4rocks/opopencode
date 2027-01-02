@@ -1,13 +1,87 @@
 // src/acp.ts
-import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
+import { createHash as createHash3, randomUUID as randomUUID4 } from "node:crypto";
 import { readFileSync as readFileSync3 } from "node:fs";
 import { readFile as readFile2 } from "node:fs/promises";
 import { homedir as homedir7 } from "node:os";
-import { join as join6 } from "node:path";
+import { join as join7 } from "node:path";
 
 // src/acp-client.ts
-import { spawn } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 import { createInterface } from "node:readline";
+
+// src/run.ts
+import { spawn } from "node:child_process";
+var KEEP = 4 * 1024 * 1024;
+function run(program, args, options = {}) {
+  return start(program, args, options, false);
+}
+function runShell(command, options = {}) {
+  return start(command, [], options, options.shell ?? true);
+}
+function start(program, args, options, shell) {
+  if (options.signal?.aborted) return Promise.resolve({ code: null, stdout: "", stderr: "", timedOut: false });
+  return new Promise((resolve11, reject) => {
+    const child = spawn(program, args, { cwd: options.cwd, env: options.env ?? process.env, shell, windowsHide: true, detached: process.platform !== "win32", stdio: "pipe" });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let stopped = false;
+    let forced;
+    const end = () => {
+      clearTimeout(timer);
+      clearTimeout(forced);
+      options.signal?.removeEventListener("abort", kill);
+    };
+    const finish = (code) => {
+      end();
+      resolve11({ code: stopped ? null : code, stdout, stderr, timedOut });
+    };
+    const kill = () => {
+      if (child.pid === void 0 || stopped) return;
+      stopped = true;
+      clearTimeout(timer);
+      if (process.platform === "win32") spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => child.kill()).on("close", (code) => {
+        if (code !== 0) child.kill();
+      });
+      else try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+      forced = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(null);
+      }, 2e3);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      kill();
+    }, options.timeout ?? 6e4);
+    options.signal?.addEventListener("abort", kill, { once: true });
+    child.stdout.setEncoding("utf8").on("data", (text2) => {
+      if (stdout.length < KEEP) stdout += text2;
+    });
+    child.stderr.setEncoding("utf8").on("data", (text2) => {
+      if (stderr.length < KEEP) stderr += text2;
+    });
+    child.once("error", (error) => {
+      end();
+      reject(error);
+    });
+    child.once("close", finish);
+    child.stdin.on("error", () => {
+    });
+    child.stdin.end(options.input ?? "");
+  });
+}
+async function must(program, args, options = {}) {
+  const ran = await run(program, args, options);
+  if (ran.code !== 0) throw new Error((ran.stderr || ran.stdout).trim() || `${program} exited with ${ran.code}`);
+  return ran.stdout;
+}
+
+// src/acp-client.ts
 var Agent = class {
   next = 0;
   waiting = /* @__PURE__ */ new Map();
@@ -19,7 +93,7 @@ var Agent = class {
     throw new Error("not supported");
   };
   constructor(program, args, options = {}) {
-    this.child = spawn(program, args, { cwd: options.cwd, env: { ...process.env, ...options.env }, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+    this.child = spawn2(program, args, { cwd: options.cwd, env: { ...process.env, ...options.env }, windowsHide: true, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "ignore"] });
     const end = (why) => {
       if (this.closed) return;
       this.closed = true;
@@ -33,31 +107,31 @@ var Agent = class {
     createInterface({ input: this.child.stdout }).on("line", (line) => this.read(line));
   }
   read(line) {
-    let message2;
+    let message;
     try {
-      message2 = JSON.parse(line);
+      message = JSON.parse(line);
     } catch {
       return;
     }
-    if (message2.method !== void 0) {
-      if (message2.id === void 0) {
-        if (message2.method === "session/update") this.onUpdate(message2.params?.update);
+    if (message.method !== void 0) {
+      if (message.id === void 0) {
+        if (message.method === "session/update") this.onUpdate(message.params?.update);
         return;
       }
-      this.onRequest(message2.method, message2.params).then(
-        (result) => this.write({ jsonrpc: "2.0", id: message2.id, result }),
-        (error) => this.write({ jsonrpc: "2.0", id: message2.id, error: { code: -32601, message: String(error?.message ?? error) } })
+      this.onRequest(message.method, message.params).then(
+        (result) => this.write({ jsonrpc: "2.0", id: message.id, result }),
+        (error) => this.write({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: String(error?.message ?? error) } })
       );
       return;
     }
-    const waiting2 = this.waiting.get(message2.id);
+    const waiting2 = this.waiting.get(message.id);
     if (waiting2 === void 0) return;
-    this.waiting.delete(message2.id);
-    if (message2.error !== void 0) waiting2.reject(new Error(message2.error.message ?? "request failed"));
-    else waiting2.resolve(message2.result);
+    this.waiting.delete(message.id);
+    if (message.error !== void 0) waiting2.reject(new Error(message.error.message ?? "request failed"));
+    else waiting2.resolve(message.result);
   }
-  write(message2) {
-    if (!this.closed) this.child.stdin.write(`${JSON.stringify(message2)}
+  write(message) {
+    if (!this.closed) this.child.stdin.write(`${JSON.stringify(message)}
 `);
   }
   request(method, params, timeout) {
@@ -84,9 +158,23 @@ var Agent = class {
   notify(method, params) {
     this.write({ jsonrpc: "2.0", method, params });
   }
+  /** Ends it, and what it started, which can outlive it. */
   stop() {
     this.child.stdin.end();
-    setTimeout(() => this.child.kill(), 500).unref();
+    const { pid } = this.child;
+    if (pid === void 0) return;
+    const end = (signal) => {
+      if (process.platform !== "win32") {
+        try {
+          process.kill(-pid, signal);
+          if (signal === "SIGTERM") setTimeout(() => end("SIGKILL"), 2500).unref();
+        } catch {
+        }
+        return;
+      }
+      if (this.child.exitCode === null && this.child.signalCode === null) void run("taskkill", ["/pid", String(pid), "/T", "/F"]).catch(() => this.child.kill());
+    };
+    setTimeout(() => end("SIGTERM"), 500).unref();
   }
 };
 var initialize = { protocolVersion: 1, clientInfo: { name: "opopencode", version: "0.0.1" }, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } } };
@@ -126,7 +214,7 @@ var resultOf = (update) => {
 var PATHS = ["Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory", "file_path", "path"];
 function permissionsOf(call, cwd) {
   const { name, input } = card(call);
-  const raw = call.rawInput ?? {};
+  const raw = call.rawInput ?? call.args ?? {};
   const place = (given) => {
     const path = resolve(cwd, given.replace(/^\/(?=[A-Za-z]:)/, ""));
     const inside = relative(cwd, path);
@@ -159,10 +247,10 @@ function formOf(params) {
     return options.length === 0 ? { ...base2, type: "string" } : { ...base2, type: "string", options, custom };
   });
 }
-function answerOf(params, answer) {
+function answerOf(params, answer2) {
   const properties = params?.requestedSchema?.properties ?? {};
   const content = {};
-  for (const [key, value] of Object.entries(answer)) {
+  for (const [key, value] of Object.entries(answer2)) {
     const schema = properties[key];
     if (schema === void 0) continue;
     const known = new Set(choices(schema.type === "array" ? schema.items : schema).map((each) => each.value));
@@ -189,10 +277,10 @@ async function blocksOf(content, read2) {
 var callID = (id) => `op_${id}`;
 var ours = (part) => part.providerExecuted === true && String(part.id).startsWith("op_");
 function plainHistory(messages) {
-  messages.forEach((message2, index) => {
-    if (message2?.role !== "assistant" || !Array.isArray(message2.content)) return;
-    if (!message2.content.some(ours)) return;
-    messages[index] = { ...message2, content: message2.content.map((part) => {
+  messages.forEach((message, index) => {
+    if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
+    if (!message.content.some(ours)) return;
+    messages[index] = { ...message, content: message.content.map((part) => {
       if (!ours(part)) return part;
       if (part.type === "tool-call") return { type: "text", text: `[ran ${part.name}: ${JSON.stringify(part.input).slice(0, 1500)}]` };
       const value = part.result?.value ?? part.result;
@@ -202,8 +290,61 @@ function plainHistory(messages) {
 }
 
 // src/mcp.ts
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID as randomUUID2, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
+
+// src/shared.ts
+import { randomUUID } from "node:crypto";
+import { chmod, constants, copyFile, link, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+var said = (error) => error instanceof Error ? error.message : String(error);
+var plain = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var missing = (error) => error.code === "ENOENT";
+var ifMissing = (value) => (error) => {
+  if (missing(error)) return value;
+  throw error;
+};
+var inLine = (last2, keep) => (work) => {
+  const next = (last2() ?? Promise.resolve()).catch(() => {
+  }).then(work);
+  keep(next.then(() => {
+  }, () => {
+  }));
+  return next;
+};
+var queue = (name, key = "last") => {
+  const line = globalThis[`__opopencode_${name}`] ??= {};
+  line[key] ??= Promise.resolve();
+  return inLine(() => line[key], (next) => {
+    line[key] = next;
+  });
+};
+async function writeAtomic(path, content, { mode = 420, fresh = false } = {}) {
+  await mkdir(dirname(path), { recursive: true });
+  const temporary2 = join(dirname(path), `.opopencode-${randomUUID()}.tmp`);
+  try {
+    const old = fresh ? void 0 : (await stat(path).catch(ifMissing(null)))?.mode;
+    await writeFile(temporary2, content, { mode });
+    if (old !== void 0) await chmod(temporary2, old);
+    if (fresh) return await link(temporary2, path).catch((error) => {
+      if (error.code === "EEXIST") throw error;
+      return copyFile(temporary2, path, constants.COPYFILE_EXCL);
+    });
+    for (let tries = 0; ; tries++) {
+      try {
+        return await rename(temporary2, path);
+      } catch (error) {
+        if (tries === 10 || !["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw error;
+        await new Promise((resolve11) => setTimeout(resolve11, 50));
+      }
+    }
+  } finally {
+    await rm(temporary2, { force: true }).catch(() => {
+    });
+  }
+}
+
+// src/mcp.ts
 var SERVER = "opopencode";
 var VERSIONS = ["2025-11-25", "2025-06-18"];
 var LARGEST = 4 * 1024 * 1024;
@@ -245,12 +386,13 @@ function problemWith(schema, value, at = "input") {
   }
   return null;
 }
-var said = (text2, isError = false) => ({ content: [{ type: "text", text: text2 }], ...isError ? { isError } : {} });
+var answered = (text2, isError = false) => ({ content: [{ type: "text", text: text2 }], ...isError ? { isError } : {} });
 var digest = (text2) => createHash("sha256").update(text2).digest();
+var KEPT = 30 * 6e4;
 var Refused = class extends Error {
   code;
-  constructor(code, message2) {
-    super(message2);
+  constructor(code, message) {
+    super(message);
     this.code = code;
   }
 };
@@ -269,13 +411,13 @@ var ToolServer = class _ToolServer {
     this.server.unref();
   }
   static async start(lender) {
-    const own = new _ToolServer(lender);
+    const own2 = new _ToolServer(lender);
     await new Promise((resolve11, reject) => {
-      own.server.once("error", reject);
-      own.server.listen(0, "127.0.0.1", resolve11);
+      own2.server.once("error", reject);
+      own2.server.listen(0, "127.0.0.1", resolve11);
     });
-    own.port = own.server.address().port;
-    return own;
+    own2.port = own2.server.address().port;
+    return own2;
   }
   /** How ACP's `mcpServers` names it. */
   get entry() {
@@ -286,8 +428,14 @@ var ToolServer = class _ToolServer {
   }
   /** Stops every running tool: the user pressed Stop. */
   cancel() {
-    for (const job of this.jobs.values()) job.stop.abort();
-    this.jobs.clear();
+    for (const [id, job] of this.jobs) {
+      job.stop.abort();
+      this.drop(id);
+    }
+  }
+  drop(id) {
+    clearTimeout(this.jobs.get(id)?.expiry);
+    this.jobs.delete(id);
   }
   close() {
     this.cancel();
@@ -295,45 +443,45 @@ var ToolServer = class _ToolServer {
     this.server.closeAllConnections();
   }
   async serve(request, response) {
-    const answer = (status, body, headers = {}) => {
+    const answer2 = (status, body, headers = {}) => {
       response.writeHead(status, { ...body === void 0 ? {} : { "content-type": "application/json" }, ...headers });
       response.end(body === void 0 ? void 0 : JSON.stringify(body));
     };
-    const fail = (status, code, message3, id = null) => answer(status, { jsonrpc: "2.0", id, error: { code, message: message3 } });
-    if (request.headers.host !== `127.0.0.1:${this.port}` || request.headers.origin !== void 0) return answer(403);
-    if (!timingSafeEqual(digest(request.headers.authorization ?? ""), digest(`Bearer ${this.secret}`))) return answer(401, void 0, { "www-authenticate": "Bearer" });
-    if (request.url !== "/mcp") return answer(404);
-    if (request.method !== "POST") return answer(405, void 0, { allow: "POST" });
+    const fail = (status, code, message2, id = null) => answer2(status, { jsonrpc: "2.0", id, error: { code, message: message2 } });
+    if (request.headers.host !== `127.0.0.1:${this.port}` || request.headers.origin !== void 0) return answer2(403);
+    if (!timingSafeEqual(digest(request.headers.authorization ?? ""), digest(`Bearer ${this.secret}`))) return answer2(401, void 0, { "www-authenticate": "Bearer" });
+    if (request.url !== "/mcp") return answer2(404);
+    if (request.method !== "POST") return answer2(405, void 0, { allow: "POST" });
     const chunks = [];
     let size = 0;
     for await (const chunk of request) {
       size += chunk.length;
-      if (size > LARGEST) return answer(413, void 0, { connection: "close" });
+      if (size > LARGEST) return answer2(413, void 0, { connection: "close" });
       chunks.push(chunk);
     }
-    let message2;
+    let message;
     try {
-      message2 = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     } catch {
       return fail(400, -32700, "That is not JSON");
     }
-    if (message2 === null || typeof message2 !== "object" || Array.isArray(message2) || message2.jsonrpc !== "2.0") return fail(400, -32600, "Send one JSON-RPC message at a time");
+    if (message === null || typeof message !== "object" || Array.isArray(message) || message.jsonrpc !== "2.0") return fail(400, -32600, "Send one JSON-RPC message at a time");
     const version = request.headers["mcp-protocol-version"];
-    if (version !== void 0 && !VERSIONS.includes(String(version))) return fail(400, -32600, `Unsupported protocol version; this server speaks ${VERSIONS.join(" and ")}`, message2.id ?? null);
+    if (version !== void 0 && !VERSIONS.includes(String(version))) return fail(400, -32600, `Unsupported protocol version; this server speaks ${VERSIONS.join(" and ")}`, message.id ?? null);
     const session = String(request.headers["mcp-session-id"] ?? "");
-    if (message2.id === void 0 || typeof message2.method !== "string") {
-      if (message2.method === "notifications/cancelled") this.asked.get(`${session} ${JSON.stringify(message2.params?.requestId)}`)?.abort();
-      return answer(202);
+    if (message.id === void 0 || typeof message.method !== "string") {
+      if (message.method === "notifications/cancelled") this.asked.get(`${session} ${JSON.stringify(message.params?.requestId)}`)?.abort();
+      return answer2(202);
     }
-    const key = `${session} ${JSON.stringify(message2.id)}`;
+    const key = `${session} ${JSON.stringify(message.id)}`;
     const gone = new AbortController();
     this.asked.set(key, gone);
     response.once("close", () => gone.abort());
     try {
-      const result = await this.answer(message2.method, message2.params ?? {}, gone.signal);
-      answer(200, { jsonrpc: "2.0", id: message2.id, result }, message2.method === "initialize" ? { "mcp-session-id": randomUUID() } : {});
+      const result = await this.answer(message.method, message.params ?? {}, gone.signal);
+      answer2(200, { jsonrpc: "2.0", id: message.id, result }, message.method === "initialize" ? { "mcp-session-id": randomUUID2() } : {});
     } catch (error) {
-      fail(200, error instanceof Refused ? error.code : -32603, error instanceof Error ? error.message : String(error), message2.id);
+      fail(200, error instanceof Refused ? error.code : -32603, said(error), message.id);
     } finally {
       if (this.asked.get(key) === gone) this.asked.delete(key);
     }
@@ -347,9 +495,9 @@ var ToolServer = class _ToolServer {
     if (tool === void 0) throw new Refused(-32602, `No tool is called ${params.name}`);
     const input = params.arguments ?? {};
     const problem2 = problemWith(tool.input, input);
-    if (problem2 !== null) return said(problem2, true);
+    if (problem2 !== null) return answered(problem2, true);
     if (tool !== WAIT) return this.wait(this.begin(tool, input), gone, true);
-    if (!this.jobs.has(input.id)) return said(`Nothing is running with the id ${input.id}. Its result was already given, or it was stopped.`, true);
+    if (!this.jobs.has(input.id)) return answered(`Nothing is running with the id ${input.id}. Its result was already given, or it was stopped.`, true);
     return this.wait(input.id, gone, false);
   }
   begin(tool, input) {
@@ -359,12 +507,17 @@ var ToolServer = class _ToolServer {
       try {
         const call = await this.lender.context(tool);
         if (stop.signal.aborted) throw new Error("Stopped");
-        return said((await tool.execute(input, { ...call, signal: stop.signal })).content);
+        return answered((await tool.execute(input, { ...call, signal: stop.signal })).content);
       } catch (error) {
-        return said((error instanceof Error ? error.message : String(error)) || "It failed without saying why", true);
+        return answered(said(error) || "It failed without saying why", true);
       }
     };
-    this.jobs.set(id, { stop, done: run3() });
+    const done = run3();
+    this.jobs.set(id, { stop, done });
+    void done.then(() => {
+      const job = this.jobs.get(id);
+      if (job !== void 0) job.expiry = setTimeout(() => this.drop(id), KEPT).unref();
+    });
     return id;
   }
   /**
@@ -386,102 +539,28 @@ var ToolServer = class _ToolServer {
     clearTimeout(timer);
     gone.removeEventListener("abort", leave);
     job.stop.signal.removeEventListener("abort", leave);
-    if (job.stop.signal.aborted) return said("Stopped", true);
+    if (job.stop.signal.aborted) return answered("Stopped", true);
     if (gone.aborted) {
       if (first2) {
         job.stop.abort();
-        this.jobs.delete(id);
+        this.drop(id);
       }
-      return said("Cancelled", true);
+      return answered("Cancelled", true);
     }
-    if (result === null) return said(`Not finished yet, and still going: it may be working, or waiting for the user. Call ${WAIT.name} with id "${id}" for its result. Don't start it again.`);
-    this.jobs.delete(id);
+    if (result === null) return answered(`Not finished yet, and still going: it may be working, or waiting for the user. Call ${WAIT.name} with id "${id}" for its result. Don't start it again.`);
+    this.drop(id);
     return result;
   }
 };
 
 // src/computers.ts
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
-
-// src/run.ts
-import { spawn as spawn2 } from "node:child_process";
-var KEEP = 4 * 1024 * 1024;
-function run(program, args, options = {}) {
-  return start(program, args, options, false);
-}
-function runShell(command, options = {}) {
-  return start(command, [], options, options.shell ?? true);
-}
-function start(program, args, options, shell) {
-  if (options.signal?.aborted) return Promise.resolve({ code: null, stdout: "", stderr: "", timedOut: false });
-  return new Promise((resolve11, reject) => {
-    const child2 = spawn2(program, args, { cwd: options.cwd, env: options.env ?? process.env, shell, windowsHide: true, detached: process.platform !== "win32", stdio: "pipe" });
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let stopped = false;
-    let forced;
-    const end = () => {
-      clearTimeout(timer);
-      clearTimeout(forced);
-      options.signal?.removeEventListener("abort", kill);
-    };
-    const finish = (code) => {
-      end();
-      resolve11({ code: stopped ? null : code, stdout, stderr, timedOut });
-    };
-    const kill = () => {
-      if (child2.pid === void 0 || stopped) return;
-      stopped = true;
-      clearTimeout(timer);
-      if (process.platform === "win32") spawn2("taskkill", ["/pid", String(child2.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => child2.kill()).on("close", (code) => {
-        if (code !== 0) child2.kill();
-      });
-      else try {
-        process.kill(-child2.pid, "SIGKILL");
-      } catch {
-        child2.kill("SIGKILL");
-      }
-      forced = setTimeout(() => {
-        child2.stdout.destroy();
-        child2.stderr.destroy();
-        finish(null);
-      }, 2e3);
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      kill();
-    }, options.timeout ?? 6e4);
-    options.signal?.addEventListener("abort", kill, { once: true });
-    child2.stdout.setEncoding("utf8").on("data", (text2) => {
-      if (stdout.length < KEEP) stdout += text2;
-    });
-    child2.stderr.setEncoding("utf8").on("data", (text2) => {
-      if (stderr.length < KEEP) stderr += text2;
-    });
-    child2.once("error", (error) => {
-      end();
-      reject(error);
-    });
-    child2.once("close", finish);
-    child2.stdin.on("error", () => {
-    });
-    child2.stdin.end(options.input ?? "");
-  });
-}
-async function must(program, args, options = {}) {
-  const ran = await run(program, args, options);
-  if (ran.code !== 0) throw new Error((ran.stderr || ran.stdout).trim() || `${program} exited with ${ran.code}`);
-  return ran.stdout;
-}
-
-// src/computers.ts
+import { join as join2 } from "node:path";
 var KEY = "computers";
 var isAddress = (name) => /^[\d.]+$|:/.test(name);
 async function ownName() {
-  const own = process.platform === "darwin" ? (await run("scutil", ["--get", "LocalHostName"])).stdout.trim() : "";
-  return own || hostname();
+  const own2 = process.platform === "darwin" ? (await run("scutil", ["--get", "LocalHostName"])).stdout.trim() : "";
+  return own2 || hostname();
 }
 var isLoopback = (url) => /^(localhost|127\..*|\[::1\])$/.test(new URL(url).hostname);
 var isTailscale = (url) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(new URL(url).hostname);
@@ -532,29 +611,26 @@ var Computers = class {
     throw new Error(`${await ownName()} can't reach ${name} at ${reachable(urls).join(" or ")}. A firewall may be in the way`);
   }
   async redeem(url, code, called) {
-    const answer = await fetch(`${url}/auth/connect/${code}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(1e4) }).catch(() => {
+    const answer2 = await fetch(`${url}/auth/connect/${code}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(1e4) }).catch(() => {
       throw new Unreachable(`${new URL(url).host} can't be reached. Is it on, with OpenCode running?`);
     });
-    if (!answer.ok) throw new Error(answer.status === 401 ? "That link expired or was already used" : `That computer answered ${answer.status}`);
-    const { token } = await answer.json();
+    if (!answer2.ok) throw new Error(answer2.status === 401 ? "That link expired or was already used" : `That computer answered ${answer2.status}`);
+    const { token } = await answer2.json();
     const name = called ?? await this.nameOf(url, token);
     await this.change((all2) => [...all2.filter((each) => each.url !== url && each.name.toLowerCase() !== name.toLowerCase()), { name, url, token }]);
     return name;
   }
   async nameOf(url, token) {
     const info = await ask({ name: "", url, token }, "GET", "/api/info");
-    const told2 = String(info?.hostname ?? info?.data?.hostname ?? new URL(url).hostname);
-    return isAddress(told2) ? await plugin({ name: told2, url, token }, "name").catch(() => told2) : told2.split(".")[0];
+    const told3 = String(info?.hostname ?? info?.data?.hostname ?? new URL(url).hostname);
+    return isAddress(told3) ? await plugin({ name: told3, url, token }, "name").catch(() => told3) : told3.split(".")[0];
   }
   forget(name) {
     return this.change((all2) => all2.filter((each) => each.name.toLowerCase() !== name.toLowerCase()));
   }
   // One at a time, however many project folders have the plugin open, or two links at once would lose one.
   change(work) {
-    const next = lock.last.catch(() => {
-    }).then(async () => this.store.set(KEY, work(await this.list())));
-    lock.last = next;
-    return next;
+    return alone(async () => this.store.set(KEY, work(await this.list())));
   }
   /** Forgets a computer and has it forget this one. One that is off keeps its side until it is removed there too. */
   async part(name) {
@@ -572,9 +648,9 @@ var Computers = class {
 };
 var Unreachable = class extends Error {
 };
-var lock = globalThis.__opopencode_computers ??= { last: Promise.resolve() };
+var alone = queue("computers");
 async function ask(computer, method, path, body, timeout = 2e4) {
-  const answer = await fetch(`${computer.url}${path}`, {
+  const answer2 = await fetch(`${computer.url}${path}`, {
     method,
     headers: { authorization: `Basic ${Buffer.from(`opencode:${computer.token}`).toString("base64")}`, ...body === void 0 ? {} : { "content-type": "application/json" } },
     ...body === void 0 ? {} : { body: JSON.stringify(body) },
@@ -582,16 +658,16 @@ async function ask(computer, method, path, body, timeout = 2e4) {
   }).catch((error) => {
     throw new Error(error?.name === "TimeoutError" ? `${computer.name || computer.url} took too long to answer` : `${computer.name || computer.url} can't be reached. Is it on, with OpenCode running?`);
   });
-  const text2 = await answer.text();
-  if (!answer.ok) throw new Error(`${computer.name || computer.url} answered ${answer.status}: ${text2.slice(0, 200)}`);
+  const text2 = await answer2.text();
+  if (!answer2.ok) throw new Error(`${computer.name || computer.url} answered ${answer2.status}: ${text2.slice(0, 200)}`);
   return text2 === "" ? null : JSON.parse(text2);
 }
 var sessionsOn = async (computer) => ((await ask(computer, "GET", "/api/session?limit=30"))?.data ?? []).map((session) => ({ id: session.id, title: session.title, directory: session.location?.directory, updated: session.time?.updated }));
 function transcript(messages, max = 12e3) {
-  const lines = messages.flatMap((message2) => {
-    if (message2.type === "user") return [`User: ${message2.text}`];
-    if (message2.type !== "assistant") return [];
-    return [`Agent: ${(message2.content ?? []).map((part) => part.type === "text" ? part.text : part.type === "tool" ? `[${part.name ?? part.tool}]` : "").filter(Boolean).join("\n")}`];
+  const lines = messages.flatMap((message) => {
+    if (message.type === "user") return [`User: ${message.text}`];
+    if (message.type !== "assistant") return [];
+    return [`Agent: ${(message.content ?? []).map((part) => part.type === "text" ? part.text : part.type === "tool" ? `[${part.name ?? part.tool}]` : "").filter(Boolean).join("\n")}`];
   });
   return lines.join("\n\n").slice(-max);
 }
@@ -605,7 +681,7 @@ async function send(computer, sessionID, text2, wait) {
   if (!wait) return "Sent. The agent there is working on it.";
   await ask(computer, "POST", `/api/experimental/session/${encodeURIComponent(sessionID)}/wait`, void 0, 10 * 6e4);
   const messages = (await ask(computer, "GET", `${path}/message?limit=10&order=desc`))?.data ?? [];
-  const reply = messages.find((message2) => message2.type === "assistant");
+  const reply = messages.find((message) => message.type === "assistant");
   return reply === void 0 ? "It finished without a reply." : transcript([reply]);
 }
 async function start2(computer, directory, text2) {
@@ -620,14 +696,14 @@ async function plugin(computer, method, input = {}, timeout, patience = 15) {
       if (output.error) throw new Error(output.error);
       return output.value;
     } catch (error) {
-      if (String(error).includes("rpc.method_not_found")) throw new Error(`${computer.name} runs an older OPopencode. Update it below.`);
+      if (String(error).includes("rpc.method_not_found")) throw new Error(`${computer.name} runs an older OPopencode. Run opencode plugin update there.`);
       if (!String(error).includes("rpc.unavailable")) throw error;
       if (tries === patience) throw new Error(`${computer.name} doesn't have OPopencode`);
       await new Promise((resolve11) => setTimeout(resolve11, 1e3));
     }
   }
 }
-var configFolder = () => process.env.OPENCODE_CONFIG_DIR ?? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode");
+var configFolder = () => process.env.OPENCODE_CONFIG_DIR ?? join2(process.env.XDG_CONFIG_HOME || join2(homedir(), ".config"), "opencode");
 
 // src/distill.ts
 var ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -669,9 +745,9 @@ var time = (value) => {
 function aheadOf(used, resetsAt, minutes, now = Date.now()) {
   if (resetsAt === null || minutes === null) return null;
   const length = minutes * 6e4;
-  const start3 = resetsAt - length;
-  if (now < start3 || now >= resetsAt) return null;
-  return Math.round(used - (now - start3) / length * 100);
+  const start4 = resetsAt - length;
+  if (now < start4 || now >= resetsAt) return null;
+  return Math.round(used - (now - start4) / length * 100);
 }
 var window = (label2, used, resets, minutes) => {
   if (typeof used !== "number" || !Number.isFinite(used)) return [];
@@ -706,23 +782,22 @@ var CLAUDE_INPUT = [
   JSON.stringify({ type: "control_request", request_id: "usage", request: { subtype: "get_usage", skip_behaviors: true } }),
   ""
 ].join("\n");
-var isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 function claudeRateLimitOf(native) {
-  if (!isObject(native)) return void 0;
+  if (!plain(native)) return void 0;
   if (native.rateLimit !== void 0) return native.rateLimit;
   const provider = native["claude-agent"];
-  return isObject(provider) ? provider.rateLimit : void 0;
+  return plain(provider) ? provider.rateLimit : void 0;
 }
 function claudeReadings(info) {
-  if (!isObject(info)) return [];
+  if (!plain(info)) return [];
   const type = typeof info.rateLimitType === "string" ? info.rateLimitType : void 0;
   const rejected = info.status === "rejected";
   const percent = (value) => typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value * 100, 0), 100) : null;
   const top = () => rejected && type !== void 0 ? 100 : percent(info.utilization);
   const found2 = /* @__PURE__ */ new Map();
-  if (isObject(info.unifiedWindows)) {
+  if (plain(info.unifiedWindows)) {
     for (const [id, value] of Object.entries(info.unifiedWindows)) {
-      if (!(id in CLAUDE_WINDOWS) || !isObject(value)) continue;
+      if (!(id in CLAUDE_WINDOWS) || !plain(value)) continue;
       const same2 = id === type;
       const used = same2 && rejected ? 100 : percent(value.utilization) ?? (same2 ? top() : null);
       if (used === null) continue;
@@ -736,11 +811,11 @@ function claudeReadings(info) {
   return [...found2.values()];
 }
 function claudeUsageAnswer(response) {
-  if (!isObject(response) || !isObject(response.rate_limits)) return { readings: [], available: false };
+  if (!plain(response) || !plain(response.rate_limits)) return { readings: [], available: false };
   const readings = [];
   for (const id of CLAUDE_ORDER) {
     const bucket = response.rate_limits[id];
-    if (!isObject(bucket)) continue;
+    if (!plain(bucket)) continue;
     const value = typeof bucket.utilization_precise === "number" && Number.isFinite(bucket.utilization_precise) ? bucket.utilization_precise : bucket.utilization;
     if (typeof value !== "number" || !Number.isFinite(value)) continue;
     readings.push({ id, used: Math.min(Math.max(value, 0), 100), resetsAt: time(bucket.resets_at) });
@@ -748,12 +823,12 @@ function claudeUsageAnswer(response) {
   return { readings, available: response.rate_limits_available !== false };
 }
 var claudeState = () => globalThis.__opopencode_claude_limits ??= { at: 0, windows: {} };
-var claudeWrite = globalThis.__opopencode_claude_write ??= { last: Promise.resolve() };
+var claudeWrite = queue("claude_write");
 function storedClaude(value) {
-  if (!isObject(value) || !isObject(value.windows)) return null;
+  if (!plain(value) || !plain(value.windows)) return null;
   const windows2 = {};
   for (const [id, saved] of Object.entries(value.windows)) {
-    if (!(id in CLAUDE_WINDOWS) || !isObject(saved) || typeof saved.used !== "number" || !Number.isFinite(saved.used)) continue;
+    if (!(id in CLAUDE_WINDOWS) || !plain(saved) || typeof saved.used !== "number" || !Number.isFinite(saved.used)) continue;
     if (saved.resetsAt !== null && typeof saved.resetsAt !== "number") continue;
     windows2[id] = { used: Math.min(Math.max(saved.used, 0), 100), resetsAt: saved.resetsAt };
   }
@@ -775,11 +850,7 @@ function persistClaude() {
   const store = state.store;
   if (store === void 0) return Promise.resolve();
   const saved = { at: state.at, windows: Object.fromEntries(Object.entries(state.windows).map(([id, each]) => [id, { ...each }])) };
-  const next = claudeWrite.last.catch(() => {
-  }).then(() => store.set(CLAUDE_KEY, saved));
-  claudeWrite.last = next;
-  return next.then(() => {
-  });
+  return claudeWrite(() => store.set(CLAUDE_KEY, saved));
 }
 function claudeWindows(now = Date.now()) {
   const state = claudeState();
@@ -794,7 +865,11 @@ function claudeWindows(now = Date.now()) {
 function publishClaude(now) {
   const windows2 = claudeWindows(now);
   const entry = shared.get("claude");
-  if (entry !== void 0) entry.last = windows2.length === 0 ? void 0 : { id: "claude", name: "Claude", windows: windows2 };
+  if (entry === void 0) return;
+  entry.last = windows2.length === 0 ? void 0 : { id: "claude", name: "Claude", windows: windows2 };
+  if (entry.pending) return;
+  if (entry.last === void 0) entry.at = 0;
+  else entry.value = Promise.resolve(entry.last);
 }
 async function applyClaude(readings, now) {
   const state = claudeState();
@@ -804,9 +879,9 @@ async function applyClaude(readings, now) {
     if (reading.resetsAt !== null && reading.resetsAt <= now) continue;
     const existing = state.windows[reading.id];
     let used = Math.min(Math.max(reading.used, 0), 100);
-    if (existing !== void 0 && reading.resetsAt !== null && existing.resetsAt === reading.resetsAt && existing.used > used) used = existing.used;
     let resetsAt = reading.resetsAt;
     if (resetsAt === null && existing !== void 0 && existing.resetsAt !== null && existing.resetsAt > now) resetsAt = existing.resetsAt;
+    if (existing !== void 0 && resetsAt !== null && existing.resetsAt === resetsAt && existing.used > used) used = existing.used;
     if (existing === void 0 || existing.used !== used || existing.resetsAt !== resetsAt) {
       state.windows[reading.id] = { used, resetsAt };
       changed = true;
@@ -846,35 +921,35 @@ async function rememberClaude(info, now = Date.now()) {
   return applyClaude(readings, now);
 }
 function claudeEnv(provider) {
-  if (!isObject(provider)) return void 0;
-  const settings = isObject(provider.settings) ? provider.settings : {};
+  if (!plain(provider)) return void 0;
+  const settings = plain(provider.settings) ? provider.settings : {};
   const env = {};
   if (typeof settings.baseURL === "string") env.ANTHROPIC_BASE_URL = settings.baseURL;
   if (typeof settings.apiKey === "string") env.ANTHROPIC_API_KEY = settings.apiKey;
   if (typeof settings.authToken === "string") env.ANTHROPIC_AUTH_TOKEN = settings.authToken;
   const dirs = (Array.isArray(settings.configDir) ? settings.configDir : [settings.configDir]).filter((each) => typeof each === "string");
   if (dirs.length > 0) env.CLAUDE_CONFIG_DIR = resolve2(dirs[0].replace(/^~\//, `${homedir2()}/`));
-  if (isObject(provider.headers)) {
+  if (plain(provider.headers)) {
     const headers = Object.entries(provider.headers).filter(([, value]) => typeof value === "string").map(([name, value]) => `${name}: ${value}`);
     if (headers.length > 0) env.ANTHROPIC_CUSTOM_HEADERS = headers.join("\n");
   }
-  if (isObject(provider.body) && Object.keys(provider.body).length > 0) env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify(provider.body);
+  if (plain(provider.body) && Object.keys(provider.body).length > 0) env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify(provider.body);
   return Object.keys(env).length > 0 ? env : void 0;
 }
 async function claudeUsage(read2 = must, env) {
   const merged = { ...process.env, CLAUDE_CODE_ENTRYPOINT: "opencode", ...env };
-  const answer = await read2(merged.OPENCODE_CLAUDE_PATH || "claude", CLAUDE_ARGS, { cwd: tmpdir(), env: merged, input: CLAUDE_INPUT, timeout: 2e4 });
+  const answer2 = await read2(merged.OPENCODE_CLAUDE_PATH || "claude", CLAUDE_ARGS, { cwd: tmpdir(), env: merged, input: CLAUDE_INPUT, timeout: 2e4 });
   let usage;
-  for (const line of answer.split("\n")) {
+  for (const line of answer2.split("\n")) {
     if (line.trim() === "") continue;
-    let message2;
+    let message;
     try {
-      message2 = JSON.parse(line);
+      message = JSON.parse(line);
     } catch {
       continue;
     }
-    if (message2?.type !== "control_response") continue;
-    const response = message2.response;
+    if (message?.type !== "control_response") continue;
+    const response = message.response;
     if (response?.request_id === "usage") {
       if (response.subtype !== "success") throw new Error(typeof response.error === "string" ? response.error : "Claude Code could not report its usage");
       usage = response.response;
@@ -889,16 +964,16 @@ async function readClaude(options = {}) {
   const now = options.now ?? Date.now();
   if (pruneClaude(now)) await persistClaude().catch(() => {
   });
-  let answer = null;
+  let answer2 = null;
   try {
-    answer = claudeUsageAnswer(await (options.usage ? options.usage() : claudeUsage(must, options.env)));
-    if (answer.readings.length > 0) await applyClaude(answer.readings, now);
+    answer2 = claudeUsageAnswer(await (options.usage ? options.usage() : claudeUsage(must, options.env)));
+    if (answer2.readings.length > 0) await applyClaude(answer2.readings, now);
   } catch {
   }
   pruneClaude(now);
   const windows2 = claudeWindows(now);
   if (windows2.length > 0) return windows2;
-  if (answer !== null && !answer.available) return [];
+  if (answer2 !== null && !answer2.available) return [];
   throw new Error("Shows after Claude's next answer");
 }
 async function codex() {
@@ -906,8 +981,8 @@ async function codex() {
   try {
     await agent.request("initialize", { clientInfo: { name: "opopencode", version: "0.0.1" } }, 15e3);
     agent.notify("initialized", {});
-    const answer = await agent.request("account/rateLimits/read", null, 15e3);
-    const limits2 = answer?.rateLimits;
+    const answer2 = await agent.request("account/rateLimits/read", null, 15e3);
+    const limits2 = answer2?.rateLimits;
     return [limits2?.primary, limits2?.secondary].flatMap((each) => {
       const minutes = each?.windowDurationMins ?? null;
       return window(minutes === 300 ? "5 hours" : minutes === 10080 ? "Week" : "Limit", each?.usedPercent, each?.resetsAt, minutes);
@@ -946,11 +1021,11 @@ async function vibe() {
   }
 }
 function monthBefore(resetsAt) {
-  const start3 = new Date(resetsAt);
-  const day = start3.getUTCDate();
-  start3.setUTCMonth(start3.getUTCMonth() - 1);
-  if (start3.getUTCDate() !== day) start3.setUTCDate(0);
-  return (resetsAt - start3.getTime()) / 6e4;
+  const start4 = new Date(resetsAt);
+  const day = start4.getUTCDate();
+  start4.setUTCMonth(start4.getUTCMonth() - 1);
+  if (start4.getUTCDate() !== day) start4.setUTCDate(0);
+  return (resetsAt - start4.getTime()) / 6e4;
 }
 async function readGo(connections, request = fetch) {
   let refused = false;
@@ -961,20 +1036,20 @@ async function readGo(connections, request = fetch) {
     if (!token) continue;
     const { server, orgID } = credential.metadata ?? {};
     const origin = typeof server === "string" ? new URL(server).origin.replace("https://console.opencode.ai", "https://opencode.ai") : "https://opencode.ai";
-    const answer = await request(`${origin}/zen/go/v1/usage`, {
+    const answer2 = await request(`${origin}/zen/go/v1/usage`, {
       headers: { accept: "application/json", authorization: `Bearer ${token}`, ...typeof orgID === "string" ? { "x-opencode-org-id": orgID } : {} },
       redirect: "error",
       signal: AbortSignal.timeout(15e3)
     }).catch(() => {
       throw new Error("Could not reach OpenCode");
     });
-    if (answer.status === 403) continue;
-    if (answer.status === 401) {
+    if (answer2.status === 403) continue;
+    if (answer2.status === 401) {
       refused = true;
       continue;
     }
-    if (!answer.ok) throw new Error(`OpenCode answered ${answer.status}`);
-    const usage = (await answer.json())?.usage;
+    if (!answer2.ok) throw new Error(`OpenCode answered ${answer2.status}`);
+    const usage = (await answer2.json())?.usage;
     const meter = (label2, found2, minutes) => window(label2, found2?.status === "rate-limited" ? 100 : found2?.percent, found2?.resetsAt, minutes);
     const monthEnd = time(usage?.monthly?.resetsAt);
     return [
@@ -993,6 +1068,7 @@ var READERS = [
   ["vibe", "Mistral Vibe", vibe]
 ];
 var FRESH = 5 * 6e4;
+var AGAIN = 6e4;
 var shared = globalThis.__opopencode_limits2 ??= /* @__PURE__ */ new Map();
 function limits(providerIDs, refresh = false, readers = READERS, env) {
   const plans = new Set(providerIDs.map((id) => PROVIDERS[id]));
@@ -1003,10 +1079,11 @@ function limits(providerIDs, refresh = false, readers = READERS, env) {
     const value = read2(refresh, env).then(
       (windows2) => entry.last = windows2.length === 0 ? { id, name, windows: windows2, error: "No plan limits on this account" } : { id, name, windows: windows2 },
       (error) => {
-        const failed = { id, name, windows: [], error: error instanceof Error ? error.message : String(error) };
+        const failed = { id, name, windows: [], error: said(error) };
         const kept = entry.last?.windows.filter((window2) => window2.resetsAt !== null && window2.resetsAt > Date.now()) ?? [];
+        entry.at = Date.now() - FRESH + AGAIN;
         entry.last = kept.length > 0 ? { id, name, windows: kept } : failed;
-        return failed;
+        return { ...failed, windows: kept };
       }
     ).finally(() => {
       entry.pending = false;
@@ -1043,7 +1120,7 @@ function duration(ms) {
   return `${Math.floor(minutes / 1440)}d ${Math.floor(minutes % 1440 / 60)}h`;
 }
 var LIMIT = /usage limit|subscription limit reached|quota (reached|exhausted|exceeded)|hit your .*limit|rate_limit_error|out of vibe allowance/i;
-var isLimitError = (message2) => LIMIT.test(message2);
+var isLimitError = (message) => LIMIT.test(message);
 function resetOf(found2, now = Date.now(), model) {
   const full = windowsOf(found2, model).filter((window2) => window2.used >= 99 && window2.resetsAt !== null && window2.resetsAt > now);
   return full.length === 0 ? null : Math.max(...full.map((window2) => window2.resetsAt));
@@ -1063,8 +1140,8 @@ var GROUPS = {
 function baseTools(ctx, computers, limits2, held2 = async () => null) {
   const cwd = ctx.location.directory;
   const shell = async (command, sessionID, options = {}) => {
-    const lock5 = await held2(sessionID);
-    return runShell(command, { ...options, cwd, ...lock5 ? { shell: lock5.shell, env: { ...options.env ?? process.env, ...lock5.env } } : {} });
+    const lock = await held2(sessionID);
+    return runShell(command, { ...options, cwd, ...lock ? { shell: lock.shell, env: { ...options.env ?? process.env, ...lock.env } } : {} });
   };
   return [
     {
@@ -1112,7 +1189,7 @@ ${distill([ran.stdout, ran.stderr].join("\n").replaceAll(secret, "[hidden]"))}` 
       description: "How much of each of the user's plans is used, whether spending is ahead of pace, and when each limit resets.",
       input: object({}),
       async execute() {
-        return { content: (await limits2()).map((each) => `${each.name}: ${each.error ?? each.windows.map((window2) => inWords(window2)).join("; ")}`).join("\n") };
+        return { content: (await limits2()).map((each) => `${each.name}: ${[...each.windows.map((window2) => inWords(window2)), ...each.error === void 0 ? [] : [each.error]].join("; ")}`).join("\n") };
       }
     },
     {
@@ -1157,30 +1234,30 @@ var asked = globalThis.__opopencode_asked ??= /* @__PURE__ */ new Map();
 var announcers = globalThis.__opopencode_announce ??= /* @__PURE__ */ new Set();
 
 // src/toolless.ts
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod as chmod2, mkdir as mkdir2, readFile, rename as rename2, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { join as join2 } from "node:path";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { join as join3 } from "node:path";
+import { randomUUID as randomUUID3 } from "node:crypto";
 var windows = process.platform === "win32";
 var DENIED = JSON.stringify({ decision: "deny", reason: "Tools are off while writing a summary." });
 async function publish(path, body) {
   if (await readFile(path, "utf8").catch(() => null) === body) return;
-  const staged = `${path}.${randomUUID2()}.tmp`;
-  await writeFile(staged, body);
-  if (!windows) await chmod(staged, 493);
-  await rename(staged, path);
+  const staged = `${path}.${randomUUID3()}.tmp`;
+  await writeFile2(staged, body);
+  if (!windows) await chmod2(staged, 493);
+  await rename2(staged, path);
 }
-async function toolless(root = join2(homedir3(), ".local", "share", "opopencode")) {
-  const folder = join2(root, "antigravity-no-tools");
-  const config = join2(folder, "config");
-  await mkdir(config, { recursive: true });
-  const script = join2(config, windows ? "deny.cmd" : "deny.sh");
+async function toolless(root = join3(homedir3(), ".local", "share", "opopencode")) {
+  const folder = join3(root, "antigravity-no-tools");
+  const config = join3(folder, "config");
+  await mkdir2(config, { recursive: true });
+  const script = join3(config, windows ? "deny.cmd" : "deny.sh");
   await publish(script, windows ? `@echo off\r
 echo ${DENIED}\r
 ` : `#!/bin/sh
 echo '${DENIED}'
 `);
-  await publish(join2(config, "hooks.json"), JSON.stringify({ "opopencode": { PreToolUse: [{ matcher: "*", hooks: [{ command: `"${script}"`, timeout: 10 }] }] } }));
+  await publish(join3(config, "hooks.json"), JSON.stringify({ "opopencode": { PreToolUse: [{ matcher: "*", hooks: [{ command: `"${script}"`, timeout: 10 }] }] } }));
   return folder;
 }
 
@@ -1188,13 +1265,13 @@ echo '${DENIED}'
 import { execFileSync as execFileSync3 } from "node:child_process";
 import { chmodSync, existsSync as existsSync3, lstatSync as lstatSync2, mkdirSync as mkdirSync2, readdirSync as readdirSync2, readFileSync as readFileSync2, readlinkSync, realpathSync, renameSync, rmSync as rmSync3, writeFileSync as writeFileSync2 } from "node:fs";
 import { homedir as homedir6, tmpdir as tmpdir3 } from "node:os";
-import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join5, resolve as resolve5, sep } from "node:path";
+import { basename as basename2, dirname as dirname4, isAbsolute as isAbsolute2, join as join6, resolve as resolve5, sep } from "node:path";
 
 // src/write-block-mac.ts
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir as homedir4, tmpdir as tmpdir2 } from "node:os";
-import { basename, dirname, join as join3, resolve as resolve3 } from "node:path";
+import { basename, dirname as dirname2, join as join4, resolve as resolve3 } from "node:path";
 var SANDBOX = "/usr/bin/sandbox-exec";
 var CACHES = [
   ".npm",
@@ -1232,7 +1309,8 @@ sessions='__SESSIONS__'
 [ -z "$spec" ] && [ -n "$OPENCODE_SESSION_ID" ] && spec=$sessions/$OPENCODE_SESSION_ID
 unset OPOPENCODE_SPEC OPOPENCODE_SHELL OPOPENCODE_SESSIONS
 [ -z "$spec" ] && exec "$real" "$@"
-case "$spec" in "$sessions"/*) ;; *) echo "OPopencode couldn't tell whether this command may write outside the project, so it did not run." >&2; exit 126;; esac
+name=\${spec#"$sessions"/}
+case "$name" in "$spec"|*/*) spec=;; esac
 [ -f "$spec" ] || { echo "OPopencode couldn't tell whether this command may write outside the project, so it did not run." >&2; exit 126; }
 read -r first < "$spec"
 [ "$first" = open ] && exec "$real" "$@"
@@ -1242,22 +1320,23 @@ exec ${SANDBOX} -f "$spec" "$real" "$@"
 `;
 var RUNNERS = ["/(docker|podman|containerd|buildkitd)[^/]*[.]sock$", "/com[.]docker[.]docker/", "/tmux-[0-9]+/", "/([.]screen|uscreens)/", "/zellij-[0-9]+/"];
 var quoted = (path) => `"${path.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-var lexical = (path) => dirname(resolve3(path)) === resolve3(path) ? resolve3(path) : join3(real(dirname(resolve3(path))), basename(path));
+var lexical = (path) => dirname2(resolve3(path)) === resolve3(path) ? resolve3(path) : join4(real(dirname2(resolve3(path))), basename(path));
 var subpaths = (paths) => [...new Set(paths.map((path) => `(subpath ${quoted(path)})`))];
 var rule = (what, filters) => filters.length === 0 ? [] : [`(${what} ${filters.join(" ")})`];
+var cache;
 function userCache() {
   try {
-    return [execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8", timeout: 5e3 }).trim()].filter(Boolean);
+    return cache ??= [execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8", timeout: 5e3 }).trim()].filter(Boolean);
   } catch {
     return [];
   }
 }
 function rules({ project, worktrees, repository, gitDir, scratch, state, kept, secret }, home2 = homedir4()) {
-  const keychains = state.length === 0 ? [] : [join3(home2, "Library", "Keychains", "login.keychain-db"), join3(home2, "Library", "Keychains", ".fl")].map((path) => `(prefix ${quoted(path)})`);
-  const open = [project, ...worktrees, ...repository ? [repository] : [], scratch, ...state, ...CACHES.map((path) => join3(home2, path)), ...userCache()].map(real);
+  const keychains = state.length === 0 ? [] : [join4(home2, "Library", "Keychains", "login.keychain-db"), join4(home2, "Library", "Keychains", ".fl")].map((path) => `(prefix ${quoted(path)})`);
+  const open = [project, ...worktrees, ...repository ? [repository] : [], scratch, ...state, ...CACHES.map((path) => join4(home2, path)), ...userCache()].map(real);
   const pinned = /* @__PURE__ */ new Set([...open, ...gitDir ? [gitDir] : []]);
   for (const path of [...kept, ...secret]) {
-    for (let at = dirname(lexical(path)); dirname(at) !== at; at = dirname(at)) if (open.some((root) => within(at, root))) pinned.add(at);
+    for (let at = dirname2(lexical(path)); dirname2(at) !== at; at = dirname2(at)) if (open.some((root) => within(at, root))) pinned.add(at);
   }
   const both = (paths) => subpaths(paths.flatMap((path) => [lexical(path), real(path)]));
   return [
@@ -1277,10 +1356,10 @@ function rules({ project, worktrees, repository, gitDir, scratch, state, kept, s
 }
 function unavailable() {
   if (!existsSync(SANDBOX)) return "sandbox-exec is missing";
-  const folder = mkdtempSync(join3(tmpdir2(), "opopencode-probe-"));
+  const folder = mkdtempSync(join4(tmpdir2(), "opopencode-probe-"));
   try {
-    execFileSync(SANDBOX, ["-p", `(version 1)(allow default)(deny file-write*)`, "/bin/sh", "-c", `! echo x > '${join3(folder, "x")}'`], { stdio: "ignore", timeout: 1e4 });
-    return existsSync(join3(folder, "x")) ? "macOS did not hold a test write" : null;
+    execFileSync(SANDBOX, ["-p", `(version 1)(allow default)(deny file-write*)`, "/bin/sh", "-c", `! echo x > '${join4(folder, "x")}'`], { stdio: "ignore", timeout: 1e4 });
+    return existsSync(join4(folder, "x")) ? "macOS did not hold a test write" : null;
   } catch {
     return "macOS did not run the test sandbox";
   } finally {
@@ -1291,27 +1370,27 @@ function unavailable() {
 // src/write-block-windows.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
 import { createHash as createHash2 } from "node:crypto";
-import { closeSync, constants, existsSync as existsSync2, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync as rmSync2, writeFileSync } from "node:fs";
+import { closeSync, constants as constants2, existsSync as existsSync2, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync as rmSync2, writeFileSync } from "node:fs";
 import { homedir as homedir5, release } from "node:os";
-import { dirname as dirname2, join as join4, resolve as resolve4 } from "node:path";
+import { dirname as dirname3, join as join5, resolve as resolve4 } from "node:path";
 function wxcExec() {
   const named = process.env.OPOPENCODE_WXC;
   if (named) return existsSync2(named) ? named : null;
-  const installed = join4(dirname2(base), "mxc", "node_modules", "@microsoft", "mxc-sdk", "bin", process.arch === "arm64" ? "arm64" : "x64", "wxc-exec.exe");
+  const installed = join5(dirname3(base), "mxc", "node_modules", "@microsoft", "mxc-sdk", "bin", process.arch === "arm64" ? "arm64" : "x64", "wxc-exec.exe");
   if (existsSync2(installed)) return installed;
-  return (process.env.PATH ?? "").split(";").map((folder) => join4(folder, "wxc-exec.exe")).find((path) => existsSync2(path)) ?? null;
+  return (process.env.PATH ?? "").split(";").map((folder) => join5(folder, "wxc-exec.exe")).find((path) => existsSync2(path)) ?? null;
 }
 function shellProblem(directory) {
-  const named = [directory, join4(directory, ".opencode"), configFolder()].flatMap((folder) => ["opencode.jsonc", "opencode.json"].map((name) => {
+  const named = [directory, join5(directory, ".opencode"), configFolder()].flatMap((folder) => ["opencode.jsonc", "opencode.json"].map((name) => {
     try {
-      return /^\s*(?:\{\s*)?"shell"\s*:\s*"([^"]+)"/m.exec(readFileSync(join4(folder, name), "utf8"))?.[1];
+      return /^\s*(?:\{\s*)?"shell"\s*:\s*"([^"]+)"/m.exec(readFileSync(join5(folder, name), "utf8"))?.[1];
     } catch {
       return void 0;
     }
   })).find(Boolean) ?? process.env.SHELL ?? "";
   return /(?:^|[\\/])(?:ba)?sh(?:\.exe)?$/i.test(named) ? "Git Bash can't run with this on. It needs PowerShell as OpenCode's shell" : null;
 }
-var compiler = () => join4(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", process.arch === "arm64" ? "FrameworkArm64" : "Framework64", "v4.0.30319", "csc.exe");
+var compiler = () => join5(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", process.arch === "arm64" ? "FrameworkArm64" : "Framework64", "v4.0.30319", "csc.exe");
 function unavailable2() {
   if (Number(release().split(".")[2]) < 26100) return "Needs Windows 11 24H2 or newer";
   const exe = wxcExec();
@@ -1345,11 +1424,11 @@ var EXCLUSIVE = 268435456;
 function pin(folder) {
   if (held.has(folder)) return;
   for (const name of readdirSync(folder)) if (name.startsWith(".opopencode-hold-")) try {
-    rmSync2(join4(folder, name), { force: true });
+    rmSync2(join5(folder, name), { force: true });
   } catch {
   }
-  const path = join4(folder, `.opopencode-hold-${process.pid}`);
-  held.set(folder, [openSync(path, constants.O_CREAT | constants.O_RDWR | EXCLUSIVE, 384), path]);
+  const path = join5(folder, `.opopencode-hold-${process.pid}`);
+  held.set(folder, [openSync(path, constants2.O_CREAT | constants2.O_RDWR | EXCLUSIVE, 384), path]);
 }
 function unpin(only) {
   for (const [folder, [file, path]] of held) {
@@ -1364,37 +1443,37 @@ function unpin(only) {
 }
 function spec(rules2, home2 = homedir5()) {
   const exe = wxcExec();
-  const local = process.env.LOCALAPPDATA || join4(home2, "AppData", "Local");
+  const local = process.env.LOCALAPPDATA || join5(home2, "AppData", "Local");
   const env = { TEMP: rules2.scratch, TMP: rules2.scratch, TMPDIR: rules2.scratch };
-  const caches = CACHES.filter((path) => !path.startsWith("Library/")).map((path) => join4(home2, path));
+  const caches = CACHES.filter((path) => !path.startsWith("Library/")).map((path) => join5(home2, path));
   for (const [name, path] of [["npm_config_cache", "npm-cache"], ["PIP_CACHE_DIR", "pip\\Cache"], ["UV_CACHE_DIR", "uv\\cache"], ["GOCACHE", "go-build"], ["YARN_CACHE_FOLDER", "Yarn\\Cache"], ["PLAYWRIGHT_BROWSERS_PATH", "ms-playwright"], ["npm_config_store_dir", "pnpm\\store"], ["pnpm_config_store_dir", "pnpm\\store"]]) {
-    if (process.env[name] === void 0) env[name] = join4(local, path);
+    if (process.env[name] === void 0) env[name] = join5(local, path);
     if (process.env[name] ?? env[name]) caches.push(process.env[name] || env[name]);
   }
-  caches.push(join4(rules2.project.slice(0, 3), ".pnpm-store"));
-  for (const path of caches) if (!existsSync2(path) && existsSync2(dirname2(path)) && unholdable(real(path)) === null) mkdirSync(path, { recursive: true });
+  caches.push(join5(rules2.project.slice(0, 3), ".pnpm-store"));
+  for (const path of caches) if (!existsSync2(path) && existsSync2(dirname3(path)) && unholdable(real(path)) === null) mkdirSync(path, { recursive: true });
   for (const path of Object.values(env)) if (unholdable(real(path)) === null) mkdirSync(path, { recursive: true });
   const needed = [rules2.project, ...rules2.worktrees.filter((path) => unholdable(path) === null), ...rules2.repository ? [rules2.repository] : [], rules2.scratch, ...rules2.state];
-  const wanted2 = [...needed, ...caches.filter((path) => existsSync2(path) && unholdable(real(path)) === null)];
+  const wanted = [...needed, ...caches.filter((path) => existsSync2(path) && unholdable(real(path)) === null)];
   const planted = (path) => {
-    for (let at = resolve4(path); dirname2(at) !== at; at = dirname2(at)) if (isLink(at) && wanted2.some((folder) => within(real(dirname2(at)), real(folder)))) return at;
+    for (let at = resolve4(path); dirname3(at) !== at; at = dirname3(at)) if (isLink(at) && wanted.some((folder) => within(real(dirname3(at)), real(folder)))) return at;
     return null;
   };
   for (const path of needed) {
-    const link = planted(path);
-    if (link !== null) throw new Error(`Writes can't be kept in this project while \u201C${link}\u201D is a link a command could have put there`);
+    const link2 = planted(path);
+    if (link2 !== null) throw new Error(`Writes can't be kept in this project while \u201C${link2}\u201D is a link a command could have put there`);
   }
-  const writable = [...new Set(wanted2.filter((path) => planted(path) === null).map((path) => real(path)))];
+  const writable = [...new Set(wanted.filter((path) => planted(path) === null).map((path) => real(path)))];
   const protect = (paths) => [...new Set(paths.flatMap((path) => {
-    const link = planted(path);
-    if (link !== null) throw new Error(`Writes can't be kept in this project while \u201C${link}\u201D is a link`);
+    const link2 = planted(path);
+    if (link2 !== null) throw new Error(`Writes can't be kept in this project while \u201C${link2}\u201D is a link`);
     const at = real(path);
     if (unholdable(at) !== null) return [];
-    mkdirSync(dirname2(at), { recursive: true });
+    mkdirSync(dirname3(at), { recursive: true });
     return [at];
   }))];
   const [kept, secret] = [protect(rules2.kept), protect(rules2.secret)];
-  for (const path of [...kept, ...secret]) if (writable.some((root) => dirname2(path).toLowerCase() !== root.toLowerCase() && within(dirname2(path), root))) pin(dirname2(path));
+  for (const path of [...kept, ...secret]) if (writable.some((root) => dirname3(path).toLowerCase() !== root.toLowerCase() && within(dirname3(path), root))) pin(dirname3(path));
   const policy = {
     version: "1.0.0",
     containment: "processcontainer",
@@ -1475,13 +1554,13 @@ static class Launcher {
 }
 `;
 function launcher(folder, name) {
-  const text2 = LAUNCHER2.replaceAll("__SESSIONS__", join4(base, "sessions").replaceAll("\\", "\\\\").replaceAll('"', '\\"'));
-  const own = join4(folder, createHash2("sha256").update(text2).digest("hex").slice(0, 12));
-  const path = join4(own, name);
+  const text2 = LAUNCHER2.replaceAll("__SESSIONS__", join5(base, "sessions").replaceAll("\\", "\\\\").replaceAll('"', '\\"'));
+  const own2 = join5(folder, createHash2("sha256").update(text2).digest("hex").slice(0, 12));
+  const path = join5(own2, name);
   if (existsSync2(path)) return path;
-  mkdirSync(own, { recursive: true });
-  rmSync2(join4(base, "run"), { recursive: true, force: true });
-  const source = join4(own, "launcher.cs");
+  mkdirSync(own2, { recursive: true });
+  rmSync2(join5(base, "run"), { recursive: true, force: true });
+  const source = join5(own2, "launcher.cs");
   writeFileSync(source, text2);
   execFileSync2(compiler(), ["/nologo", "/optimize", `/out:${path}`, source], { windowsHide: true, timeout: 6e4, stdio: "ignore" });
   return path;
@@ -1489,19 +1568,19 @@ function launcher(folder, name) {
 
 // src/write-block.ts
 var home = homedir6();
-var base = join5(process.env.XDG_DATA_HOME || join5(home, ".local", "share"), "opopencode", "block");
-var sessions = join5(base, "sessions");
+var base = join6(process.env.XDG_DATA_HOME || join6(home, ".local", "share"), "opopencode", "block");
+var sessions = join6(base, "sessions");
 function real(path, depth = 0) {
   const full = resolve5(path);
   try {
     return realpathSync.native(full);
   } catch {
     try {
-      if (depth < 20 && lstatSync2(full).isSymbolicLink()) return real(resolve5(dirname3(full), readlinkSync(full)), depth + 1);
+      if (depth < 20 && lstatSync2(full).isSymbolicLink()) return real(resolve5(dirname4(full), readlinkSync(full)), depth + 1);
     } catch {
     }
-    const parent = dirname3(full);
-    return parent === full ? full : join5(real(parent, depth), basename2(full));
+    const parent = dirname4(full);
+    return parent === full ? full : join6(real(parent, depth), basename2(full));
   }
 }
 var folded = (path) => {
@@ -1510,25 +1589,32 @@ var folded = (path) => {
 };
 var within = (path, folder) => folded(path).startsWith(folded(folder));
 function belongs(project, { repository, gitDir }) {
-  const own = join5(project, ".git");
-  if (within(repository, project) || lstatSync2(own, { throwIfNoEntry: false }) === void 0) return true;
+  const own2 = join6(project, ".git");
+  if (within(repository, project) || lstatSync2(own2, { throwIfNoEntry: false }) === void 0) return true;
   if (within(gitDir, project)) return false;
   const named = (file, pattern) => {
     try {
-      return pattern.exec(readFileSync2(join5(gitDir, file), "utf8"))?.[1]?.trim();
+      return pattern.exec(readFileSync2(join6(gitDir, file), "utf8"))?.[1]?.trim();
     } catch {
       return void 0;
     }
   };
   const back = named("gitdir", /^(.+)$/m), tree = named("config", /^\s*worktree\s*=\s*"?([^"\n]+)"?\s*$/m);
-  return back !== void 0 && folded(real(dirname3(resolve5(gitDir, back)))) === folded(project) || tree !== void 0 && folded(real(resolve5(gitDir, tree))) === folded(project);
+  return back !== void 0 && folded(real(dirname4(resolve5(gitDir, back)))) === folded(project) || tree !== void 0 && folded(real(resolve5(gitDir, tree))) === folded(project);
 }
 var repositories = /* @__PURE__ */ new Map();
+function hasGit(project) {
+  for (let at = project; ; at = dirname4(at)) {
+    if (lstatSync2(join6(at, ".git"), { throwIfNoEntry: false }) !== void 0 || existsSync3(join6(at, "HEAD"))) return true;
+    if (dirname4(at) === at) return process.env.GIT_DIR !== void 0;
+  }
+}
 function repositoryOf(project) {
   if (!repositories.has(project)) {
+    if (!hasGit(project)) return null;
     try {
-      const [common, own] = execFileSync3("git", ["rev-parse", "--git-common-dir", "--git-dir"], { cwd: project, encoding: "utf8", windowsHide: true, timeout: 1e4, stdio: ["ignore", "pipe", "ignore"] }).trim().split(/\r?\n/);
-      const git2 = { repository: real(resolve5(project, common)), gitDir: real(resolve5(project, own)) };
+      const [common, own2] = execFileSync3("git", ["rev-parse", "--git-common-dir", "--git-dir"], { cwd: project, encoding: "utf8", windowsHide: true, timeout: 1e4, stdio: ["ignore", "pipe", "ignore"] }).trim().split(/\r?\n/);
+      const git2 = { repository: real(resolve5(project, common)), gitDir: real(resolve5(project, own2)) };
       if (!belongs(project, git2)) return null;
       repositories.set(project, git2);
     } catch {
@@ -1538,22 +1624,22 @@ function repositoryOf(project) {
   return repositories.get(project);
 }
 function worktreesOf(project, git2) {
-  const main = lstatSync2(join5(project, ".git"), { throwIfNoEntry: false })?.isDirectory() && git2 !== null && folded(join5(project, ".git")) === folded(git2.repository);
+  const main = lstatSync2(join6(project, ".git"), { throwIfNoEntry: false })?.isDirectory() && git2 !== null && folded(join6(project, ".git")) === folded(git2.repository);
   if (!main) return [];
-  const root = real(join5(process.env.XDG_DATA_HOME || join5(home, ".local", "share"), "opencode", "worktree"));
+  const root = real(join6(process.env.XDG_DATA_HOME || join6(home, ".local", "share"), "opencode", "worktree"));
   const folders = (at) => {
     try {
-      return readdirSync2(at, { withFileTypes: true }).filter((each) => each.isDirectory()).map((each) => join5(at, each.name));
+      return readdirSync2(at, { withFileTypes: true }).filter((each) => each.isDirectory()).map((each) => join6(at, each.name));
     } catch {
       return [];
     }
   };
   return folders(root).flatMap(folders).flatMap((folder) => {
     try {
-      const named = /^gitdir: (.+)$/m.exec(readFileSync2(join5(folder, ".git"), "utf8"))?.[1];
+      const named = /^gitdir: (.+)$/m.exec(readFileSync2(join6(folder, ".git"), "utf8"))?.[1];
       if (named === void 0) return [];
       const gitDir = real(resolve5(folder, named.trim()));
-      return lstatSync2(gitDir, { throwIfNoEntry: false })?.isDirectory() && folded(dirname3(gitDir)) === folded(join5(git2.repository, "worktrees")) ? [{ folder, gitDir }] : [];
+      return lstatSync2(gitDir, { throwIfNoEntry: false })?.isDirectory() && folded(dirname4(gitDir)) === folded(join6(git2.repository, "worktrees")) ? [{ folder, gitDir }] : [];
     } catch {
       return [];
     }
@@ -1561,8 +1647,8 @@ function worktreesOf(project, git2) {
 }
 function plainWorktrees(project) {
   const git2 = repositoryOf(real(project));
-  if (git2 === null) return lstatSync2(join5(real(project), ".git"), { throwIfNoEntry: false }) === void 0;
-  return lstatSync2(join5(git2.repository, "worktrees"), { throwIfNoEntry: false })?.isSymbolicLink() !== true;
+  if (git2 === null) return lstatSync2(join6(real(project), ".git"), { throwIfNoEntry: false }) === void 0;
+  return lstatSync2(join6(git2.repository, "worktrees"), { throwIfNoEntry: false })?.isSymbolicLink() !== true;
 }
 function letGo(rules2, path) {
   if (process.platform !== "win32") return;
@@ -1570,14 +1656,28 @@ function letGo(rules2, path) {
   const found2 = rules2.worktrees.some((each) => folded(each) === at) ? worktreesOf(rules2.project, repositoryOf(rules2.project)).find((each) => folded(each.folder) === at) : void 0;
   if (found2) unpin(found2.gitDir);
 }
-var pointers = (gitDir) => ["config", "config.lock", "config.worktree", "commondir", "gitdir"].map((name) => join5(gitDir, name));
-var configs = (folder) => ["opencode.json", "opencode.jsonc", ".opencode"].map((name) => join5(folder, name));
-var ruled = (folder) => [folder, join5(folder, ".opencode")].flatMap((at) => ["opencode.json", "opencode.jsonc"].map((name) => join5(at, name)));
+function elsewhere(repository, project) {
+  const root = join6(repository, "worktrees");
+  try {
+    return readdirSync2(root).map((name) => join6(root, name)).filter((each) => {
+      try {
+        return !within(real(dirname4(resolve5(each, readFileSync2(join6(each, "gitdir"), "utf8").trim()))), project);
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return [];
+  }
+}
+var pointers = (gitDir) => ["config", "config.lock", "config.worktree", "commondir", "gitdir"].map((name) => join6(gitDir, name));
+var configs = (folder) => ["opencode.json", "opencode.jsonc", ".opencode"].map((name) => join6(folder, name));
+var ruled = (folder) => [folder, join6(folder, ".opencode")].flatMap((at) => ["opencode.json", "opencode.jsonc"].map((name) => join6(at, name)));
 function copied(path, model) {
-  const [own, other] = [path, model].map((each) => lstatSync2(each, { throwIfNoEntry: false }));
-  if (own === void 0) return true;
-  if (own.isDirectory()) return other?.isDirectory() === true && readdirSync2(path).every((name) => copied(join5(path, name), join5(model, name)));
-  return own.isFile() && other?.isFile() === true && own.size === other.size && readFileSync2(path).equals(readFileSync2(model));
+  const [own2, other] = [path, model].map((each) => lstatSync2(each, { throwIfNoEntry: false }));
+  if (own2 === void 0) return true;
+  if (own2.isDirectory()) return other?.isDirectory() === true && readdirSync2(path).every((name) => copied(join6(path, name), join6(model, name)));
+  return own2.isFile() && other?.isFile() === true && own2.size === other.size && readFileSync2(path).equals(readFileSync2(model));
 }
 function movable(rules2, path) {
   const at = folded(real(path));
@@ -1586,33 +1686,34 @@ function movable(rules2, path) {
   return worktree !== void 0 && configs(worktree).every((each, index) => copied(each, configs(rules2.project)[index])) && ruled(worktree).every((each, index) => existsSync3(each) || !existsSync3(ruled(rules2.project)[index]));
 }
 function secrets() {
-  const data = join5(process.env.XDG_DATA_HOME || join5(home, ".local", "share"), "opencode");
-  const state = join5(process.env.XDG_STATE_HOME || join5(home, ".local", "state"), "opencode");
+  const data = join6(process.env.XDG_DATA_HOME || join6(home, ".local", "share"), "opencode");
+  const state = join6(process.env.XDG_STATE_HOME || join6(home, ".local", "state"), "opencode");
   const named = (folder, name) => {
     try {
-      return readdirSync2(folder).filter((each) => name.test(each)).map((each) => join5(folder, each));
+      return readdirSync2(folder).filter((each) => name.test(each)).map((each) => join6(folder, each));
     } catch {
       return [];
     }
   };
-  const apps = process.platform === "win32" ? process.env.APPDATA || join5(home, "AppData", "Roaming") : join5(home, "Library", "Application Support");
-  return [join5(data, "auth.json"), ...named(data, /\.db(-wal|-shm|-journal)?$/), join5(state, "service.json"), ...named(state, /^service.*\.json$/), ...named(apps, /^(rune-opencode|ai\.opencode\.desktop)(\.|$)/), join5(base, "run")];
+  const apps = process.platform === "win32" ? process.env.APPDATA || join6(home, "AppData", "Roaming") : join6(home, "Library", "Application Support");
+  return [join6(data, "auth.json"), ...named(data, /\.db(-wal|-shm|-journal)?$/), join6(state, "service.json"), ...named(state, /^service.*\.json$/), ...named(apps, /^(rune-opencode|ai\.opencode\.desktop)(\.|$)/), join6(base, "run")];
 }
 function rulesFor(directory, id, agent = { state: [], settings: [] }) {
   const project = real(directory);
-  if (dirname3(project) === project) throw new Error("The project is a whole drive");
+  if (dirname4(project) === project) throw new Error("The project is a whole drive");
   const git2 = repositoryOf(project);
-  const scratch = join5(real(tmpdir3()), `opopencode-${id.replace(/\W/g, "_")}`);
+  const scratch = join6(real(tmpdir3()), `opopencode-${id.replace(/\W/g, "_")}`);
   mkdirSync2(scratch, { recursive: true });
-  const own = join5(project, ".git");
-  const inGit = git2 !== null && folded(own) === folded(git2.repository) ? [] : [own];
+  const own2 = join6(project, ".git");
+  const inGit = git2 !== null && folded(own2) === folded(git2.repository) ? [] : [own2];
   if (git2 !== null) inGit.push(
-    ...["hooks", "config", "config.lock", "config.worktree"].map((name) => join5(git2.repository, name)),
+    ...["hooks", "config", "config.lock", "config.worktree"].map((name) => join6(git2.repository, name)),
     ...folded(git2.gitDir) === folded(git2.repository) ? [] : pointers(git2.gitDir)
   );
   const made = worktreesOf(project, git2);
+  if (git2 !== null) inGit.push(...elsewhere(git2.repository, project).filter((each) => !made.some(({ gitDir }) => folded(real(gitDir)) === folded(real(each)))));
   const worktrees = made.map(({ folder }) => folder);
-  inGit.push(...made.flatMap(({ folder, gitDir }) => [join5(folder, ".git"), ...pointers(gitDir)]));
+  inGit.push(...made.flatMap(({ folder, gitDir }) => [join6(folder, ".git"), ...pointers(gitDir)]));
   return {
     project,
     worktrees,
@@ -1644,7 +1745,7 @@ function problem(directory) {
   const reason = unavailable3();
   if (reason !== null) return reason;
   const project = real(directory);
-  if (dirname3(project) === project) return "The project is a whole drive";
+  if (dirname4(project) === project) return "The project is a whole drive";
   return process.platform === "win32" ? unholdable(project) : null;
 }
 var useless = (directory) => problem(directory) ?? (process.platform === "win32" ? shellProblem(real(directory)) : null);
@@ -1661,7 +1762,7 @@ function replace(file, body) {
 }
 function write(id, directory, agent) {
   mkdirSync2(sessions, { recursive: true });
-  const file = join5(sessions, id.replace(/[^\w-]/g, "_"));
+  const file = join6(sessions, id.replace(/[^\w-]/g, "_"));
   let body = "open";
   if (directory !== null) {
     const reason = problem(directory);
@@ -1683,11 +1784,11 @@ function launcher2(program) {
   const name = basename2(program);
   let path = launchers.get(name);
   if (path === void 0 || !existsSync3(path)) {
-    const folder = join5(base, "bin");
+    const folder = join6(base, "bin");
     mkdirSync2(folder, { recursive: true });
     if (process.platform === "win32") path = launcher(folder, name);
     else {
-      path = join5(folder, name);
+      path = join6(folder, name);
       writeFileSync2(path, LAUNCHER.replaceAll("__SESSIONS__", sessions.replaceAll("'", "'\\''")), { mode: 448 });
       chmodSync(path, 448);
     }
@@ -1707,20 +1808,20 @@ function wrap(spec2, program) {
 }
 function which(program) {
   for (const folder of (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":")) {
-    for (const name of process.platform === "win32" ? [`${program}.exe`] : [program]) if (folder && existsSync3(join5(folder, name))) return join5(folder, name);
+    for (const name of process.platform === "win32" ? [`${program}.exe`] : [program]) if (folder && existsSync3(join6(folder, name))) return join6(folder, name);
   }
   throw new Error(`${program} was not found`);
 }
 function release2() {
   unpin();
   for (const name of existsSync3(sessions) ? readdirSync2(sessions) : []) {
-    if (name.endsWith(".env")) rmSync3(join5(sessions, name), { force: true });
-    else writeFileSync2(join5(sessions, name), "open", { mode: 384 });
+    if (name.endsWith(".env")) rmSync3(join6(sessions, name), { force: true });
+    else writeFileSync2(join6(sessions, name), "open", { mode: 384 });
   }
 }
 
 // src/acp.ts
-var under = (folder, names) => names.map((name) => join6(folder, name));
+var under = (folder, names) => names.map((name) => join7(folder, name));
 var AGY = "google-antigravity";
 var VIA = "via ACP (OPopencode)";
 var appends = (initialized) => Boolean(initialized?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append);
@@ -1734,14 +1835,14 @@ var KINDS = {
     // It gives up on an MCP tool after 3 minutes, and progress notices don't extend that.
     patience: 15e4,
     files: () => {
-      const folder = join6(homedir7(), ".gemini");
+      const folder = join7(homedir7(), ".gemini");
       return { state: [folder], settings: under(folder, ["config/config.json", "config/hooks.json", "config/mcp_config.json", "config/plugins", "config/rules", "config/skills", "antigravity-cli/settings.json", "GEMINI.md"]) };
     },
     // An eager server's tools are in front of the model. It has to look up and read about the others first.
     meta: (initialized, append) => ({ antigravity: { eagerMcpServers: [SERVER], ...appends(initialized) && append ? { systemPrompt: { append } } : {} } })
   },
   "mistral-vibe": { id: "mistral-vibe", name: "Mistral Vibe", program: "vibe-acp", args: [], env: { VIBE_ENABLE_UPDATE_CHECKS: "false", VIBE_SESSION_LOGGING__GENERATE_TITLES: "false" }, patience: 45e3, files: () => {
-    const folder = process.env.VIBE_HOME || join6(homedir7(), ".vibe");
+    const folder = process.env.VIBE_HOME || join7(homedir7(), ".vibe");
     return { state: [folder], settings: under(folder, ["config.toml", "agents", "hooks.toml", "prompts", "skills", "tools"]) };
   } }
 };
@@ -1768,10 +1869,10 @@ var outcomeOf = ({ output }) => {
   }
   return { text: text2, failed: /^(error|execution-denied)/.test(String(type)) };
 };
-var entriesOf = (prompt) => prompt.flatMap((message2) => {
-  if (message2.role === "assistant") return [{ role: "assistant", text: textOf(message2.content), part: null }];
-  if (message2.role !== "user") return [];
-  const parts = typeof message2.content === "string" ? [{ type: "text", text: message2.content }] : message2.content;
+var entriesOf = (prompt) => prompt.flatMap((message) => {
+  if (message.role === "assistant") return [{ role: "assistant", text: textOf(message.content), part: null }];
+  if (message.role !== "user") return [];
+  const parts = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
   return parts.map((part) => ({ role: "user", text: textOf([part]), part })).filter((entry) => entry.text !== "");
 });
 var seenOf = (prompt) => {
@@ -1794,10 +1895,10 @@ function unseen(prompt, seen, whole = false) {
   const from = users[seen.count]?.index;
   if (from === void 0) return { before: "", parts: [] };
   const rest = entries.slice(seen.count === 0 ? 0 : from);
-  const answered = rest.findLastIndex((entry) => entry.role === "assistant" && entry.text !== "");
+  const answered2 = rest.findLastIndex((entry) => entry.role === "assistant" && entry.text !== "");
   return {
-    before: told(rest.slice(0, answered + 1).filter((entry) => entry.text !== "").map((entry) => `${entry.role}: ${entry.text}`), whole),
-    parts: rest.slice(answered + 1).filter((entry) => entry.role === "user").map((entry) => entry.part)
+    before: told(rest.slice(0, answered2 + 1).filter((entry) => entry.text !== "").map((entry) => `${entry.role}: ${entry.text}`), whole),
+    parts: rest.slice(answered2 + 1).filter((entry) => entry.role === "user").map((entry) => entry.part)
   };
 }
 var CALLS = "tool-calls";
@@ -1905,6 +2006,8 @@ var Chat = class {
   spent = null;
   timer;
   quiet;
+  /** Deleted, so nothing may start any more. */
+  over = false;
   opencodeAgent;
   kind;
   sessionID;
@@ -1924,17 +2027,17 @@ var Chat = class {
     return { inputTokens: { total: this.used, noCache: this.used, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: output, text: void 0, reasoning: this.spent?.thoughtTokens } };
   }
   follow(update) {
-    const own = ownCall(update);
-    if (own !== null && update.toolCallId !== void 0 && (own.name === "execute" && this.scripts || own.name === WAIT.name && this.handed.size > 0) && !this.cardless.has(update.toolCallId)) {
+    const own2 = ownCall(update);
+    if (own2 !== null && update.toolCallId !== void 0 && (own2.name === "execute" && this.scripts || own2.name === WAIT.name && this.handed.size > 0) && !this.cardless.has(update.toolCallId)) {
       this.cardless.add(update.toolCallId);
       this.step?.turn.close(update.toolCallId);
     }
     const hidden = update?.toolCallId !== void 0 && this.cardless.has(update.toolCallId);
-    if (own !== null) {
+    if (own2 !== null) {
       const id = callID(update.toolCallId);
       const ended = update.status === "completed" || update.status === "failed";
       if (ended) this.calls = this.calls.filter((call) => call.id !== id);
-      else if (update.sessionUpdate === "tool_call") this.calls.push({ id, name: own.name });
+      else if (update.sessionUpdate === "tool_call") this.calls.push({ id, name: own2.name });
     }
     if (update?.sessionUpdate === "usage_update") {
       this.used = update.used ?? this.used;
@@ -2010,7 +2113,7 @@ var Chat = class {
   /** Puts Antigravity in the mode the switches call for. With the project lock on it always asks OpenCode, since what
    *  runs outside the lock is the user's to allow. An agent that won't stop approving by itself is ended. */
   async askOrNot() {
-    const auto = await Promise.all([this.host.auto(this.sessionID), this.host.locked(this.sessionID)]).then(([on, lock5]) => on && lock5 === null, () => false);
+    const auto = await Promise.all([this.host.auto(this.sessionID), this.host.locked(this.sessionID)]).then(([on, lock]) => on && lock === null, () => false);
     try {
       await this.set("mode", auto ? "auto" : "default");
     } catch (error) {
@@ -2046,7 +2149,7 @@ var Chat = class {
   }
   /** Has OpenCode run a script of the agent's as it would for its own: with its tools, rules, card and background jobs. */
   async hand(input, call) {
-    const id = callID(randomUUID3());
+    const id = callID(randomUUID4());
     const result = new Promise((resolve11, reject) => {
       const fail = (error) => {
         this.handed.delete(id);
@@ -2070,7 +2173,7 @@ var Chat = class {
   }
   /** Gives the agent the results OpenCode's next step brought. `missed` are those it no longer waits for, and has to be told. */
   take(prompt) {
-    const results = new Map(prompt.flatMap((message2) => message2.role === "tool" ? message2.content : []).filter((part) => part.type === "tool-result").map((part) => [part.toolCallId, part]));
+    const results = new Map(prompt.flatMap((message) => message.role === "tool" ? message.content : []).filter((part) => part.type === "tool-result").map((part) => [part.toolCallId, part]));
     const missed = [];
     const ids = [...this.owed];
     this.owed.clear();
@@ -2086,7 +2189,7 @@ var Chat = class {
   /** What one of the plugin's tools runs with, or why it may not run now. */
   async lend(tool) {
     const at = this.calls.findIndex((call) => call.name === tool.name);
-    const id = at < 0 ? callID(randomUUID3()) : this.calls.splice(at, 1)[0].id;
+    const id = at < 0 ? callID(randomUUID4()) : this.calls.splice(at, 1)[0].id;
     if (this.cancelled) throw new Error("Stopped");
     if (this.opencodeAgent === "plan" && !tool.reads) throw new Error(`${tool.name} can change things, so it is off in Plan mode.`);
     const metadata = { opopencode: true, ...this.settings.get("mode") === "default" ? { askFirst: true } : {} };
@@ -2114,6 +2217,7 @@ var Chat = class {
     const spec2 = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
     this.rules = spec2 === null ? "" : readFileSync3(spec2, "utf8");
     const held2 = spec2 === null ? { program: this.kind.program, env: {} } : wrap(spec2, this.kind.program);
+    if (this.over) throw new Error("This chat was deleted");
     const agent = new Agent(held2.program, this.kind.args, { cwd: this.host.cwd, env: { ...this.kind.env, ...held2.env, ...this.single ? {} : { OPENCODE_SESSION_ID: this.sessionID } } });
     agent.onUpdate = (update) => {
       if (this.agent === agent) this.follow(update);
@@ -2125,6 +2229,7 @@ var Chat = class {
       const initialized = this.initialized = await agent.request("initialize", initialize, STARTUP);
       this.untold = this.instructions !== "" && !this.single && !appends(initialized);
       if (!this.single && initialized?.agentCapabilities?.mcpCapabilities?.http) this.tools = await ToolServer.start({ tools: () => this.offered(), context: (tool) => this.lend(tool), agent: () => this.opencodeAgent, patience: this.kind.patience });
+      if (this.agent !== agent) throw new Error("The agent was stopped");
       const saved = this.session === "" ? await this.host.load(this.key) : { session: this.session, seen: this.seen };
       if (saved?.session && initialized?.agentCapabilities?.sessionCapabilities?.resume) {
         try {
@@ -2151,8 +2256,8 @@ var Chat = class {
       const options = params.options ?? [];
       const pick = (kind) => options.find((option) => option.kind === kind);
       try {
-        const own = ownCall(params.toolCall);
-        const asks = own !== null && this.tools?.offers(own.name) ? [] : permissionsOf(params.toolCall, this.host.cwd);
+        const own2 = ownCall(params.toolCall);
+        const asks = own2 !== null && this.tools?.offers(own2.name) ? [] : permissionsOf(params.toolCall, this.host.cwd);
         if (this.settings.get("mode") === "default" && asks.length > 0) asks.at(-1).metadata.askFirst = true;
         for (const ask2 of asks) await this.host.permit(this.sessionID, this.opencodeAgent, ask2);
         if (this.cancelled) return { outcome: { outcome: "cancelled" } };
@@ -2167,8 +2272,8 @@ var Chat = class {
     if (method === "elicitation/create") {
       const fields = formOf(params);
       if (fields.length === 0) return { action: "decline" };
-      const answer = await this.host.ask(this.sessionID, `${this.kind.name} asks`, fields);
-      return answer === null ? { action: "cancel" } : { action: "accept", content: answerOf(params, answer) };
+      const answer2 = await this.host.ask(this.sessionID, `${this.kind.name} asks`, fields);
+      return answer2 === null ? { action: "cancel" } : { action: "accept", content: answerOf(params, answer2) };
     }
     throw new Error("not supported");
   }
@@ -2185,6 +2290,11 @@ var Chat = class {
     return new ReadableStream({
       cancel: () => drop(),
       start: async (controller) => {
+        if (options.abortSignal?.aborted) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          controller.close();
+          return;
+        }
         let over = false;
         const close = () => {
           if (over) return;
@@ -2194,7 +2304,7 @@ var Chat = class {
           clearTimeout(this.timer);
           if (this.single) this.stop();
           this.timer = setTimeout(() => {
-            if (this.prompts === 0 && this.step === null) this.stop();
+            if (this.step === null && (this.prompts === 0 || this.cancelled)) this.stop();
           }, IDLE);
           this.timer.unref();
           try {
@@ -2241,13 +2351,14 @@ var Chat = class {
         await before;
         try {
           if (this.cancelled) await this.settled();
+          if (over) return;
           if (this.agent !== null && this.prompts === 0 && await this.outdated()) this.stop();
           if (this.agent === null || this.agent.closed) await this.start();
           const { any: resumed, missed } = this.take(options.prompt);
           let news = unseen(options.prompt, this.seen, this.single);
-          const own = this.waking && news !== null && news.parts.every((part) => textOf([part]).startsWith(`[${this.kind.name} went on by itself`));
+          const own2 = this.waking && news !== null && news.parts.every((part) => textOf([part]).startsWith(`[${this.kind.name} went on by itself`));
           this.waking = false;
-          if (news?.parts.length === 0 && !own && !resumed && this.prompts === 0 && this.seen.answered) news = null;
+          if (news?.parts.length === 0 && !own2 && !resumed && this.prompts === 0 && this.seen.answered) news = null;
           if (news === null) {
             await this.cancel();
             if (this.agent === null) await this.start();
@@ -2260,9 +2371,9 @@ var Chat = class {
           if (over) return;
           this.step = step;
           for (const update of this.missed.splice(0)) turn.update(update);
-          if (own || news.parts.length === 0 && missed.length === 0 && (this.prompts > 0 || resumed)) {
+          if (own2 || news.parts.length === 0 && missed.length === 0 && (this.prompts > 0 || resumed)) {
             heard();
-            step.listening = own;
+            step.listening = own2;
             this.settle();
             return;
           }
@@ -2331,6 +2442,12 @@ Go on with what the user asked.` });
     this.cancelled = false;
     this.missed = [];
   }
+  /** For good: whoever still reads its answer is told that there is no more. */
+  end() {
+    this.over = true;
+    this.abort();
+    this.stop();
+  }
   stop() {
     clearTimeout(this.timer);
     this.agent?.stop();
@@ -2358,7 +2475,7 @@ function languageModel(kindID, model, host) {
   const kind = KINDS[kindID];
   const doStream = async (options) => {
     const headers = options.headers ?? {};
-    const sessionID = headers["x-opopencode-session"] || randomUUID3();
+    const sessionID = headers["x-opopencode-session"] || randomUUID4();
     const want = { model, effort: headers["x-opopencode-effort"] || void 0, mode: headers["x-opopencode-agent"] === "plan" ? "plan" : kindID !== AGY ? void 0 : "default" };
     if (headers["x-opopencode-kind"] === "generate" && textOf(options.prompt.at(-1)?.content) === await host.keepAlive()) {
       return { stream: new ReadableStream({ start(controller) {
@@ -2370,11 +2487,13 @@ function languageModel(kindID, model, host) {
       } }) };
     }
     if (headers["x-opopencode-kind"] !== "primary") {
+      const chatID = headers["x-opopencode-session"];
+      const held2 = kindID === AGY || !chatID ? { locked: async () => null, holding: async () => null } : { locked: () => host.locked(chatID), holding: (_, files) => host.holding(chatID, files) };
       const quiet = kindID === AGY ? { ...kind, args: [...kind.args, "--gemini-dir", await toolless()] } : kind;
-      const once = new Chat(quiet, `once-${randomUUID3()}`, { ...host, load: async () => void 0, save: async () => {
+      const once = new Chat(quiet, `once-${randomUUID4()}`, { ...host, load: async () => void 0, save: async () => {
       }, wake: async () => {
       }, settle: async () => {
-      }, refer: async () => [], tools: () => [], auto: async () => false, locked: async () => null, holding: async () => null, messageOf: async () => void 0, permit: async () => {
+      }, refer: async () => [], tools: () => [], auto: async () => false, ...held2, messageOf: async () => void 0, permit: async () => {
         throw new Error("no tools");
       }, ask: async () => null }, true);
       return { stream: once.run(options, { ...want, mode: void 0 }) };
@@ -2429,8 +2548,9 @@ var remode = () => {
 var endChat = (sessionID) => {
   codes.delete(sessionID);
   for (const [key, chat] of chatsOf(sessionID)) {
-    chat.stop();
     chats.delete(key);
+    if (chat.end) chat.end();
+    else chat.stop();
   }
 };
 var offers = globalThis.__opopencode_offers ??= /* @__PURE__ */ new Map();
@@ -2459,7 +2579,7 @@ function offerOf(kindID, cwd, refresh = false) {
       return { models: models.length > 0 ? models : [{ id: "default", name: `${kind.name} default`, efforts: [], context: size || 2e5 }], commands: commands2, version: about?.agentInfo?.version };
     } catch (error) {
       offers.delete(kindID);
-      return { models: [], commands: [], error: error instanceof Error ? error.message : String(error) };
+      return { models: [], commands: [], error: said(error) };
     } finally {
       agent.stop();
     }
@@ -2475,13 +2595,13 @@ var HELP = {
   "mistral-vibe": { url: "https://docs.mistral.ai/vibe/code/cli", signIn: "vibe --setup" }
 };
 var APP_COMMANDS = ["new", "undo", "redo", "compact", "fork", "export", "cd", "open", "terminal", "mcp", "model", "fast", "speed", "connect", "reload", "agent", "btw", "side", "feedback", "rename", "share", "unshare", "github"];
-var missing = (error) => error?.includes("could not start") === true;
+var missing2 = (error) => error?.includes("could not start") === true;
 function problemOf(id, offer) {
   if (offer.models.length > 0) return void 0;
   const { name } = KINDS[id];
   const { url, signIn } = HELP[id];
-  const message2 = missing(offer.error) ? `${name} is not installed. Install it, then run \`${signIn}\` to sign in.` : `${name} offered no models (${offer.error ?? "no answer"}). Run \`${signIn}\` to sign in, then connect again.`;
-  return { status: "needs_auth", message: message2, url };
+  const message = missing2(offer.error) ? `${name} is not installed. Install it, then run \`${signIn}\` to sign in.` : `${name} offered no models (${offer.error ?? "no answer"}). Run \`${signIn}\` to sign in, then connect again.`;
+  return { status: "needs_auth", message, url };
 }
 async function addAgents(ctx, cwd, read2 = offerOf, retryAfter = 3e4) {
   const connected = /* @__PURE__ */ new Map();
@@ -2528,13 +2648,13 @@ async function addAgents(ctx, cwd, read2 = offerOf, retryAfter = 3e4) {
     offers2.set(id, offer);
     await ctx.integration.connection.status({ integrationID: id, connection, status: problemOf(id, offer) });
     await reload();
-    if (offer.models.length === 0 && !missing(offer.error) && retries > 0) setTimeout(() => {
+    if (offer.models.length === 0 && !missing2(offer.error) && retries > 0) setTimeout(() => {
       if (live && connected.get(id) === connection) void look2(id, retries - 1).catch(() => {
       });
     }, retryAfter).unref();
   };
-  let last = Promise.resolve();
-  const follow = () => last = last.then(async () => {
+  let last2 = Promise.resolve();
+  const follow = () => last2 = last2.then(async () => {
     for (const id of Object.keys(KINDS)) {
       const next = await ctx.integration.connection.active(id);
       if (next?.id === connected.get(id)?.id) continue;
@@ -2558,18 +2678,18 @@ async function addAgents(ctx, cwd, read2 = offerOf, retryAfter = 3e4) {
     const off = new Set(await ctx.storage.get("agents.off") ?? []);
     const settled = async (id) => await ctx.storage.get("agents.moved") || await ctx.integration.connection.active(id);
     for (const id of Object.keys(KINDS)) {
-      if (off.has(id) || await settled(id) || missing((await read2(id, cwd)).error)) continue;
+      if (off.has(id) || await settled(id) || missing2((await read2(id, cwd)).error)) continue;
       if (await settled(id)) continue;
       await ctx.integration.connect.external({ integrationID: id, methodID: METHOD });
     }
     await ctx.storage.set("agents.moved", true);
   };
-  const shared4 = globalThis;
-  shared4.__opopencode_moved ??= move().catch((error) => {
-    delete shared4.__opopencode_moved;
+  const shared3 = globalThis;
+  shared3.__opopencode_moved ??= move().catch((error) => {
+    delete shared3.__opopencode_moved;
     console.warn("opopencode: could not connect the agents", error);
   });
-  void shared4.__opopencode_moved.then(follow);
+  void shared3.__opopencode_moved.then(follow);
   return {
     ready,
     on: (id) => connected.has(id),
@@ -2600,7 +2720,6 @@ async function addAgents(ctx, cwd, read2 = offerOf, retryAfter = 3e4) {
 }
 
 // src/commands.ts
-var said2 = (error) => error instanceof Error ? error.message : String(error);
 var choice = (key, title, description, options) => ({ key, type: "string", title, description, required: true, custom: false, options: options.map((value) => ({ value, label: value })) });
 var BAR = 10;
 function drawn(name, { used, resetsAt }, left2, now) {
@@ -2624,29 +2743,29 @@ function commands({ ask: ask2, limits: limits2, showLeft, switches, computers, m
     let plans = await limits2();
     for (let every = false; ; ) {
       const more = plans.some((plan) => plan.windows.length > 1) ? [every ? "Overview" : "Every limit"] : [];
-      const answer = (await ask2(sessionID, "Plan limits", [choice("answer", "Plan limits", limitLines(plans, { left: await showLeft(), every }), [...more, "Refresh", "Close"])]))?.answer;
-      if (answer === "Refresh") plans = await limits2(true);
-      else if (answer !== void 0 && more.includes(answer)) every = !every;
+      const answer2 = (await ask2(sessionID, "Plan limits", [choice("answer", "Plan limits", limitLines(plans, { left: await showLeft(), every }), [...more, "Refresh", "Close"])]))?.answer;
+      if (answer2 === "Refresh") plans = await limits2(true);
+      else if (answer2 !== void 0 && more.includes(answer2)) every = !every;
       else return;
     }
   }
   async function changePermissions(sessionID) {
     const now = await switches.get({ sessionID });
-    const answer = await ask2(sessionID, "Permissions of this session", [
+    const answer2 = await ask2(sessionID, "Permissions of this session", [
       { key: "auto", type: "boolean", title: "Auto-accept permissions", description: "Answers what the agent would ask you.", default: now.auto === true },
       ...now.problem === null || now.lock ? [{ key: "lock", type: "boolean", title: "Only write in this project", description: "The agent and its commands can't change files anywhere else.", default: now.lock }] : []
     ]);
-    if (answer === null) return;
-    const auto = typeof answer.auto === "boolean" && answer.auto !== (now.auto === true) ? { auto: answer.auto } : {};
-    const lock5 = typeof answer.lock === "boolean" && answer.lock !== now.lock ? { lock: answer.lock } : {};
-    if ("auto" in auto || "lock" in lock5) await switches.set({ sessionID, ...auto, ...lock5 });
+    if (answer2 === null) return;
+    const auto = typeof answer2.auto === "boolean" && answer2.auto !== (now.auto === true) ? { auto: answer2.auto } : {};
+    const lock = typeof answer2.lock === "boolean" && answer2.lock !== now.lock ? { lock: answer2.lock } : {};
+    if ("auto" in auto || "lock" in lock) await switches.set({ sessionID, ...auto, ...lock });
   }
   async function move(sessionID, text2) {
     const names = (await computers.list()).map((each) => each.name);
     if (names.length === 0) return void await tell(sessionID, "Move this session", "No computer is linked yet. Link one in OpenCode on your computer: Settings, Server, Linked computers.");
     const named = names.find((name) => name.toLowerCase() === text2.trim().toLowerCase());
-    const answer = named ?? (await ask2(sessionID, "Move this session", [choice("answer", "Move this session to", "Its conversation and uncommitted changes go along. Once it has arrived, the session is deleted here. The files stay.", [...names, "Cancel"])]))?.answer;
-    if (names.includes(answer)) await moves.send(sessionID, answer);
+    const answer2 = named ?? (await ask2(sessionID, "Move this session", [choice("answer", "Move this session to", "Its conversation and uncommitted changes go along. Once it has arrived, the session is deleted here. The files stay.", [...names, "Cancel"])]))?.answer;
+    if (names.includes(answer2)) await moves.send(sessionID, answer2);
   }
   const all2 = [
     ["limits", "Show how much of your plans is used or left", "Plan limits", showLimits],
@@ -2658,16 +2777,16 @@ function commands({ ask: ask2, limits: limits2, showLeft, switches, computers, m
     description,
     // Not waited for: the app's request would stay open until the form is answered.
     async execute({ sessionID, prompt }) {
-      void run3(sessionID, prompt?.text ?? "").catch((error) => tell(sessionID, title, `That didn't work: ${said2(error)}`)).catch(() => {
+      void run3(sessionID, prompt?.text ?? "").catch((error) => tell(sessionID, title, `That didn't work: ${said(error)}`)).catch(() => {
       });
     }
   }));
 }
 
 // src/backup.ts
-function backupFor(wanted2, failed, models, limitsOf2) {
-  if (wanted2 === null) return null;
-  const at = models.find((model) => `${model.providerID}/${model.id}` === wanted2);
+function backupFor(wanted, failed, models, limitsOf2) {
+  if (wanted === null) return null;
+  const at = models.find((model) => `${model.providerID}/${model.id}` === wanted);
   if (at === void 0 || failed.some((each) => each?.providerID === at.providerID && each.id === at.id)) return null;
   if (windowsOf(limitsOf2(at.providerID), at.id).some((window2) => window2.used >= 100)) return null;
   return { providerID: at.providerID, id: at.id };
@@ -2691,17 +2810,17 @@ var checks = (command) => command.split(/&&|\|\|?|[;\n]/).some((part) => {
   }
   return CHECKER.test(rest) || RUNNER.test(rest) || SCRIPT.test(rest);
 });
-var isStart = (message2) => message2.type === "user" || message2.type === "idle" && message2.outcome !== void 0 && message2.outcome !== "succeeded";
+var isStart = (message) => message.type === "user" || message.type === "idle" && message.outcome !== void 0 && message.outcome !== "succeeded";
 function unchecked(messages) {
-  const start3 = messages.findLastIndex(isStart);
-  if (start3 === -1) return false;
-  const turn = messages.slice(start3 + 1);
-  if (turn.some((message2) => message2.metadata?.[MARK])) return false;
+  const start4 = messages.findLastIndex(isStart);
+  if (start4 === -1) return false;
+  const turn = messages.slice(start4 + 1);
+  if (turn.some((message) => message.metadata?.[MARK])) return false;
   let changed = false;
-  for (const message2 of turn) {
-    if (message2.type !== "assistant") continue;
-    let checked2 = false;
-    for (const part of message2.content ?? []) {
+  for (const message of turn) {
+    if (message.type !== "assistant") continue;
+    let checked = false;
+    for (const part of message.content ?? []) {
       if (part.type !== "tool" || part.state?.status !== "completed") continue;
       const input = part.state.input ?? {};
       if (THEIRS.test(part.name)) changed = true;
@@ -2710,30 +2829,30 @@ function unchecked(messages) {
         changed ||= files.some((file) => !PROSE.test(file));
       } else if (/(^|_)run_check$/.test(part.name) || part.name === "shell" && checks(String(input.command ?? ""))) {
         changed = false;
-        checked2 = true;
+        checked = true;
       }
     }
-    if (!checked2 && message2.snapshot?.files?.some((file) => !PROSE.test(file))) changed = true;
+    if (!checked && message.snapshot?.files?.some((file) => !PROSE.test(file))) changed = true;
   }
   return changed;
 }
-async function sincePrompt(own, sessionID) {
+async function sincePrompt(own2, sessionID) {
   const newest = [];
   let query2 = "order=desc";
   for (let page = 0; page < 20; page++) {
-    const { data, cursor } = await own("GET", `/api/session/${encodeURIComponent(sessionID)}/message?limit=100&${query2}`);
+    const { data, cursor } = await own2("GET", `/api/session/${encodeURIComponent(sessionID)}/message?limit=100&${query2}`);
     newest.push(...data);
     if (data.some(isStart) || !cursor?.next) break;
     query2 = `cursor=${encodeURIComponent(cursor.next)}`;
   }
   return newest.reverse();
 }
-var checkBeforeDone = (ctx, own, on) => async ({ sessionID, background }) => {
+var checkBeforeDone = (ctx, own2, on) => async ({ sessionID, background }) => {
   if (!await on() || background.some((job) => job.sessionID === sessionID)) return;
   const found2 = await ctx.session.get({ sessionID });
   const session = found2?.data ?? found2;
   if (session.parentID || session.agent === "plan") return;
-  if (unchecked(await sincePrompt(own, sessionID))) await ctx.session.synthetic({ sessionID, text: ASK, description: "Asked the agent to check its work", metadata: { [MARK]: true } });
+  if (unchecked(await sincePrompt(own2, sessionID))) await ctx.session.synthetic({ sessionID, text: ASK, description: "Asked the agent to check its work", metadata: { [MARK]: true } });
 };
 
 // src/compact.ts
@@ -2749,7 +2868,7 @@ function inputFor(tokens, limit, buffer) {
   const { context, input } = limit;
   const window2 = context && input ? Math.min(context, input) : input || context || Infinity;
   if (window2 !== Infinity && startOf(window2, buffer) <= tokens) return void 0;
-  let [low, high] = [tokens, Math.min(window2, tokens * 100)];
+  let [low, high] = [tokens, Math.min(window2, tokens * 1e4)];
   while (high - low > 1) {
     const middle = Math.floor((low + high) / 2);
     if (startOf(middle, buffer) < tokens) low = middle;
@@ -2770,7 +2889,7 @@ async function limitModels(ctx, compactAt, config) {
     for (const model of editor.list()) {
       const input = inputFor(limit * 1e3, model.limit ?? {}, room);
       if (input !== void 0) editor.update(model.providerID, model.id, (each) => {
-        each.limit = { ...each.limit, input };
+        each.limit = { ...each.limit, input, context: input };
       });
     }
   });
@@ -2800,6 +2919,44 @@ async function limitModels(ctx, compactAt, config) {
     listeners.delete(follow);
   };
 }
+
+// src/core.ts
+import { readFileSync as readFileSync4 } from "node:fs";
+var module = new WebAssembly.Module(readFileSync4(new URL(import.meta.url.endsWith("/dist/server.js") ? "./core.wasm" : "../dist/core.wasm", import.meta.url)));
+var [encoder, decoder] = [new TextEncoder(), new TextDecoder()];
+var LARGE = 64 * 1024 * 1024;
+var own = null;
+var answer = { ok: false, text: "" };
+function start3() {
+  const { exports } = new WebAssembly.Instance(module, { env: {
+    op_answer: (ok, at, length) => {
+      answer = { ok: ok === 1, text: decoder.decode(new Uint8Array(exports.memory.buffer, at >>> 0, length >>> 0)) };
+    }
+  } });
+  const made = exports;
+  made.__wasm_call_ctors?.();
+  return made;
+}
+function written(value) {
+  const text2 = JSON.stringify(value);
+  return encoder.encode(/\\ud[89a-f]/.test(text2) ? JSON.stringify(value, (_, each) => typeof each === "string" ? each.toWellFormed() : each) : text2);
+}
+function told2(name, input, describe = false) {
+  const [asked2, given] = [encoder.encode(name), written(input)];
+  const using = own ?? start3();
+  own = null;
+  const at = using.blood_alloc(asked2.length + given.length, 16) >>> 0;
+  if (at === 0) throw new Error("WebAssembly is out of memory");
+  const into = new Uint8Array(using.memory.buffer, at, asked2.length + given.length);
+  into.set(asked2);
+  into.set(given, asked2.length);
+  using.op_call(at, asked2.length, at + asked2.length, given.length, describe ? 1 : 0);
+  using.blood_free(at, asked2.length + given.length);
+  if (using.memory.buffer.byteLength < LARGE) own = using;
+  if (!answer.ok) throw new Error(answer.text);
+  return answer.text;
+}
+var core = (name, input) => JSON.parse(told2(name, input));
 
 // src/github.ts
 var DIFF_LIMIT = 5e5;
@@ -2864,10 +3021,10 @@ function github(cwd, runner = (args, options) => run("gh", args, options)) {
   const view = (kind, number, fields) => json([kindOf(kind), "view", numberOf(number), "--json", fields]);
   async function gql(host, query2, variables, writes = false) {
     const text2 = await gh(["api", "graphql", "--hostname", host, "--input", "-"], { input: JSON.stringify({ query: query2, variables }), writes });
-    const answer = parse3(text2);
-    const errors = Array.isArray(answer?.errors) ? answer.errors.map((error) => error?.message).filter(Boolean).join("; ") : "";
+    const answer2 = parse3(text2);
+    const errors = Array.isArray(answer2?.errors) ? answer2.errors.map((error) => error?.message).filter(Boolean).join("; ") : "";
     if (errors) throw new Error(explain(errors));
-    return answer?.data ?? null;
+    return answer2?.data ?? null;
   }
   async function rest(host, method, path, body) {
     const writes = method !== "GET";
@@ -2887,23 +3044,23 @@ function github(cwd, runner = (args, options) => run("gh", args, options)) {
       if (!["open", "closed", "merged", "all"].includes(state) || kind === "issue" && state === "merged") throw new Error("Unknown filter");
       const fields = kind === "pr" ? "number,title,author,state,updatedAt,isDraft,reviewDecision,headRefName,labels,url" : "number,title,author,state,updatedAt,labels,url";
       const query2 = [search.trim(), kind === "pr" && state === "closed" ? "is:unmerged" : ""].filter(Boolean).join(" ");
-      const ask2 = (wanted2) => json([kind, "list", "--state", /\b(is|state):(open|closed|merged|unmerged)\b/.test(search) ? "all" : state, "--limit", String(Math.min(200, Math.max(1, Math.trunc(limit) || 40))), "--json", wanted2, ...query2 === "" ? [] : [`--search=${query2}`]]);
+      const ask2 = (wanted) => json([kind, "list", "--state", /\b(is|state):(open|closed|merged|unmerged)\b/.test(search) ? "all" : state, "--limit", String(Math.min(200, Math.max(1, Math.trunc(limit) || 40))), "--json", wanted, ...query2 === "" ? [] : [`--search=${query2}`]]);
       const rows = await ask2(`${fields},comments${kind === "pr" ? ",statusCheckRollup" : ""}`).catch(() => ask2(fields));
       return rows.map(({ comments, ...row }) => comments ? { ...row, commentCount: comments.length } : row);
     },
     async item(kind, number) {
-      const shared4 = "number,title,body,author,state,url,comments,labels,createdAt,updatedAt";
-      const item2 = await view(kind, number, kind === "pr" ? `${shared4},reviews,files,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,autoMergeRequest,isDraft,headRefName,baseRefName,headRefOid,commits` : shared4);
-      const { host, owner, name } = repoOf(item2.url);
+      const shared3 = "number,title,body,author,state,url,comments,labels,createdAt,updatedAt";
+      const item = await view(kind, number, kind === "pr" ? `${shared3},reviews,files,statusCheckRollup,mergeable,mergeStateStatus,reviewDecision,autoMergeRequest,isDraft,headRefName,baseRefName,headRefOid,commits` : shared3);
+      const { host, owner, name } = repoOf(item.url);
       const data = await gql(host, THREADS, { owner, name, number });
       const more = data?.repository;
       if (!more?.item) throw new Error("GitHub didn't say what #" + number + " is.");
       const { item: viewed, ...repo } = more;
       const { reviewThreads, reviewRequests, assignees, ...can } = viewed;
       return {
-        ...item2,
+        ...item,
         kind,
-        viewer: data.viewer?.login ?? item2.viewer ?? "",
+        viewer: data.viewer?.login ?? item.viewer ?? "",
         repo,
         ...can,
         assignees: (assignees?.nodes ?? []).map((user) => ({ login: user.login })),
@@ -2949,80 +3106,80 @@ function github(cwd, runner = (args, options) => run("gh", args, options)) {
       await gh([kindOf(kind), "comment", numberOf(number), "--body-file", "-"], { input: body, writes: true });
     },
     /** Changes an issue or pull request. What it says back is for the user; empty when there is nothing to add. */
-    async act(kind, number, act2) {
+    async act(kind, number, act) {
       kindOf(kind);
-      if (act2?.do === "create") return create(kind, act2);
+      if (act?.do === "create") return create(kind, act);
       const id = numberOf(number);
       const write2 = (args, input) => gh(args, { writes: true, input });
-      if (act2.do === "close") await write2([kindOf(kind), "close", id, ...kind === "issue" ? ["--reason", act2.notPlanned ? "not planned" : "completed"] : []]);
-      else if (act2.do === "reopen") await write2([kindOf(kind), "reopen", id]);
-      else if (act2.do === "edit") {
+      if (act.do === "close") await write2([kindOf(kind), "close", id, ...kind === "issue" ? ["--reason", act.notPlanned ? "not planned" : "completed"] : []]);
+      else if (act.do === "reopen") await write2([kindOf(kind), "reopen", id]);
+      else if (act.do === "edit") {
         const fields = {};
-        if (act2.title !== void 0) {
-          if (typeof act2.title !== "string" || act2.title.trim() === "") throw new Error("Write a title first");
-          fields.title = act2.title.trim();
+        if (act.title !== void 0) {
+          if (typeof act.title !== "string" || act.title.trim() === "") throw new Error("Write a title first");
+          fields.title = act.title.trim();
         }
-        if (act2.body !== void 0) {
-          if (typeof act2.body !== "string") throw new Error("The body must be text");
-          fields.body = act2.body;
+        if (act.body !== void 0) {
+          if (typeof act.body !== "string") throw new Error("The body must be text");
+          fields.body = act.body;
         }
         if (Object.keys(fields).length === 0) throw new Error("Nothing to change");
         const { host, owner, name } = await repoFor(kind, number);
         await rest(host, "PATCH", `repos/${owner}/${name}/issues/${id}`, fields);
-      } else if (act2.do === "labels") {
-        const names = listOf(act2.names, "labels");
+      } else if (act.do === "labels") {
+        const names = listOf(act.names, "labels");
         const { host, owner, name } = await repoFor(kind, number);
         await rest(host, "PATCH", `repos/${owner}/${name}/issues/${id}`, { labels: names });
-      } else if (act2.do === "assignees") {
-        const logins = listOf(act2.logins, "assignees", 10);
+      } else if (act.do === "assignees") {
+        const logins = listOf(act.logins, "assignees", 10);
         const { host, owner, name } = await repoFor(kind, number);
         await rest(host, "PATCH", `repos/${owner}/${name}/issues/${id}`, { assignees: logins });
-      } else if (act2.do === "reviewers") {
+      } else if (act.do === "reviewers") {
         if (kind !== "pr") throw new Error("Only a pull request can do that");
-        const add = listOf(act2.add, "reviewers");
-        const remove = listOf(act2.remove, "reviewers");
+        const add = listOf(act.add, "reviewers");
+        const remove = listOf(act.remove, "reviewers");
         if (add.length === 0 && remove.length === 0) throw new Error("Pick a reviewer first");
         const { host, owner, name } = await repoFor("pr", number);
         if (add.length > 0) await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/requested_reviewers`, { reviewers: add });
         if (remove.length > 0) await rest(host, "DELETE", `repos/${owner}/${name}/pulls/${id}/requested_reviewers`, { reviewers: remove });
-      } else if (act2.do === "draft") {
+      } else if (act.do === "draft") {
         if (kind !== "pr") throw new Error("Only a pull request can do that");
-        if (typeof act2.on !== "boolean") throw new Error("Say whether it should be a draft");
-        const prId = idOf(act2.id, "The pull request's id");
+        if (typeof act.on !== "boolean") throw new Error("Say whether it should be a draft");
+        const prId = idOf(act.id, "The pull request's id");
         const { host } = await repoFor("pr", number);
-        const mutation = act2.on ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
+        const mutation = act.on ? "convertPullRequestToDraft" : "markPullRequestReadyForReview";
         await gql(host, `mutation($id:ID!){${mutation}(input:{pullRequestId:$id}){pullRequest{id}}}`, { id: prId }, true);
-        return act2.on ? "Converted to draft" : "Marked ready for review";
-      } else if (act2.do === "updateBranch") {
+        return act.on ? "Converted to draft" : "Marked ready for review";
+      } else if (act.do === "updateBranch") {
         if (kind !== "pr") throw new Error("Only a pull request can do that");
-        const head = headOf(act2.head);
+        const head = headOf(act.head);
         const { host, owner, name } = await repoFor("pr", number);
         await rest(host, "PUT", `repos/${owner}/${name}/pulls/${id}/update-branch`, { expected_head_sha: head });
         return "Updating the branch";
-      } else if (act2.do === "reply") {
+      } else if (act.do === "reply") {
         if (kind !== "pr") throw new Error("Only a pull request can do that");
-        const thread = idOf(act2.thread, "The review thread");
-        const body = bodyOf(act2.body, "Write a reply first");
+        const thread = idOf(act.thread, "The review thread");
+        const body = bodyOf(act.body, "Write a reply first");
         const { host } = await repoFor("pr", number);
         await gql(host, "mutation($thread:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$thread,body:$body}){comment{id}}}", { thread, body }, true);
-      } else if (act2.do === "resolve") {
+      } else if (act.do === "resolve") {
         if (kind !== "pr") throw new Error("Only a pull request can do that");
-        const thread = idOf(act2.thread, "The review thread");
-        if (typeof act2.on !== "boolean") throw new Error("Say whether to resolve the thread");
+        const thread = idOf(act.thread, "The review thread");
+        if (typeof act.on !== "boolean") throw new Error("Say whether to resolve the thread");
         const { host } = await repoFor("pr", number);
-        const mutation = act2.on ? "resolveReviewThread" : "unresolveReviewThread";
+        const mutation = act.on ? "resolveReviewThread" : "unresolveReviewThread";
         await gql(host, `mutation($thread:ID!){${mutation}(input:{threadId:$thread}){thread{id}}}`, { thread }, true);
-      } else if (act2.do === "line") {
+      } else if (act.do === "line") {
         if (kind !== "pr") throw new Error("Only a pull request can do that");
-        if (typeof act2.path !== "string" || act2.path.trim() === "" || /[\0\r\n]/.test(act2.path)) throw new Error("Which file is missing. Refresh and try again.");
-        const body = bodyOf(act2.body, "Write a comment first");
-        const head = headOf(act2.head);
-        const line = lineOf(act2.line);
-        const side = sideOf(act2.side, "RIGHT");
+        if (typeof act.path !== "string" || act.path.trim() === "" || /[\0\r\n]/.test(act.path)) throw new Error("Which file is missing. Refresh and try again.");
+        const body = bodyOf(act.body, "Write a comment first");
+        const head = headOf(act.head);
+        const line = lineOf(act.line);
+        const side = sideOf(act.side, "RIGHT");
         const range = {};
-        if (act2.startLine !== void 0) {
-          const startLine = lineOf(act2.startLine);
-          const startSide = sideOf(act2.startSide, side);
+        if (act.startLine !== void 0) {
+          const startLine = lineOf(act.startLine);
+          const startSide = sideOf(act.startSide, side);
           if (startLine > line) throw new Error("The range must start before it ends");
           if (startLine < line) {
             range.start_line = startLine;
@@ -3030,36 +3187,36 @@ function github(cwd, runner = (args, options) => run("gh", args, options)) {
           }
         }
         const { host, owner, name } = await repoFor("pr", number);
-        await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/comments`, { path: act2.path, line, side, body, commit_id: head, ...range });
+        await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/comments`, { path: act.path, line, side, body, commit_id: head, ...range });
         return range.start_line ? `Commented on lines ${range.start_line}\u2013${line}` : `Commented on line ${line}`;
       } else if (kind !== "pr") throw new Error("Only a pull request can do that");
-      else if (act2.do === "auto" && act2.method === null) await write2(["pr", "merge", id, "--disable-auto"]);
+      else if (act.do === "auto" && act.method === null) await write2(["pr", "merge", id, "--disable-auto"]);
       else {
-        if (act2.do === "merge" || act2.do === "auto") {
-          if (!["merge", "squash", "rebase"].includes(act2.method)) throw new Error("Unknown way to merge");
-          const head = headOf(act2.head);
-          await write2(["pr", "merge", id, `--${act2.method}`, "--match-head-commit", head, ...act2.do === "auto" ? ["--auto"] : []]);
-        } else if (act2.do === "review") {
-          if (!["approve", "changes"].includes(act2.verdict)) throw new Error("Unknown review");
-          if (typeof act2.body !== "string") throw new Error("The review body must be text");
-          if (act2.verdict === "changes" && act2.body.trim() === "") throw new Error("Say what should change first");
-          const head = headOf(act2.head);
+        if (act.do === "merge" || act.do === "auto") {
+          if (!["merge", "squash", "rebase"].includes(act.method)) throw new Error("Unknown way to merge");
+          const head = headOf(act.head);
+          await write2(["pr", "merge", id, `--${act.method}`, "--match-head-commit", head, ...act.do === "auto" ? ["--auto"] : []]);
+        } else if (act.do === "review") {
+          if (!["approve", "changes"].includes(act.verdict)) throw new Error("Unknown review");
+          if (typeof act.body !== "string") throw new Error("The review body must be text");
+          if (act.verdict === "changes" && act.body.trim() === "") throw new Error("Say what should change first");
+          const head = headOf(act.head);
           const { host, owner, name } = await repoFor("pr", number);
-          await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/reviews`, { event: act2.verdict === "approve" ? "APPROVE" : "REQUEST_CHANGES", body: act2.body, commit_id: head });
-        } else if (act2.do === "rerun") return rerun(number, headOf(act2.head));
+          await rest(host, "POST", `repos/${owner}/${name}/pulls/${id}/reviews`, { event: act.verdict === "approve" ? "APPROVE" : "REQUEST_CHANGES", body: act.body, commit_id: head });
+        } else if (act.do === "rerun") return rerun(number, headOf(act.head));
         else throw new Error("Unknown action");
       }
       return "";
     }
   };
-  async function create(kind, act2) {
-    const title = typeof act2.title === "string" ? act2.title.trim() : "";
+  async function create(kind, act) {
+    const title = typeof act.title === "string" ? act.title.trim() : "";
     if (title === "") throw new Error(kind === "pr" ? "Write a pull request title first" : "Write an issue title first");
-    if (typeof act2.body !== "string") throw new Error("The body must be text");
-    const labels = act2.labels === void 0 ? [] : listOf(act2.labels, "labels");
-    const assignees = act2.assignees === void 0 ? [] : listOf(act2.assignees, "assignees", 10);
-    const head = typeof act2.head === "string" ? act2.head.trim() : "";
-    const base2 = typeof act2.base === "string" ? act2.base.trim() : "";
+    if (typeof act.body !== "string") throw new Error("The body must be text");
+    const labels = act.labels === void 0 ? [] : listOf(act.labels, "labels");
+    const assignees = act.assignees === void 0 ? [] : listOf(act.assignees, "assignees", 10);
+    const head = typeof act.head === "string" ? act.head.trim() : "";
+    const base2 = typeof act.base === "string" ? act.base.trim() : "";
     if (kind === "pr") {
       if (head === "") throw new Error("Choose a branch to open the pull request from");
       if (base2 === "") throw new Error("Choose the branch to merge into");
@@ -3067,11 +3224,11 @@ function github(cwd, runner = (args, options) => run("gh", args, options)) {
     }
     const { host, owner, name } = await currentRepo();
     if (kind === "issue") {
-      const made2 = await rest(host, "POST", `repos/${owner}/${name}/issues`, { title, body: act2.body, ...labels.length > 0 ? { labels } : {}, ...assignees.length > 0 ? { assignees } : {} });
+      const made2 = await rest(host, "POST", `repos/${owner}/${name}/issues`, { title, body: act.body, ...labels.length > 0 ? { labels } : {}, ...assignees.length > 0 ? { assignees } : {} });
       if (!Number.isSafeInteger(made2?.number)) throw new Error("GitHub didn't say which issue it opened.");
       return `Opened issue #${made2.number}`;
     }
-    const made = await rest(host, "POST", `repos/${owner}/${name}/pulls`, { title, body: act2.body, head, base: base2, draft: act2.draft === true });
+    const made = await rest(host, "POST", `repos/${owner}/${name}/pulls`, { title, body: act.body, head, base: base2, draft: act.draft === true });
     if (!Number.isSafeInteger(made?.number)) throw new Error("GitHub didn't say which pull request it opened.");
     return `Opened pull request #${made.number}`;
   }
@@ -3087,15 +3244,15 @@ function github(cwd, runner = (args, options) => run("gh", args, options)) {
     return errors.length > 0 ? `Started ${failed.length - errors.length} of ${failed.length} runs again. ${errors[0]}` : "Started the failed checks again";
   }
 }
-function bodyOf(value, message2) {
-  if (typeof value !== "string" || value.trim() === "") throw new Error(message2);
+function bodyOf(value, message) {
+  if (typeof value !== "string" || value.trim() === "") throw new Error(message);
   return value;
 }
 function listOf(value, what, max = 100) {
   if (!Array.isArray(value)) throw new Error(`${what} must be a list`);
-  const items = [...new Set(value.map((item2) => {
-    if (typeof item2 !== "string" || item2.trim() === "") throw new Error(`Each ${what} must be a name`);
-    return item2.trim();
+  const items = [...new Set(value.map((item) => {
+    if (typeof item !== "string" || item.trim() === "") throw new Error(`Each ${what} must be a name`);
+    return item.trim();
   }))];
   if (items.length > max) throw new Error(`Pick at most ${max} ${what}`);
   return items;
@@ -3136,27 +3293,21 @@ function repoOf(url) {
   if (!parsed.host || !owner || !name) throw new Error(`Not a GitHub address: ${url}`);
   return { host: parsed.host, owner, name };
 }
-var list = (cwd, kind, search, state, limit) => github(cwd).list(kind, search, state, limit);
-var item = (cwd, kind, number) => github(cwd).item(kind, number);
-var choices2 = (cwd, kind) => github(cwd).choices(kind);
-var diff = (cwd, number) => github(cwd).diff(number);
-var comment = (cwd, kind, number, body) => github(cwd).comment(kind, number, body);
-var act = (cwd, kind, number, what) => github(cwd).act(kind, number, what);
 
 // src/lsp-tools.ts
-import { readFileSync as readFileSync6, realpathSync as realpathSync4, statSync as statSync2 } from "node:fs";
-import { dirname as dirname5, relative as relative5, resolve as resolve6 } from "node:path";
+import { readFileSync as readFileSync7, realpathSync as realpathSync4, statSync as statSync2 } from "node:fs";
+import { dirname as dirname6, relative as relative5, resolve as resolve6 } from "node:path";
 
 // src/lsp/format.ts
-import { readFileSync as readFileSync5, realpathSync as realpathSync3 } from "node:fs";
+import { readFileSync as readFileSync6, realpathSync as realpathSync3 } from "node:fs";
 import { relative as relative4 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/lsp/servers.ts
-import { accessSync, constants as constants2, existsSync as existsSync4, readdirSync as readdirSync3, readFileSync as readFileSync4, realpathSync as realpathSync2, statSync } from "node:fs";
+import { accessSync, constants as constants3, existsSync as existsSync4, readdirSync as readdirSync3, readFileSync as readFileSync5, realpathSync as realpathSync2, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir as homedir8 } from "node:os";
-import { basename as basename3, delimiter, dirname as dirname4, extname, join as join7, parse, relative as relative3, sep as sep2 } from "node:path";
+import { basename as basename3, delimiter, dirname as dirname5, extname, join as join8, parse, relative as relative3, sep as sep2 } from "node:path";
 import { fileURLToPath } from "node:url";
 var WINDOWS = process.platform === "win32";
 var LANGUAGES = [
@@ -3195,31 +3346,31 @@ var isInside = (path, folder) => {
   return way !== ".." && !way.startsWith(`..${sep2}`) && parse(way).root === "";
 };
 var isFile = (path) => statSync(path, { throwIfNoEntry: false })?.isFile() === true;
-var marked = (folder, language) => language.markers.some((marker) => existsSync4(join7(folder, marker)));
+var marked = (folder, language) => language.markers.some((marker) => existsSync4(join8(folder, marker)));
 function* upwards(folder) {
-  for (let at = folder; dirname4(at) !== at; at = dirname4(at)) yield at;
+  for (let at = folder; dirname5(at) !== at; at = dirname5(at)) yield at;
 }
 function runnable(path) {
   if (!isFile(path)) return null;
   if (!WINDOWS) {
     try {
-      accessSync(path, constants2.X_OK);
+      accessSync(path, constants3.X_OK);
       return [path];
     } catch {
       return null;
     }
   }
   if (!path.toLowerCase().endsWith(".cmd")) return [path];
-  const script = /"%(?:~dp0|dp0%)\\?([^"%]+\.[cm]?js)"/i.exec(readFileSync4(path, "utf8"))?.[1];
+  const script = /"%(?:~dp0|dp0%)\\?([^"%]+\.[cm]?js)"/i.exec(readFileSync5(path, "utf8"))?.[1];
   const node = script === void 0 ? null : onPath("node");
-  return node === null ? null : [...node, join7(dirname4(path), script)];
+  return node === null ? null : [...node, join8(dirname5(path), script)];
 }
 function onPath(name, first2 = []) {
-  const usual = [join7(homedir8(), ".cargo", "bin"), join7(homedir8(), "go", "bin"), ...WINDOWS ? [] : ["/opt/homebrew/bin", "/usr/local/bin"]];
+  const usual = [join8(homedir8(), ".cargo", "bin"), join8(homedir8(), "go", "bin"), ...WINDOWS ? [] : ["/opt/homebrew/bin", "/usr/local/bin"]];
   for (const folder of [...first2, ...(process.env.PATH ?? "").split(delimiter), ...usual]) {
     if (folder === "") continue;
     for (const ending of WINDOWS ? [".exe", ".cmd"] : [""]) {
-      const found2 = runnable(join7(folder, name + ending));
+      const found2 = runnable(join8(folder, name + ending));
       if (found2 !== null) return found2;
     }
   }
@@ -3229,16 +3380,16 @@ function startFor(language, folder, project) {
   const inProject = [...upwards(folder)].filter((each) => isInside(each, project));
   if (language.program === void 0) return typescript(folder, project);
   const roots = inProject.filter((each) => marked(each, language));
-  const command = onPath(language.program, inProject.map((each) => join7(each, "node_modules", ".bin")));
+  const command = onPath(language.program, inProject.map((each) => join8(each, "node_modules", ".bin")));
   if (command === null) throw new Error(`${language.name} has no language server here: ${language.program} was not found. Install it: ${language.install}`);
   return { root: (language.outermost ? roots.at(-1) : roots[0]) ?? project, command: [...command, ...language.args ?? []], options: language.options };
 }
 function typescript(folder, project) {
   for (const at of upwards(folder)) {
-    const manifest = join7(at, "node_modules", "typescript", "package.json");
+    const manifest = join8(at, "node_modules", "typescript", "package.json");
     if (!isFile(manifest)) continue;
     const root = isInside(at, project) ? at : project;
-    const tsserver = join7(dirname4(manifest), "lib", "tsserver.js");
+    const tsserver = join8(dirname5(manifest), "lib", "tsserver.js");
     if (isFile(tsserver)) {
       const node = onPath("node");
       if (node === null) throw new Error("TypeScript's language server needs Node.js, which was not found. Install it from https://nodejs.org");
@@ -3250,10 +3401,10 @@ function typescript(folder, project) {
         options: { disableAutomaticTypingAcquisition: true, tsserver: { path: tsserver, useSyntaxServer: "never" } }
       };
     }
-    const real4 = realpathSync2.native(manifest);
+    const real3 = realpathSync2.native(manifest);
     try {
-      const native = createRequire(real4).resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`);
-      return { root, command: [join7(dirname4(native), "lib", WINDOWS ? "tsc.exe" : "tsc"), "--lsp", "--stdio"], options: { disableAutomaticTypeAcquisition: true } };
+      const native = createRequire(real3).resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`);
+      return { root, command: [join8(dirname5(native), "lib", WINDOWS ? "tsc.exe" : "tsc"), "--lsp", "--stdio"], options: { disableAutomaticTypeAcquisition: true } };
     } catch {
       throw new Error(`The TypeScript in ${basename3(at)} is incomplete. Install it again: npm install`);
     }
@@ -3261,7 +3412,7 @@ function typescript(folder, project) {
   throw new Error("This project has no TypeScript of its own, which its language server needs. Install it: npm install -D typescript");
 }
 var SKIP = /^(\.|node_modules$|target$|dist$|build$|out$|vendor$)/;
-var list2 = (folder) => {
+var list = (folder) => {
   try {
     return readdirSync3(folder, { withFileTypes: true });
   } catch {
@@ -3269,8 +3420,8 @@ var list2 = (folder) => {
   }
 };
 function usable(project) {
-  const entries = list2(project);
-  const folders = [project, ...entries.filter((each) => each.isDirectory() && !SKIP.test(each.name)).slice(0, 200).map((each) => join7(project, each.name))];
+  const entries = list(project);
+  const folders = [project, ...entries.filter((each) => each.isDirectory() && !SKIP.test(each.name)).slice(0, 200).map((each) => join8(project, each.name))];
   return LANGUAGES.flatMap((language) => {
     const shown = folders.filter((folder2) => marked(folder2, language));
     if (shown.length === 0 && entries.some((each) => each.isFile() && languageOf(each.name) === language)) shown.push(project);
@@ -3289,10 +3440,10 @@ function someFile(language, root) {
   let best = [];
   const folders = [root];
   for (let at = 0; at < folders.length && at < 1e3; at++) {
-    const entries = list2(folders[at]);
-    const files = entries.filter((each) => each.isFile() && languageOf(each.name) === language).map((each) => join7(folders[at], each.name));
+    const entries = list(folders[at]);
+    const files = entries.filter((each) => each.isFile() && languageOf(each.name) === language).map((each) => join8(folders[at], each.name));
     if (files.length > best.length) best = files;
-    for (const each of entries) if (each.isDirectory() && !SKIP.test(each.name)) folders.push(join7(folders[at], each.name));
+    for (const each of entries) if (each.isDirectory() && !SKIP.test(each.name)) folders.push(join8(folders[at], each.name));
   }
   return best[0];
 }
@@ -3317,8 +3468,8 @@ function placeOf(project, uri, range) {
   const inside = isInside(file, project);
   return { path: (inside ? relative4(project, file) : file).replaceAll("\\", "/"), file: inside ? file : null, line, end };
 }
-function places(project, answer) {
-  const all2 = (Array.isArray(answer) ? answer : answer ? [answer] : []).map((each) => placeOf(project, each.targetUri ?? each.uri, each.targetSelectionRange ?? each.range));
+function places(project, answer2) {
+  const all2 = (Array.isArray(answer2) ? answer2 : answer2 ? [answer2] : []).map((each) => placeOf(project, each.targetUri ?? each.uri, each.targetSelectionRange ?? each.range));
   return [...new Map(all2.map((each) => [`${each.path}:${each.line}`, each])).values()];
 }
 function linesOf() {
@@ -3328,7 +3479,7 @@ function linesOf() {
     if (!read2.has(file)) {
       let text2 = "";
       try {
-        text2 = readFileSync5(file, "utf8");
+        text2 = readFileSync6(file, "utf8");
       } catch {
       }
       read2.set(file, text2.split(/\r?\n/));
@@ -3355,7 +3506,7 @@ function outline(path, all2) {
   const add = (each, depth) => {
     if (lines.length < 120) lines.push(`${"  ".repeat(depth)}- ${kindOf2(each)} ${each.name} (L${lineOf2(each) + 1})`);
     else left2++;
-    if (!["fn", "method", "constructor"].includes(kindOf2(each))) for (const child2 of inOrder(each.children)) add(child2, depth + 1);
+    if (!["fn", "method", "constructor"].includes(kindOf2(each))) for (const child of inOrder(each.children)) add(child, depth + 1);
   };
   for (const each of inOrder(all2)) add(each, 0);
   return lines.length === 0 ? `${path}: no symbols.` : [`${path}:`, ...lines, ...left2 > 0 ? [`\u2026 and ${left2} more`] : []].join("\n");
@@ -3368,15 +3519,15 @@ function symbols(project, all2) {
   });
   return lines.length === 0 ? "No matching symbols." : [...lines, ...found2.length > 40 ? [`\u2026 and ${found2.length - 40} more`] : []].join("\n");
 }
-function hover(answer) {
-  const contents = answer?.contents;
+function hover(answer2) {
+  const contents = answer2?.contents;
   const parts = (Array.isArray(contents) ? contents : [contents]).map((each) => typeof each === "string" ? each : each?.value ?? "");
   return parts.join("\n\n").trim() || "Nothing is known about this position. Point at the name itself.";
 }
 
 // src/lsp/server.ts
 import { spawn as spawn3 } from "node:child_process";
-import { readFile as readFile3, stat } from "node:fs/promises";
+import { readFile as readFile3, stat as stat2 } from "node:fs/promises";
 import { basename as basename4 } from "node:path";
 import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
 var WINDOWS2 = process.platform === "win32";
@@ -3384,8 +3535,8 @@ var MAX_MESSAGE = 64 * 1024 * 1024;
 var MAX_HEADER = 64 * 1024;
 var MAX_FILE = 5 * 1024 * 1024;
 var TIMES = { start: 15e3, load: 6e4, answer: 15e3, idle: 10 * 6e4 };
-var frame = (message2) => {
-  const body = Buffer.from(JSON.stringify(message2));
+var frame = (message) => {
+  const body = Buffer.from(JSON.stringify(message));
   return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r
 \r
 `), body]);
@@ -3448,13 +3599,16 @@ var Server = class {
   said = "";
   can = {};
   syncing = Promise.resolve();
+  /** Calls to open a file, and how many had come when all files were last looked at. */
+  asked = 0;
+  looked = 0;
   idle;
-  constructor(language, start3, onEnd) {
+  constructor(language, start4, onEnd) {
     this.language = language;
-    this.start = start3;
+    this.start = start4;
     this.onEnd = onEnd;
     this.quiet = language.program !== "rust-analyzer";
-    this.child = spawn3(start3.command[0], start3.command.slice(1), { cwd: start3.root, windowsHide: true, detached: !WINDOWS2, stdio: "pipe" });
+    this.child = spawn3(start4.command[0], start4.command.slice(1), { cwd: start4.root, windowsHide: true, detached: !WINDOWS2, stdio: "pipe" });
     this.child.once("error", (error) => this.end(error.message));
     this.child.once("close", () => this.end());
     this.child.once("exit", () => setTimeout(() => this.end(), 300));
@@ -3463,7 +3617,7 @@ var Server = class {
     this.child.stderr.setEncoding("utf8").on("data", (text2) => {
       this.said = (this.said + text2).slice(-2e3);
     });
-    const read2 = reader((message2) => this.receive(message2));
+    const read2 = reader((message) => this.receive(message));
     this.child.stdout.on("data", (chunk) => {
       if (!this.dead) try {
         read2(chunk);
@@ -3484,7 +3638,7 @@ var Server = class {
   async initialize() {
     const uri = pathToFileURL(this.start.root).href;
     try {
-      const answer = await this.request("initialize", {
+      const answer2 = await this.request("initialize", {
         processId: process.pid,
         rootUri: uri,
         rootPath: this.start.root,
@@ -3505,7 +3659,7 @@ var Server = class {
           }
         }
       }, void 0, TIMES.start);
-      this.can = answer?.capabilities ?? {};
+      this.can = answer2?.capabilities ?? {};
       this.notify("initialized", {});
     } catch (error) {
       await this.stop();
@@ -3535,8 +3689,8 @@ var Server = class {
     }
     if (exitCode === null && signalCode === null) await run("taskkill", ["/pid", String(pid), "/T", "/F"]).catch(() => this.child.kill());
   }
-  send(message2) {
-    if (!this.dead) this.child.stdin.write(frame({ jsonrpc: "2.0", ...message2 }));
+  send(message) {
+    if (!this.dead) this.child.stdin.write(frame({ jsonrpc: "2.0", ...message }));
   }
   notify(method, params) {
     this.send({ method, params });
@@ -3573,12 +3727,12 @@ var Server = class {
       this.send({ id, method, params });
     });
   }
-  receive(message2) {
-    const { id, method, params } = message2 ?? {};
+  receive(message) {
+    const { id, method, params } = message ?? {};
     if (method === void 0) {
       const waiter = this.waiting.get(id);
-      if (message2?.error) waiter?.reject(new Error(`${this.language.name}'s language server answered: ${message2.error.message}`));
-      else waiter?.resolve(message2?.result ?? null);
+      if (message?.error) waiter?.reject(new Error(`${this.language.name}'s language server answered: ${message.error.message}`));
+      else waiter?.resolve(message?.result ?? null);
     } else if (id !== void 0) {
       this.send({ id, result: method === "workspace/configuration" ? (params?.items ?? []).map(() => null) : method === "workspace/workspaceFolders" ? [{ uri: pathToFileURL(this.start.root).href, name: basename4(this.start.root) }] : null });
     } else if (method === "textDocument/publishDiagnostics") {
@@ -3600,9 +3754,12 @@ var Server = class {
   }
   /** Tells the server what `file`, and every file it was told of before, holds on disk now, then gives it time to load the project. */
   async open(file, signal) {
+    const asked2 = ++this.asked;
     const turn = this.syncing.then(async () => {
       const key = keyOf(pathToFileURL(file).href);
-      for (const [at, doc2] of this.docs) await this.update(doc2, at === key);
+      const others = this.looked < asked2;
+      if (others) this.looked = this.asked;
+      for (const [at, doc2] of this.docs) if (others || at === key) await this.update(doc2, at === key);
       if (!this.docs.has(key)) await this.update({ file, uri: pathToFileURL(file).href, languageId: languageID(this.language, file), version: 0, stamp: "", text: "", published: 0, edits: 0 });
       const doc = this.docs.get(key);
       if (doc === void 0) throw new Error(`${file} can't be read, or is over 5 MB`);
@@ -3623,7 +3780,7 @@ var Server = class {
   }
   async update(doc, sure = false) {
     const key = keyOf(doc.uri);
-    const info = await stat(doc.file).catch(() => null);
+    const info = await stat2(doc.file).catch(() => null);
     const stamp = info === null ? "" : `${info.mtimeMs} ${info.size}`;
     if (!sure && stamp !== "" && stamp === doc.stamp) return;
     const text2 = info === null || info.size > MAX_FILE ? null : await readFile3(doc.file, "utf8").catch(() => null);
@@ -3670,11 +3827,11 @@ var Server = class {
   }
 };
 var servers = globalThis.__opopencode_lsp ??= /* @__PURE__ */ new Map();
-async function serverFor(directory, language, start3) {
-  const key = `${language.name} ${WINDOWS2 ? start3.root.toLowerCase() : start3.root}`;
+async function serverFor(directory, language, start4) {
+  const key = `${language.name} ${WINDOWS2 ? start4.root.toLowerCase() : start4.root}`;
   let server = servers.get(key);
   if (server === void 0 || server.dead) {
-    const fresh = new Server(language, start3, () => {
+    const fresh = new Server(language, start4, () => {
       if (servers.get(key) === fresh) servers.delete(key);
     });
     servers.set(key, server = fresh);
@@ -3709,7 +3866,7 @@ function languageTools(ctx) {
   const languages = usable(project);
   const shown = (file) => relative5(project, file).replaceAll("\\", "/");
   const mayRead = (call, files) => files.length === 0 ? void 0 : assert(ctx, call, "read", [...new Set(files.map(shown))]);
-  const answer = (server, language, content) => ({
+  const answer2 = (server, language, content) => ({
     content: shorten(content) + (server.busy ? `
 (${language.name}'s language server is still loading the project, so this may be incomplete.)` : "")
   });
@@ -3720,12 +3877,12 @@ function languageTools(ctx) {
     const language = languageOf(file);
     if (language === void 0) throw new Error(`No language server here is for ${input.path}. They cover ${LANGUAGES.map((each) => each.name).join(", ")}`);
     await mayRead(call, [file]);
-    const server = await serverFor(cwd, language, startFor(language, dirname5(file), project));
+    const server = await serverFor(cwd, language, startFor(language, dirname6(file), project));
     return { file, path: shown(file), language, server, uri: await server.open(file, call.signal) };
   };
   const at = async (method, input, call, more = {}) => {
     const opened = await open(input, call);
-    const line = readFileSync6(opened.file, "utf8").split(/\r?\n/)[input.line - 1];
+    const line = readFileSync7(opened.file, "utf8").split(/\r?\n/)[input.line - 1];
     if (line === void 0) throw new Error(`${opened.path} has no line ${input.line}`);
     const character = input.symbol ? line.indexOf(input.symbol) : (input.column ?? line.search(/\S|$/) + 1) - 1;
     if (character < 0) throw new Error(`"${input.symbol}" is not on line ${input.line} of ${opened.path}, which reads: ${line.trim().slice(0, 200)}`);
@@ -3748,7 +3905,7 @@ function languageTools(ctx) {
         const { server, language, found: found2 } = await at("textDocument/definition", input, call);
         const places2 = places(project, found2).slice(0, 8);
         await mayRead(call, places2.flatMap((each) => each.file ?? []));
-        return answer(server, language, definitions(places2));
+        return answer2(server, language, definitions(places2));
       }
     },
     {
@@ -3761,7 +3918,7 @@ function languageTools(ctx) {
         const all2 = places(project, found2);
         const places2 = all2.slice(0, input.limit ?? 30);
         await mayRead(call, places2.flatMap((each) => each.file ?? []));
-        return answer(server, language, references(places2, all2.length));
+        return answer2(server, language, references(places2, all2.length));
       }
     },
     {
@@ -3772,19 +3929,19 @@ function languageTools(ctx) {
       async execute(input, call) {
         if (input.path) {
           const { server: server2, language: language2, path: path2, uri } = await open(input, call);
-          return answer(server2, language2, outline(path2, await server2.request("textDocument/documentSymbol", { textDocument: { uri } }, call.signal)));
+          return answer2(server2, language2, outline(path2, await server2.request("textDocument/documentSymbol", { textDocument: { uri } }, call.signal)));
         }
         if (!input.query) throw new Error("Give a path for a file's outline, or a query to search the project");
-        const wanted2 = input.language ? languageNamed(input.language) : void 0;
-        if (input.language && wanted2 === void 0) throw new Error(`No language server here is for ${input.language}`);
+        const wanted = input.language ? languageNamed(input.language) : void 0;
+        if (input.language && wanted === void 0) throw new Error(`No language server here is for ${input.language}`);
         const here2 = usable(project);
-        const { language, folder } = here2.find((each) => wanted2 === void 0 || each.language === wanted2) ?? { language: wanted2 ?? LANGUAGES[0], folder: project };
-        const start3 = startFor(language, folder, project);
-        const server = await serverFor(cwd, language, start3);
-        const first2 = server.hasOpen ? void 0 : someFile(language, start3.root);
+        const { language, folder } = here2.find((each) => wanted === void 0 || each.language === wanted) ?? { language: wanted ?? LANGUAGES[0], folder: project };
+        const start4 = startFor(language, folder, project);
+        const server = await serverFor(cwd, language, start4);
+        const first2 = server.hasOpen ? void 0 : someFile(language, start4.root);
         if (first2 !== void 0) await server.open(first2, call.signal);
         await server.loaded(call.signal);
-        return answer(server, language, symbols(project, await server.request("workspace/symbol", { query: input.query }, call.signal)));
+        return answer2(server, language, symbols(project, await server.request("workspace/symbol", { query: input.query }, call.signal)));
       }
     },
     {
@@ -3794,7 +3951,7 @@ function languageTools(ctx) {
       input: object(position, ["path", "line"]),
       async execute(input, call) {
         const { server, language, found: found2 } = await at("textDocument/hover", input, call);
-        return answer(server, language, hover(found2));
+        return answer2(server, language, hover(found2));
       }
     }
   ];
@@ -3802,7 +3959,7 @@ function languageTools(ctx) {
   const late = /* @__PURE__ */ new Set();
   const errorsIn = async (file, signal) => {
     const language = languageOf(file);
-    const server = await serverFor(cwd, language, startFor(language, dirname5(file), project));
+    const server = await serverFor(cwd, language, startFor(language, dirname6(file), project));
     const found2 = await server.diagnostics(await server.open(file, signal), signal);
     return server.busy ? null : found2?.filter((each) => (each?.severity ?? 1) === 1 && each?.range?.start !== void 0) ?? null;
   };
@@ -3817,7 +3974,7 @@ function languageTools(ctx) {
       resolve11(found2);
     });
   });
-  const messageOf2 = (each) => String(each.message?.value ?? each.message);
+  const messageOf = (each) => String(each.message?.value ?? each.message);
   const here = new Set(languages.map((each) => each.language));
   const served = (language) => {
     if (language !== void 0 && !here.has(language)) for (const each of usable(project)) here.add(each.language);
@@ -3845,7 +4002,7 @@ function languageTools(ctx) {
     before: safely(async (event) => {
       const files = edited(event);
       if (files.length === 0) return;
-      const found2 = await Promise.all(files.map(async ({ file, was }) => [was, late.has(file) ? null : (await soon(file, PATIENCE.before))?.map(messageOf2) ?? null]));
+      const found2 = await Promise.all(files.map(async ({ file, was }) => [was, late.has(file) ? null : (await soon(file, PATIENCE.before))?.map(messageOf) ?? null]));
       baselines.set(event.id, new Map(found2.flatMap(([was, errors]) => [[was, errors], [real2(was) ?? was, errors]])));
       if (baselines.size > 100) baselines.delete(baselines.keys().next().value);
     }),
@@ -3854,7 +4011,7 @@ function languageTools(ctx) {
       baselines.delete(event.id);
       if (event.status !== "completed") return;
       let sure = true;
-      const said4 = (await Promise.all(edited(event).map(async ({ file, was }) => {
+      const said2 = (await Promise.all(edited(event).map(async ({ file, was }) => {
         const found2 = await soon(file, PATIENCE.after);
         if (found2 === null) {
           late.add(file);
@@ -3863,19 +4020,19 @@ function languageTools(ctx) {
         late.delete(file);
         const known = before?.has(was) ? before.get(was) : before?.has(file) ? before.get(file) : [];
         const old = [...known ?? []];
-        const own = found2.filter((each) => {
-          const at2 = old.indexOf(messageOf2(each));
+        const own2 = found2.filter((each) => {
+          const at2 = old.indexOf(messageOf(each));
           if (at2 >= 0) old.splice(at2, 1);
           return at2 < 0;
         });
-        if (known === null && own.length > 0) sure = false;
-        return own.map((each) => `- ${shown(file)}:${each.range.start.line + 1}:${each.range.start.character + 1} ${messageOf2(each).replace(/\s*\n\s*/g, " ")}`);
+        if (known === null && own2.length > 0) sure = false;
+        return own2.map((each) => `- ${shown(file)}:${each.range.start.line + 1}:${each.range.start.character + 1} ${messageOf(each).replace(/\s*\n\s*/g, " ")}`);
       }))).flat();
-      if (said4.length === 0) return;
+      if (said2.length === 0) return;
       const title = sure ? "New errors after this edit:" : "Errors in what was edited, some maybe older than this edit:";
       const text2 = `${title}
-${said4.slice(0, SHOWN).join("\n")}${said4.length > SHOWN ? `
-\u2026 and ${said4.length - SHOWN} more` : ""}`;
+${said2.slice(0, SHOWN).join("\n")}${said2.length > SHOWN ? `
+\u2026 and ${said2.length - SHOWN} more` : ""}`;
       const { content } = event.result;
       event.result = { ...event.result, content: typeof content === "string" ? `${content}
 
@@ -3890,18 +4047,15 @@ var valid = (value) => !!value && [...SCHEMES, "off"].includes(value.scheme) && 
 var newer = (a, than) => a.time > than.time || a.time === than.time && a.scheme > than.scheme;
 var after = (time2) => Math.max(Date.now(), time2 + 1);
 var look = (value) => Object.fromEntries(["theme", "font", "code"].flatMap((name) => typeof value?.[name] === "string" ? [[name, value[name].slice(0, 100)]] : []));
-var queue = globalThis.__opopencode_scheme ??= { last: Promise.resolve() };
+var alone2 = queue("scheme");
 function publishScheme(store, next) {
-  const write2 = queue.last.catch(() => {
-  }).then(async () => {
+  return alone2(async () => {
     if (!valid(next)) throw new Error("Invalid scheme");
     const old = await store.get("appearance");
     if (old && !newer(next, old)) return old;
     await store.set("appearance", { scheme: next.scheme, time: next.time });
     return next;
   });
-  queue.last = write2;
-  return write2;
 }
 async function ownScheme(store) {
   const saved = await store.get("appearance");
@@ -3911,7 +4065,7 @@ var askPeer = (computer, method, input) => plugin(computer, method, input, 5e3, 
 async function syncScheme(store, computers, input, ask2 = askPeer) {
   const mine = { scheme: input.scheme, time: input.time };
   if (!valid(mine)) throw new Error("Invalid scheme");
-  if (input.look) await store.set("appearance.look", look(input.look));
+  if (input.look && JSON.stringify(look(await store.get("appearance.look"))) !== JSON.stringify(look(input.look))) await store.set("appearance.look", look(input.look));
   let stored = await publishScheme(store, mine);
   if (stored.scheme !== mine.scheme && (input.edited === true || mine.scheme === "off")) stored = await publishScheme(store, { scheme: mine.scheme, time: after(stored.time) });
   if (stored.scheme === "off") return { ...stored, peers: [] };
@@ -3920,7 +4074,7 @@ async function syncScheme(store, computers, input, ask2 = askPeer) {
       const value = await ask2(computer, "scheme.get", {});
       return { computer, value: valid(value) ? value : null, peer: { name: computer.name, ...look(value?.look) } };
     } catch (error) {
-      return { computer, value: void 0, peer: { name: computer.name, problem: error instanceof Error ? error.message : String(error) } };
+      return { computer, value: void 0, peer: { name: computer.name, problem: said(error) } };
     }
   }));
   let best = stored;
@@ -3929,7 +4083,7 @@ async function syncScheme(store, computers, input, ask2 = askPeer) {
   await Promise.all(found2.map(async ({ computer, value, peer }) => {
     if (value === void 0 || value?.scheme === "off" || best.scheme === "off" || value && !newer(best, value)) return;
     await ask2(computer, "scheme.set", { scheme: best.scheme, time: best.time }).catch((error) => {
-      peer.problem = error instanceof Error ? error.message : String(error);
+      peer.problem = said(error);
     });
   }));
   return { scheme: best.scheme, time: best.time, peers: found2.map((each) => each.peer) };
@@ -3954,10 +4108,10 @@ var OpenSessions = class {
    * sessions and subagents' stay off the list.
    */
   add(ids, opened = []) {
-    const real4 = (list3) => list3.filter((id) => typeof id === "string" && id.startsWith("ses_"));
+    const real3 = (list2) => list2.filter((id) => typeof id === "string" && id.startsWith("ses_"));
     return this.update(async (saved) => {
       const closed = saved.closed.filter((id) => !opened.includes(id));
-      const all2 = [.../* @__PURE__ */ new Set([...saved.ids, ...real4(opened), ...real4(ids).filter((id) => !closed.includes(id))])];
+      const all2 = [.../* @__PURE__ */ new Set([...saved.ids, ...real3(opened), ...real3(ids).filter((id) => !closed.includes(id))])];
       const shown = await Promise.all(all2.map(async (id) => {
         const found2 = await this.get(id).catch(() => null);
         const session = found2?.data ?? found2;
@@ -3974,8 +4128,7 @@ var OpenSessions = class {
   }
   // One at a time, however many project folders have the plugin open.
   update(work) {
-    const next = lock2.last.catch(() => {
-    }).then(async () => {
+    return alone3(async () => {
       const found2 = await this.store.get(KEY2);
       const saved = Array.isArray(found2) ? { rev: 0, ids: found2, closed: [] } : found2 ?? { rev: 0, ids: [], closed: [] };
       const now = await work(saved);
@@ -3986,33 +4139,31 @@ var OpenSessions = class {
       if (listed) this.changed({ rev: state.rev, ids: state.ids });
       return state;
     });
-    lock2.last = next;
-    return next;
   }
 };
 var servesWindows = (args = process.argv) => args.includes("serve") && !args.includes("--stdio");
-var lock2 = globalThis.__opopencode_open ??= { last: Promise.resolve() };
+var alone3 = queue("open");
 
 // src/more-tools.ts
 var pairs = (word) => {
-  const plain4 = word.toLowerCase().replace(/[^a-z0-9]/g, "");
-  return new Set([...plain4].slice(1).map((letter, index) => plain4[index] + letter));
+  const plain3 = word.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return new Set([...plain3].slice(1).map((letter, index) => plain3[index] + letter));
 };
-function closest(wanted2, names, count = 5) {
-  const own = pairs(wanted2);
+function closest(wanted, names, count = 5) {
+  const own2 = pairs(wanted);
   return names.map((name) => {
     const its = pairs(name);
-    return { name, score: 2 * [...own].filter((pair) => its.has(pair)).length / (own.size + its.size || 1) };
+    return { name, score: 2 * [...own2].filter((pair) => its.has(pair)).length / (own2.size + its.size || 1) };
   }).filter(({ score }) => score >= 0.35).sort((a, b) => b.score - a.score).slice(0, count).map(({ name }) => name);
 }
-function pickModel(models, current, wanted2, effort) {
+function pickModel(models, current, wanted, effort) {
   const name = (model) => `${model.providerID}/${model.id}`;
-  const own = current && name(current);
-  if (wanted2 === void 0 && (effort === void 0 || !own)) throw new Error("Give a model as provider/model, an effort, or both");
-  const found2 = models.find((model) => name(model) === (wanted2 ?? own));
+  const own2 = current && name(current);
+  if (wanted === void 0 && (effort === void 0 || !own2)) throw new Error("Give a model as provider/model, an effort, or both");
+  const found2 = models.find((model) => name(model) === (wanted ?? own2));
   if (found2 === void 0) {
-    const near = closest(wanted2 ?? own, models.map(name));
-    throw new Error(`No model is called ${wanted2 ?? own}. ${near.length > 0 ? `Close matches: ${near.join(", ")}` : `Providers here: ${[...new Set(models.map((model) => model.providerID))].join(", ")}`}`);
+    const near = closest(wanted ?? own2, models.map(name));
+    throw new Error(`No model is called ${wanted ?? own2}. ${near.length > 0 ? `Close matches: ${near.join(", ")}` : `Providers here: ${[...new Set(models.map((model) => model.providerID))].join(", ")}`}`);
   }
   const efforts = (found2.variants ?? []).map((each) => each.id);
   if (effort !== void 0 && effort !== "default" && !efforts.includes(effort)) throw new Error(efforts.length > 0 ? `${name(found2)} has these efforts: ${efforts.join(", ")}` : `${name(found2)} has no efforts to choose from`);
@@ -4022,17 +4173,17 @@ var SCANNED = 60;
 var SHOWN2 = 15;
 var wordsOf = (query2) => query2.toLowerCase().split(/\s+/).filter(Boolean);
 function snippet(body, words) {
-  const plain4 = body.replace(/\s+/g, " ").trim();
-  const low = plain4.toLowerCase();
+  const plain3 = body.replace(/\s+/g, " ").trim();
+  const low = plain3.toLowerCase();
   if (words.length === 0 || !words.every((word) => low.includes(word))) return null;
   const at = low.indexOf(words[0]);
-  return `${at > 80 ? "\u2026" : ""}${plain4.slice(Math.max(0, at - 80), at + 120)}${at + 120 < plain4.length ? "\u2026" : ""}`;
+  return `${at > 80 ? "\u2026" : ""}${plain3.slice(Math.max(0, at - 80), at + 120)}${at + 120 < plain3.length ? "\u2026" : ""}`;
 }
 async function searchOn(computer, query2, signal) {
   const words = wordsOf(query2);
   const longest = words.toSorted((a, b) => b.length - a.length)[0];
-  const list3 = async (more) => (await ask(computer, "GET", `/api/session?parentID=null&order=desc${more}`))?.data ?? [];
-  const [newest, titled] = await Promise.all([list3(`&limit=${SCANNED}`), list3(`&limit=200&search=${encodeURIComponent(longest)}`)]);
+  const list2 = async (more) => (await ask(computer, "GET", `/api/session?parentID=null&order=desc${more}`))?.data ?? [];
+  const [newest, titled] = await Promise.all([list2(`&limit=${SCANNED}`), list2(`&limit=200&search=${encodeURIComponent(longest)}`)]);
   const hits = /* @__PURE__ */ new Map();
   for (const session of [...newest, ...titled]) if (snippet(session.title ?? "", words) !== null) hits.set(session.id, { session, lines: [] });
   let unread = 0;
@@ -4043,7 +4194,7 @@ async function searchOn(computer, query2, signal) {
         unread++;
         return null;
       });
-      const lines = (page?.data ?? []).flatMap((message2) => snippet(message2.text ?? "", words) ?? []).slice(0, 2);
+      const lines = (page?.data ?? []).flatMap((message) => snippet(message.text ?? "", words) ?? []).slice(0, 2);
       if (lines.length > 0) hits.set(session.id, { session, lines });
     }
   }));
@@ -4081,7 +4232,7 @@ async function closeNow(ctx, sessionID) {
   try {
     await ctx.session.update({ sessionID, archived: true });
   } catch (error) {
-    await ctx.session.synthetic({ sessionID, text: `[This session could not be closed: ${error instanceof Error ? error.message : String(error)}]`, description: "Could not close" }).catch(() => {
+    await ctx.session.synthetic({ sessionID, text: `[This session could not be closed: ${said(error)}]`, description: "Could not close" }).catch(() => {
     });
   }
 }
@@ -4140,21 +4291,21 @@ function moreTools(ctx, computers) {
       description: "Switch this session, or another one on this computer, to another model or effort. Only when the user asked for it.",
       input: object({ model: text("provider/model, such as openai/gpt-5.5"), effort: text("Only when the user named one, such as low, medium or high"), session: text("Another session's id (default: this one)") }, []),
       async execute(input, call) {
-        const [wanted2, effort, given] = [input.model, input.effort, input.session].map((each) => each?.trim() || void 0);
+        const [wanted, effort, given] = [input.model, input.effort, input.session].map((each) => each?.trim() || void 0);
         const sessionID = given ?? call.sessionID;
-        const own = sessionID === call.sessionID;
+        const own2 = sessionID === call.sessionID;
         const now = await session(sessionID);
         const models = await ctx.model.list({ location: { directory: now.location.directory } });
-        const model = pickModel(models?.data ?? models, now.model, wanted2, effort);
+        const model = pickModel(models?.data ?? models, now.model, wanted, effort);
         const name = `${model.providerID}/${model.id}${model.variant ? ` (${model.variant})` : ""}`;
-        if (!own) await assert(ctx, call, "opopencode_set_model", [sessionID], { title: now.title, model: name });
+        if (!own2) await assert(ctx, call, "opopencode_set_model", [sessionID], { title: now.title, model: name });
         if (call.signal?.aborted) throw new Error("Stopped");
-        if (!own && wanted2 === void 0) {
+        if (!own2 && wanted === void 0) {
           const { model: later } = await session(sessionID);
           if (later?.providerID !== model.providerID || later.id !== model.id) throw new Error(`\u201C${now.title}\u201D was switched to another model meanwhile, so its effort was left alone`);
         }
         await ctx.session.switchModel({ sessionID, model });
-        return { content: own ? `Switched to ${name} from the next step on. Your instructions may still name the old model; ignore that.` : `Switched \u201C${now.title}\u201D to ${name}. A turn that is running goes on with it from its next step.` };
+        return { content: own2 ? `Switched to ${name} from the next step on. Your instructions may still name the old model; ignore that.` : `Switched \u201C${now.title}\u201D to ${name}. A turn that is running goes on with it from its next step.` };
       }
     },
     closeSessionTool(ctx, computers),
@@ -4179,10 +4330,10 @@ ${lines.join("\n") || "Nothing found."}`;
 }
 
 // src/move.ts
-import { createHash as createHash4, randomBytes as randomBytes2, randomUUID as randomUUID4 } from "node:crypto";
-import { copyFile, lstat, mkdir as mkdir2, mkdtemp, readdir, readFile as readFile4, rm, rmdir, stat as stat2, utimes, writeFile as writeFile2 } from "node:fs/promises";
+import { createHash as createHash4, randomUUID as randomUUID5 } from "node:crypto";
+import { copyFile as copyFile2, lstat, mkdir as mkdir3, mkdtemp, readdir, readFile as readFile4, rm as rm2, rmdir, stat as stat3, utimes, writeFile as writeFile3 } from "node:fs/promises";
 import { devNull, homedir as homedir9, tmpdir as tmpdir4 } from "node:os";
-import { basename as basename5, dirname as dirname6, join as join8, resolve as resolve7 } from "node:path";
+import { basename as basename5, dirname as dirname7, join as join9, relative as relative6, resolve as resolve7 } from "node:path";
 var MOST2 = 100 * 1024 * 1024;
 var SLOW = 10 * 6e4;
 var SENT = "moves.sent";
@@ -4194,17 +4345,17 @@ var Moves = class {
   }
   /** Moves a session from this computer to a linked one. */
   async send(sessionID, computerName, directory, prompt) {
-    if (moving.sessions.has(sessionID)) throw new Error("That session is already being moved");
-    moving.sessions.add(sessionID);
+    if (moving.has(sessionID)) throw new Error("That session is already being moved");
+    moving.add(sessionID);
     try {
       const moved = await this.move(sessionID, await this.deps.computers.named(computerName), directory);
       await this.clear(sessionID, moved).catch(() => {
       });
       if (!prompt) return moved;
-      const problem2 = await ask(await this.deps.computers.named(moved.computer), "POST", `/api/session/${moved.sessionID}/prompt`, { text: prompt }).then(() => "", (error) => `The follow-up message didn't get there: ${said3(error)}`);
+      const problem2 = await ask(await this.deps.computers.named(moved.computer), "POST", `/api/session/${moved.sessionID}/prompt`, { text: prompt }).then(() => "", (error) => `The follow-up message didn't get there: ${said(error)}`);
       return { ...moved, note: [moved.note, problem2].filter(Boolean).join(" ") };
     } finally {
-      moving.sessions.delete(sessionID);
+      moving.delete(sessionID);
     }
   }
   async move(sessionID, computer, directory) {
@@ -4213,7 +4364,7 @@ var Moves = class {
     const sessions2 = await this.ready(sessionID);
     const source = await sourceOf(sessions2[0].info.location.directory);
     const { target, known } = await this.place(computer, source, directory);
-    const id = randomUUID4();
+    const id = randomUUID5();
     const packed = source.git === null ? null : await pack(source.git, known, id);
     const choice2 = await this.deps.choice?.(sessionID) ?? null;
     const mark = markOf2(sessions2, choice2);
@@ -4230,9 +4381,10 @@ var Moves = class {
     const sent = { id, computer: computer.name, stage: "sending", mark };
     await this.sent(sessionID, sent);
     const cancel = async (error) => {
-      await far(computer, "move.discard", { id }, 6e4).then(() => this.sent(sessionID, null)).catch(() => {
+      const left2 = await far(computer, "move.discard", { id }, 6e4).catch(() => null);
+      if (left2 !== null) await this.sent(sessionID, null).catch(() => {
       });
-      throw error;
+      throw left2?.kept ? new Error(`${said(error)}. The copy on ${computer.name} changed meanwhile, so it was kept`) : error;
     };
     const { locked, ...arrived } = await far(computer, "move.receive", parcel, SLOW).catch(cancel);
     if (choice2?.lock && !locked) await cancel(new Error(`OPopencode on ${computer.name} is too old to keep \u201COnly write in this project\u201D on. Update it there`));
@@ -4261,15 +4413,12 @@ var Moves = class {
     if (sent?.stage !== "done" || sent.mark === void 0) return;
     const here = await this.family(sessionID);
     const there = await far(await this.deps.computers.named(moved.computer), "move.holds", { sessionID: moved.sessionID }, 6e4);
-    const all2 = (held2) => held2.reduce((sum, each) => sum + each.messages.length, 0);
-    const mine = here.map(({ info, messages }) => ({ id: info.id, messages: messages.map((each) => each.id) }));
-    const arrived = moved.sessionID === sessionID ? mine.every(({ id, messages }) => {
-      const has = new Set(there.find((each) => each.id === id)?.messages);
-      return there.some((each) => each.id === id) && messages.every((each) => has.has(each));
-    }) : there.length >= mine.length && all2(there) >= all2(mine);
-    if (!arrived) return;
+    const named = (id) => moved.sessionID === sessionID ? id : renewed(sent.id, id);
+    const mine = here.map(({ info, messages }) => ({ id: named(info.id), messages: messages.map((each) => named(each.id)) }));
+    if (!core("move.arrived", { here: mine, there })) return;
     for (const { info } of here) if ((await this.deps.own("GET", `/api/experimental/session/${info.id}/side`)).data.length > 0) return;
     if (await this.markNow(sessionID) !== sent.mark || (await this.find(sessionID))?.time?.archived === void 0) return;
+    if (!same(await this.family(sessionID), here)) return;
     await this.deps.own("DELETE", `/api/session/${sessionID}`);
   }
   /** What is stored here of an open session and its subagents, for the computer it came from. */
@@ -4289,31 +4438,31 @@ var Moves = class {
         await this.sent(sessionID, null);
         return null;
       } catch (error) {
-        if (tries === 3) throw new Error(`Everything arrived on ${computer.name}, but it stopped answering before it opened the session. Move it again to finish. Until then it is in the archive here. (${said3(error)})`);
+        if (tries === 3) throw new Error(`Everything arrived on ${computer.name}, but it stopped answering before it opened the session. Move it again to finish. Until then it is in the archive here. (${said(error)})`);
         await new Promise((done) => setTimeout(done, 1e3 * tries));
       }
     }
   }
   /** Brings an earlier move of this session that broke off to an end. Answers when that completes the move asked for. */
   async settle(sessionID, computer) {
-    const last = (await this.deps.store.get(SENT) ?? {})[sessionID];
-    if (last === void 0 || last.stage === "done") return null;
-    const before = await this.deps.computers.named(last.computer).catch(() => null);
+    const last2 = (await this.deps.store.get(SENT) ?? {})[sessionID];
+    if (last2 === void 0 || last2.stage === "done") return null;
+    const before = await this.deps.computers.named(last2.computer).catch(() => null);
     if (before !== null) {
       const session = await this.find(sessionID);
-      if (last.stage === "finishing" && session?.time?.archived !== void 0 && before.name === computer.name && await this.markNow(sessionID).catch(() => null) === last.mark) {
-        const moved = await this.open(sessionID, before, last);
+      if (last2.stage === "finishing" && session?.time?.archived !== void 0 && before.name === computer.name && await this.markNow(sessionID).catch(() => null) === last2.mark) {
+        const moved = await this.open(sessionID, before, last2);
         if (moved !== null) return moved;
       }
-      const left2 = await far(before, "move.discard", { id: last.id }, 6e4).catch((error) => {
-        if (last.stage === "finishing") throw error;
+      const left2 = await far(before, "move.discard", { id: last2.id }, 6e4).catch((error) => {
+        if (last2.stage === "finishing" || before.name === computer.name) throw error;
         return { open: false };
       });
       if (left2.open) {
-        await this.sent(sessionID, { ...last, stage: "done" });
+        await this.sent(sessionID, { ...last2, stage: "done" });
         throw new Error(`That session was already moved to ${before.name}`);
       }
-      if (last.stage === "finishing" && session?.time?.archived !== void 0) await this.archive(sessionID, false);
+      if (last2.stage === "finishing" && session?.time?.archived !== void 0) await this.archive(sessionID, false);
     }
     await this.sent(sessionID, null);
     return null;
@@ -4321,11 +4470,11 @@ var Moves = class {
   /** The session and its subagents', once nothing is at work in them. */
   async ready(sessionID, archived = false) {
     const session = await this.find(sessionID);
-    const last = (await this.deps.store.get(SENT) ?? {})[sessionID];
-    if (session === null) throw new Error(last?.stage === "done" ? `That session was already moved to ${last.computer}` : "There is no such session on this computer");
+    const last2 = (await this.deps.store.get(SENT) ?? {})[sessionID];
+    if (session === null) throw new Error(last2?.stage === "done" ? `That session was already moved to ${last2.computer}` : "There is no such session on this computer");
     if (session.parentID) throw new Error("That is a subagent's session. Move the session that started it; its subagents go along");
     if (session.time?.archived !== void 0 && !archived) {
-      throw new Error(last?.stage === "done" ? `That session was already moved to ${last.computer}` : "That session is archived. Restore it first");
+      throw new Error(last2?.stage === "done" ? `That session was already moved to ${last2.computer}` : "That session is archived. Restore it first");
     }
     if (session.revert) throw new Error("That session has an undo that isn't finished. Redo it or send a message first");
     const sessions2 = await this.family(sessionID);
@@ -4333,7 +4482,7 @@ var Moves = class {
     await this.quiet(sessions2);
     for (const each of sessions2) {
       const waiting2 = (await this.deps.own("GET", `/api/session/${each.info.id}/inbox`)).data;
-      if (waiting2.some((item2) => item2.type !== "synthetic")) throw new Error("That session has a message waiting. Move it once that is answered");
+      if (waiting2.some((item) => item.type !== "synthetic")) throw new Error("That session has a message waiting. Move it once that is answered");
       each.news = waiting2.map(({ payload: { text: text2, description, metadata } }) => ({ text: text2, description, metadata }));
     }
     return sessions2;
@@ -4375,7 +4524,7 @@ var Moves = class {
   async find(sessionID) {
     if (!/^ses_\w+$/.test(sessionID)) throw new Error("That isn't a session id");
     return this.deps.own("GET", `/api/session/${sessionID}`).then((found2) => found2.data, (error) => {
-      if (/answered 404/.test(said3(error))) return null;
+      if (/answered 404/.test(said(error))) return null;
       throw error;
     });
   }
@@ -4424,7 +4573,7 @@ var Moves = class {
   }
   /** Takes in a session from another computer, archived until `finish`. Whatever goes wrong, this computer is as it was. */
   receive(parcel) {
-    return alone(async () => {
+    return alone4(async () => {
       const { id, sessions: sessions2, directory, prefix, work } = parcel;
       if (!/^[\w-]{36}$/.test(id) || !Array.isArray(sessions2) || sessions2.length === 0 || !sessions2.every((each) => /^ses_\w+$/.test(each?.info?.id) && Array.isArray(each.messages))) throw new Error("That isn't a moved session");
       if (prefix !== "" && !isSafe(prefix.replace(/\/$/, ""))) throw new Error(`Refused the folder ${prefix}`);
@@ -4439,24 +4588,25 @@ var Moves = class {
         let folder = directory;
         if (work !== null) {
           folder = await this.unpack(id, work, directory, entry, keep, notes);
-          const inside = join8(folder, prefix);
+          const inside = join9(folder, prefix);
           if (await isFolder(inside)) folder = inside;
         }
         entry.directory = folder;
-        const incoming = await this.admit(sessions2, folder, entry, keep, notes);
+        const incoming = await this.admit(sessions2, folder, id, entry, keep, notes);
         entry.news = incoming.flatMap(({ info, news }) => (Array.isArray(news) ? news : []).flatMap(({ text: text2, description, metadata }) => typeof text2 === "string" ? [{ sessionID: info.id, text: text2, description, metadata }] : []));
         await keep();
-        const { auto, lock: lock5 } = parcel.choice ?? {};
-        await this.deps.choose?.(entry.sessionID, { auto: typeof auto === "boolean" ? auto : null, lock: lock5 === true }).catch((error) => {
-          throw new Error(`\u201COnly write in this project\u201D is on, and ${said3(error)}. Turn it off to move the session`);
+        const { auto, lock } = parcel.choice ?? {};
+        await this.deps.choose?.(entry.sessionID, { auto: typeof auto === "boolean" ? auto : null, lock: lock === true }).catch((error) => {
+          throw new Error(`\u201COnly write in this project\u201D is on, and ${said(error)}. Turn it off to move the session`);
         });
         notes.push(...await this.missing(sessions2[0].info, folder));
-        return { directory: folder, sessionID: entry.sessionID, note: notes.join(" "), locked: lock5 === true && this.deps.choose !== void 0 };
+        return { directory: folder, sessionID: entry.sessionID, note: notes.join(" "), locked: lock === true && this.deps.choose !== void 0 };
       } catch (error) {
-        await this.undo(id, entry, true).catch(() => {
-        });
-        await this.keep(id, null);
-        throw error;
+        const rest = await this.undo(id, entry, true).then(async (gone) => {
+          await this.keep(id, null);
+          return gone ? "" : ". The copy there changed meanwhile, so it was kept";
+        }).catch((problem2) => `. Taking back what had arrived failed too: ${said(problem2)}`);
+        throw rest === "" ? error : new Error(`${said(error)}${rest}`);
       }
     });
   }
@@ -4467,8 +4617,8 @@ var Moves = class {
     const root = await rootOf(directory);
     if (root === null) throw new Error(`${directory} isn't a git project`);
     await temporary(async (temp) => {
-      const file = join8(temp, "work.bundle");
-      await writeFile2(file, Buffer.from(work.bundle, "base64"));
+      const file = join9(temp, "work.bundle");
+      await writeFile3(file, Buffer.from(work.bundle, "base64"));
       await git(root, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", file, `+${refOf(id)}:${refOf(id)}`], { timeout: SLOW });
     });
     entry.work = { root, folder: root, worktree: false, branch: null, head, snapshot, after: null };
@@ -4476,12 +4626,12 @@ var Moves = class {
     if (await git(root, ["rev-parse", refOf(id)]) !== snapshot || !(await git(root, ["rev-parse", `${snapshot}^@`])).startsWith(head)) throw new Error("The files didn't arrive whole");
     const index = `${snapshot}^2`;
     const changes = [...await changesOf(root, head, snapshot), ...await changesOf(root, head, index)];
-    const links = changes.filter((each) => each.mode === "120000").map((each) => `${each.path.toLowerCase()}/`);
-    for (const { path } of changes) if (!isSafe(path) || links.some((link) => path.toLowerCase().startsWith(link))) throw new Error(`Refused the path ${path}`);
-    const wanted2 = { files: await treeOf(root, snapshot), index: await treeOf(root, index) };
+    const refused = core("move.refused", changes.map(({ path, mode }) => ({ path, mode })));
+    if (refused !== null) throw new Error(`Refused the path ${refused}`);
+    const wanted = { files: await treeOf(root, snapshot), index: await treeOf(root, index) };
     const clean = await treeOf(root, head);
     const here = await git(root, ["rev-parse", "HEAD"]) === head && await branchOf(root) === branch && await unfinished(root) === null ? await treesOf(root).catch(() => null) : null;
-    if (here !== null && same(here, wanted2)) {
+    if (here !== null && same(here, wanted)) {
       for (const [other, each] of Object.entries(await this.received())) if (other !== id && each.work?.folder === root) await this.keep(other, { ...each, work: { ...each.work, shared: true } });
       return root;
     }
@@ -4490,8 +4640,8 @@ var Moves = class {
       await apply(root, head, snapshot);
     } else {
       const name = branch ?? "moved";
-      const folder = join8(this.deps.worktrees ?? join8(process.env.XDG_DATA_HOME || join8(homedir9(), ".local", "share"), "opencode", "worktree"), basename5(root), `${name.replace(/[^\w.-]+/g, "-").slice(0, 40)}-${id.slice(0, 6)}`);
-      await mkdir2(dirname6(folder), { recursive: true });
+      const folder = join9(this.deps.worktrees ?? join9(process.env.XDG_DATA_HOME || join9(homedir9(), ".local", "share"), "opencode", "worktree"), basename5(root), `${name.replace(/[^\w.-]+/g, "-").slice(0, 40)}-${id.slice(0, 6)}`);
+      await mkdir3(dirname7(folder), { recursive: true });
       entry.work = { ...entry.work, folder, worktree: true };
       await keep();
       const at = branch === null ? null : (await tried(root, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])).stdout.trim();
@@ -4499,11 +4649,11 @@ var Moves = class {
       if (branch === null) await git(root, ["worktree", "add", "--quiet", "--detach", folder, head], { timeout: SLOW });
       else if (at === head && !taken) await git(root, ["worktree", "add", "--quiet", folder, branch], { timeout: SLOW });
       else {
-        const own = at === "" ? branch : `${branch}-${id.slice(0, 6)}`;
-        entry.work.branch = own;
+        const own2 = at === "" ? branch : `${branch}-${id.slice(0, 6)}`;
+        entry.work.branch = own2;
         await keep();
-        await git(root, ["worktree", "add", "--quiet", "--no-track", "-b", own, folder, head], { timeout: SLOW });
-        if (own !== branch) notes.push(`It is on the new branch ${own}, since ${branch} there is ${taken ? "in use" : "at another commit"}.`);
+        await git(root, ["worktree", "add", "--quiet", "--no-track", "-b", own2, folder, head], { timeout: SLOW });
+        if (own2 !== branch) notes.push(`It is on the new branch ${own2}, since ${branch} there is ${taken ? "in use" : "at another commit"}.`);
       }
       await apply(folder, head, snapshot);
       notes.push("It got a worktree of its own, since the project's folder there has other work in it or is on another branch or commit. Ignored files such as .env and installed packages aren't in it.");
@@ -4513,25 +4663,27 @@ var Moves = class {
     return entry.work.folder;
   }
   /** Imports the sessions. One that was moved away from here earlier and comes back replaces the copy it left. */
-  async admit(sessions2, directory, entry, keep, notes) {
+  async admit(sessions2, directory, id, entry, keep, notes) {
     const rootID = sessions2[0].info.id;
     const ids = new Set(sessions2.map((each) => each.info.id));
-    const there = (await Promise.all([...ids].map(async (id) => await this.find(id) === null ? [] : [id]))).flat();
+    const there = (await Promise.all([...ids].map(async (id2) => await this.find(id2) === null ? [] : [id2]))).flat();
     let incoming = sessions2;
     if (there.length > 0) {
       const old = await this.find(rootID);
       if (old !== null && old.time?.archived === void 0) throw new Error("That session is already open there. Archive it first");
       if (old !== null && await this.isLeftover(rootID, sessions2, there)) await this.deps.own("DELETE", `/api/session/${rootID}`);
       else {
-        incoming = renamed(sessions2);
+        incoming = renamed(sessions2, id);
         notes.push("It is a new session there, since the archive has an older copy that isn't the same.");
       }
     }
     entry.sessionID = incoming[0].info.id;
+    entry.marks = Object.fromEntries(incoming.map((each) => [each.info.id, digestOf(each)]));
+    entry.archived = Date.now();
     await keep();
     for (const [index, { info, messages }] of incoming.entries()) {
       const { revert: _, ...rest } = { ...info, location: { directory } };
-      await this.deps.own("POST", "/api/experimental/session/import", { info: index === 0 ? { ...rest, time: { ...rest.time, archived: Date.now() } } : rest, messages, location: { directory } });
+      await this.deps.own("POST", "/api/experimental/session/import", { info: index === 0 ? { ...rest, time: { ...rest.time, archived: entry.archived } } : rest, messages, location: { directory } });
     }
     if (entry.work?.worktree) await this.deps.own("POST", "/api/worktree/refresh", { projectID: (await this.find(entry.sessionID)).projectID }).catch(() => {
     });
@@ -4569,15 +4721,20 @@ var Moves = class {
   }
   /** The original is archived: opens the copy here. Asking twice is fine. */
   finish({ id }) {
-    return alone(async () => {
+    return alone4(async () => {
       const entry = (await this.received())[id];
       if (entry?.sessionID === void 0) return { open: false };
-      if (entry.open) return { open: true };
       if (await this.find(entry.sessionID) === null) return { open: false };
+      if (entry.open) return { open: true };
       await this.archive(entry.sessionID, false);
       while (entry.news?.length) {
-        const { sessionID, ...news } = entry.news[0];
-        await this.deps.own("POST", `/api/session/${sessionID}/synthetic`, { ...news, resume: false });
+        const { sessionID, before, ...news } = entry.news[0];
+        const waiting2 = (await this.deps.own("GET", `/api/session/${sessionID}/inbox`)).data.filter((each) => each.type === "synthetic" && same({ text: each.payload?.text, description: each.payload?.description, metadata: each.payload?.metadata }, news)).length;
+        if (before === void 0 || waiting2 <= before) {
+          entry.news[0].before = waiting2;
+          await this.keep(id, entry);
+          await this.deps.own("POST", `/api/session/${sessionID}/synthetic`, { ...news, resume: false });
+        }
         entry.news = entry.news.slice(1);
         await this.keep(id, entry);
       }
@@ -4591,7 +4748,7 @@ var Moves = class {
   }
   /** The move fell through: takes the copy here away again, unless it was opened. */
   discard({ id }) {
-    return alone(async () => {
+    return alone4(async () => {
       const entry = (await this.received())[id];
       if (entry?.open) return { open: true };
       const session = entry?.sessionID === void 0 ? null : await this.find(entry.sessionID);
@@ -4599,23 +4756,36 @@ var Moves = class {
         await this.keep(id, { sessionID: session.id, open: true });
         return { open: true };
       }
-      if (entry !== void 0) await this.undo(id, entry, false);
+      const kept = entry !== void 0 && !await this.undo(id, entry, false);
       await this.keep(id, {});
-      return { open: false };
+      return { open: false, ...kept ? { kept } : {} };
     });
   }
-  /** Files that changed since they were put there are left alone. `fresh`: still inside `receive`, so half of them may be there. */
+  /** Whether the session that `receive` put here is still just that. */
+  async untouched({ sessionID, marks, archived }) {
+    for (const id of await this.ids(sessionID)) for (const path of [`/api/session/${id}/inbox`, `/api/experimental/session/${id}/side`]) if ((await this.deps.own("GET", path)).data.length > 0) return false;
+    return (await this.family(sessionID)).every((each) => marks?.[each.info.id] === digestOf(each) && (each.info.id !== sessionID || each.info.time?.archived === archived));
+  }
+  /**
+   * Files that changed since they were put there are left alone. `fresh`: still inside `receive`, so half of them may be
+   * there. False when the session stays, with its files, as it isn't just what was put there.
+   */
   async undo(id, entry, fresh) {
-    if (entry.sessionID !== void 0 && await this.find(entry.sessionID) !== null) await this.deps.own("DELETE", `/api/session/${entry.sessionID}`);
     const work = entry.work;
-    if (work === void 0) return;
-    const ours2 = work.shared !== true && (work.after === null ? fresh : same(await treesOf(work.folder).catch(() => null), work.after));
+    const found2 = entry.sessionID === void 0 ? null : await this.find(entry.sessionID);
+    if (found2 !== null) {
+      const ours3 = entry.archived !== void 0 && found2.time?.archived === entry.archived;
+      if (ours3 && await this.untouched(entry)) await this.deps.own("DELETE", `/api/session/${entry.sessionID}`);
+      else if (!fresh || ours3 || work?.worktree && !relative6(work.folder, found2.location.directory).startsWith("..")) return false;
+    }
+    if (work === void 0) return true;
+    const ours2 = work.shared !== true && (work.after === null ? fresh : same(await treesOf(work.folder).catch(() => null), work.after)) && !(work.worktree && await isFolder(work.folder) && await git(work.folder, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"]).catch(() => "unknown") !== "");
     if (ours2 && work.worktree) {
       for (let tries = 0; tries < 10 && await isFolder(work.folder); tries++) {
         if (tries > 0) await new Promise((done) => setTimeout(done, 300));
         await git(work.root, ["worktree", "remove", "--force", work.folder]).catch(() => {
         });
-        await rm(work.folder, { recursive: true, force: true }).catch(() => {
+        await rm2(work.folder, { recursive: true, force: true }).catch(() => {
         });
       }
       await git(work.root, ["worktree", "prune"]);
@@ -4623,6 +4793,7 @@ var Moves = class {
     } else if (ours2 && work.applied) await takeBack(work.folder, work.head, work.snapshot);
     await git(work.root, ["update-ref", "-d", refOf(id)]).catch(() => {
     });
+    return true;
   }
   async received() {
     return await this.deps.store.get(RECEIVED) ?? {};
@@ -4634,13 +4805,10 @@ var Moves = class {
     await this.note(SENT, sessionID, sent);
   }
   note(key, id, value) {
-    const next = moving.notes.catch(() => {
-    }).then(async () => {
+    return noted(async () => {
       const { [id]: _, ...rest } = await this.deps.store.get(key) ?? {};
       await this.deps.store.set(key, Object.fromEntries([...Object.entries(rest).slice(-500), ...value === null ? [] : [[id, value]]]));
     });
-    moving.notes = next;
-    return next;
   }
 };
 var moveMethods = (moves) => ({
@@ -4673,7 +4841,7 @@ function moveTools(ctx, moves) {
           await moves.ended(session);
           await moves.send(session, to.computer, input.directory, input.prompt);
         } catch (error) {
-          await ctx.session.synthetic({ sessionID: session, text: `[This session could not be moved to ${to.computer}: ${said3(error)}. Tell the user.]`, description: `Not moved to ${to.computer}` }).catch(() => {
+          await ctx.session.synthetic({ sessionID: session, text: `[This session could not be moved to ${to.computer}: ${said(error)}. Tell the user.]`, description: `Not moved to ${to.computer}` }).catch(() => {
           });
         } finally {
           leaving.delete(session);
@@ -4696,10 +4864,10 @@ function ownServer() {
 async function findServer() {
   const maybe = [];
   const reach = (url) => url.replace("//0.0.0.0", "//127.0.0.1").replace("//[::]", "//[::1]");
-  const folder = join8(process.env.XDG_STATE_HOME || join8(homedir9(), ".local", "state"), "opencode");
+  const folder = join9(process.env.XDG_STATE_HOME || join9(homedir9(), ".local", "state"), "opencode");
   for (const file of await readdir(folder).catch(() => [])) {
     if (!/^service.*\.json$/.test(file)) continue;
-    const { pid, url, password: password2 } = await readFile4(join8(folder, file), "utf8").then(JSON.parse).catch(() => ({}));
+    const { pid, url, password: password2 } = await readFile4(join9(folder, file), "utf8").then(JSON.parse).catch(() => ({}));
     if (pid === process.pid) maybe.push({ name: "OpenCode", url: reach(url), token: password2 });
   }
   const option = (name) => {
@@ -4712,28 +4880,22 @@ async function findServer() {
   for (const each of maybe) if ((await ask(each, "GET", "/api/info", void 0, 5e3).catch(() => null))?.pid === process.pid) return each;
   throw new Error("OPopencode can't reach OpenCode's server on this computer. Run it as `opencode service` or with a port and a password");
 }
-var moving = globalThis.__opopencode_moving ??= { sessions: /* @__PURE__ */ new Set(), notes: Promise.resolve(), receiving: Promise.resolve() };
+var moving = (globalThis.__opopencode_moving ??= { sessions: /* @__PURE__ */ new Set() }).sessions;
 var leaving = globalThis.__opopencode_leaving ??= /* @__PURE__ */ new Set();
-function alone(work) {
-  const next = moving.receiving.catch(() => {
-  }).then(work);
-  moving.receiving = next;
-  return next;
-}
+var alone4 = queue("moving", "receiving");
+var noted = queue("moving", "notes");
 var Busy = class extends Error {
 };
-var said3 = (error) => error instanceof Error ? error.message : String(error);
 var far = (computer, method, input, timeout) => plugin(computer, method, input, timeout).catch((error) => {
-  throw said3(error).includes("rpc.method_not_found") ? new Error(`OPopencode on ${computer.name} is too old to take sessions. Update it there`) : error;
+  throw said(error).includes("rpc.method_not_found") ? new Error(`OPopencode on ${computer.name} is too old to take sessions. Update it there`) : error;
 });
-var plain = (value) => Array.isArray(value) ? value.map(plain) : value !== null && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().flatMap((key) => value[key] === void 0 ? [] : [[key, plain(value[key])]])) : value;
-var same = (one, other) => JSON.stringify(plain(one)) === JSON.stringify(plain(other));
-var markOf2 = (sessions2, choice2) => createHash4("sha256").update(JSON.stringify(plain([sessions2.map((each) => [each.info.id, each.messages, each.news]), choice2 && { auto: choice2.auto, lock: choice2.lock }]))).digest("hex");
-function renamed(sessions2) {
-  const ids = new Map(sessions2.flatMap(({ info, messages }) => [info.id, ...messages.map((each) => each.id)]).map((id) => {
-    const [kind, rest] = [id.slice(0, 4), id.slice(4)];
-    return [id, `${kind}${rest.slice(0, 12)}${createHash4("sha256").update(id).update(randomBytes2(16)).digest("hex")}`.slice(0, 30)];
-  }));
+var plain2 = (value) => Array.isArray(value) ? value.map(plain2) : value !== null && typeof value === "object" ? Object.fromEntries(Object.keys(value).sort().flatMap((key) => value[key] === void 0 ? [] : [[key, plain2(value[key])]])) : value;
+var same = (one, other) => JSON.stringify(plain2(one)) === JSON.stringify(plain2(other));
+var digestOf = ({ info, messages }) => createHash4("sha256").update(JSON.stringify(plain2([info.title, info.agent, info.model, messages]))).digest("hex");
+var markOf2 = (sessions2, choice2) => createHash4("sha256").update(JSON.stringify(plain2([sessions2.map(({ info, messages, news }) => [info.id, info.title, info.agent, info.model, messages, news]), choice2 && { auto: choice2.auto, lock: choice2.lock }]))).digest("hex");
+var renewed = (move, id) => `${id.slice(0, 16)}${createHash4("sha256").update(`${move} ${id}`).digest("hex")}`.slice(0, 30);
+function renamed(sessions2, move) {
+  const ids = new Map(sessions2.flatMap(({ info, messages }) => [info.id, ...messages.map((each) => each.id)]).map((id) => [id, renewed(move, id)]));
   return JSON.parse(JSON.stringify(sessions2).replace(/\b(ses|msg)_\w+/g, (id) => ids.get(id) ?? id));
 }
 function remoteName(url) {
@@ -4748,12 +4910,12 @@ function choose(places2, source, computer) {
   const exact = source.remote === null ? [] : places2.filter((each) => each.remote === source.remote);
   const found2 = exact.length === 0 ? named(places2).filter((each) => source.remote === null || each.remote === null) : exact.length === 1 ? exact : named(exact).length === 1 ? named(exact) : exact;
   if (found2.length === 1) return found2[0];
-  const list3 = (found2.length > 0 ? found2 : places2).map((each) => each.directory).join(", ");
-  throw new Error(found2.length > 1 ? `${computer} has ${source.name} in several folders. Say which: ${list3}` : `${computer} doesn't have the project ${source.name}. Get it there and open it in OpenCode once, or name a folder. It knows: ${list3 || "none yet"}`);
+  const list2 = (found2.length > 0 ? found2 : places2).map((each) => each.directory).join(", ");
+  throw new Error(found2.length > 1 ? `${computer} has ${source.name} in several folders. Say which: ${list2}` : `${computer} doesn't have the project ${source.name}. Get it there and open it in OpenCode once, or name a folder. It knows: ${list2 || "none yet"}`);
 }
 var isHash = (text2) => typeof text2 === "string" && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(text2);
 var refOf = (id) => `refs/opopencode/${id}`;
-var isFolder = (path) => stat2(path).then((found2) => found2.isDirectory(), () => false);
+var isFolder = (path) => stat3(path).then((found2) => found2.isDirectory(), () => false);
 var QUIET2 = ["-c", `core.hooksPath=${devNull}`, "-c", "core.fsmonitor=false", "-c", "core.safecrlf=false", "-c", "core.longpaths=true", "-c", "core.protectNTFS=true", "-c", "core.protectHFS=true", "-c", "gc.auto=0", "-c", "maintenance.auto=false"];
 var environment = () => {
   const { GIT_DIR: _, GIT_WORK_TREE: __, GIT_INDEX_FILE: ___, ...rest } = process.env;
@@ -4767,17 +4929,17 @@ async function git(cwd, args, options = {}) {
   return ran.stdout.trimEnd();
 }
 async function temporary(work) {
-  const folder = await mkdtemp(join8(tmpdir4(), "opopencode-move-"));
+  const folder = await mkdtemp(join9(tmpdir4(), "opopencode-move-"));
   try {
     return await work(folder);
   } finally {
-    await rm(folder, { recursive: true, force: true }).catch(() => {
+    await rm2(folder, { recursive: true, force: true }).catch(() => {
     });
   }
 }
 async function rootOf(directory) {
   return git(directory, ["rev-parse", "--show-toplevel"]).then(resolve7, (error) => {
-    if (/not a git repository|must be run in a work tree/.test(said3(error))) return null;
+    if (/not a git repository|must be run in a work tree/.test(said(error))) return null;
     throw error;
   });
 }
@@ -4791,7 +4953,7 @@ var treeOf = (root, commit) => git(root, ["rev-parse", `${commit}^{tree}`]);
 async function unfinished(root) {
   for (const [file, name] of [["MERGE_HEAD", "merge"], ["rebase-merge", "rebase"], ["rebase-apply", "rebase"], ["CHERRY_PICK_HEAD", "cherry-pick"], ["REVERT_HEAD", "revert"]]) {
     const path = resolve7(root, await git(root, ["rev-parse", "--git-path", file]));
-    if (await stat2(path).then(() => true, () => false)) return name;
+    if (await stat3(path).then(() => true, () => false)) return name;
   }
   return null;
 }
@@ -4799,23 +4961,23 @@ async function sourceOf(directory) {
   const root = await isFolder(directory) ? await rootOf(directory) : null;
   if (root === null) return { name: basename5(directory), remote: null, git: null };
   const common = resolve7(root, await git(root, ["rev-parse", "--git-common-dir"]));
-  const name = basename5(common) === ".git" ? basename5(dirname6(common)) : basename5(common).replace(/\.git$/, "");
-  const shared4 = { name, remote: await remoteOf(root) };
-  if ((await tried(root, ["rev-parse", "--verify", "--quiet", "HEAD"])).code !== 0) return { ...shared4, git: null };
+  const name = basename5(common) === ".git" ? basename5(dirname7(common)) : basename5(common).replace(/\.git$/, "");
+  const shared3 = { name, remote: await remoteOf(root) };
+  if ((await tried(root, ["rev-parse", "--verify", "--quiet", "HEAD"])).code !== 0) return { ...shared3, git: null };
   const commits = (await git(root, ["rev-list", "--max-count=2000", "HEAD"])).split("\n");
-  return { ...shared4, git: { root, prefix: await git(directory, ["rev-parse", "--show-prefix"]), head: commits[0], branch: await branchOf(root), commits } };
+  return { ...shared3, git: { root, prefix: await git(directory, ["rev-parse", "--show-prefix"]), head: commits[0], branch: await branchOf(root), commits } };
 }
 async function treesOf(root) {
   return temporary(async (temp) => {
-    const own = resolve7(root, await git(root, ["rev-parse", "--git-path", "index"]));
-    const env = { GIT_INDEX_FILE: join8(temp, "index") };
-    const time2 = await stat2(own).catch(() => null);
+    const own2 = resolve7(root, await git(root, ["rev-parse", "--git-path", "index"]));
+    const env = { GIT_INDEX_FILE: join9(temp, "index") };
+    const time2 = await stat3(own2).catch(() => null);
     if (time2 !== null) {
-      await copyFile(own, env.GIT_INDEX_FILE);
+      await copyFile2(own2, env.GIT_INDEX_FILE);
       await utimes(env.GIT_INDEX_FILE, new Date(time2.mtimeMs), new Date(time2.mtimeMs));
     }
     const index = await git(root, ["write-tree"], { env });
-    const sizes = await Promise.all([...new Set((await git(root, ["ls-files", "-z", "--others", "--modified", "--exclude-standard"])).split("\0"))].filter(Boolean).map(async (path) => ({ path, size: await lstat(join8(root, path)).then((found2) => found2.isFile() ? found2.size : 0, () => 0) })));
+    const sizes = await Promise.all([...new Set((await git(root, ["ls-files", "-z", "--others", "--modified", "--exclude-standard"])).split("\0"))].filter(Boolean).map(async (path) => ({ path, size: await lstat(join9(root, path)).then((found2) => found2.isFile() ? found2.size : 0, () => 0) })));
     const total = sizes.reduce((sum, each) => sum + each.size, 0);
     if (total > MOST2) throw new Error(`The changed files are ${Math.round(total / 1024 / 1024)} MB together, and ${MOST2 / 1024 / 1024} MB is the most that can move. The biggest is ${sizes.sort((a, b) => b.size - a.size)[0].path}`);
     await git(root, ["add", "--all"], { env, timeout: SLOW });
@@ -4848,23 +5010,23 @@ async function pack(source, known, id) {
     if (large.length > 0) throw new Error(`These changed files are in Git LFS, which can't move. Commit and push them first: ${large.join(", ")}`);
   }
   return temporary(async (temp) => {
-    const file = join8(temp, "work.bundle");
+    const file = join9(temp, "work.bundle");
     await git(root, ["update-ref", refOf(id), snapshot]);
     try {
       await git(root, ["bundle", "create", "--quiet", file, refOf(id), `^${known}`], { timeout: SLOW });
     } finally {
       await git(root, ["update-ref", "-d", refOf(id)]);
     }
-    const { size } = await stat2(file);
+    const { size } = await stat3(file);
     if (size > MOST2) throw new Error(`The changes and unpushed commits are ${Math.round(size / 1024 / 1024)} MB, and ${MOST2 / 1024 / 1024} MB is the most that can move. Push the commits first`);
     return { work: { head, branch, snapshot, bundle: (await readFile4(file)).toString("base64") }, notes };
   });
 }
-var isSafe = (path) => path !== "" && !/[\0\\]/.test(path) && !/^[a-z]:/i.test(path) && path.split("/").every((part) => part !== "" && !/^(\.+|\.git|git~\d+)[. ]*(:.*)?$/i.test(part));
+var isSafe = (path) => core("move.inside", path);
 async function isFree(root, paths) {
   const seen = /* @__PURE__ */ new Map();
   const look2 = (path) => {
-    const known = seen.get(path) ?? lstat(join8(root, path)).then((found2) => found2.isDirectory() ? "folder" : "other", () => "none");
+    const known = seen.get(path) ?? lstat(join9(root, path)).then((found2) => found2.isDirectory() ? "folder" : "other", () => "none");
     seen.set(path, known);
     return known;
   };
@@ -4884,9 +5046,9 @@ async function apply(folder, head, snapshot) {
 async function takeBack(folder, head, snapshot) {
   const changes = await changesOf(folder, head, snapshot);
   for (const { path, mode } of changes.filter((each) => each.status === "A")) {
-    await (mode === "160000" ? rmdir(join8(folder, path)).catch(() => {
-    }) : rm(join8(folder, path), { force: true }));
-    for (let parent = dirname6(path); parent !== "."; parent = dirname6(parent)) if (!await rmdir(join8(folder, parent)).then(() => true, () => false)) break;
+    await (mode === "160000" ? rmdir(join9(folder, path)).catch(() => {
+    }) : rm2(join9(folder, path), { force: true }));
+    for (let parent = dirname7(path); parent !== "."; parent = dirname7(parent)) if (!await rmdir(join9(folder, parent)).then(() => true, () => false)) break;
   }
   await git(folder, ["read-tree", "-m", head]);
   await git(folder, ["checkout-index", "--force", "-z", "--stdin"], { input: changes.filter((each) => each.status !== "A").map((each) => `${each.path}\0`).join("") });
@@ -4896,14 +5058,12 @@ async function takeBack(folder, head, snapshot) {
 // src/permissions.ts
 import { rmSync as rmSync4 } from "node:fs";
 import { homedir as homedir10 } from "node:os";
-import { join as join9, resolve as resolve8 } from "node:path";
-var shared2 = globalThis.__opopencode_permissions3 ??= { changes: Promise.resolve(), roots: /* @__PURE__ */ new Map(), calls: /* @__PURE__ */ new Map(), listeners: /* @__PURE__ */ new Set() };
+import { join as join10, resolve as resolve8 } from "node:path";
+var shared2 = globalThis.__opopencode_permissions3 ??= { roots: /* @__PURE__ */ new Map(), calls: /* @__PURE__ */ new Map(), listeners: /* @__PURE__ */ new Set() };
 var KEY3 = "permissions";
+var alone5 = queue("permissions3", "changes");
 var OFF = { auto: null, lock: false };
-var ASKED = /* @__PURE__ */ new Set(["question", "artifact_publish", "handoff"]);
-var KNOWN = /* @__PURE__ */ new Set(["read", "glob", "grep", "list", "edit", "shell", "external_directory", "webfetch", "websearch", "subagent", "skill", "todowrite", "question", "execute", "lsp"]);
-var ESCAPES = /* @__PURE__ */ new Set(["opencode_session_create", "opencode_session_prompt", "opencode_session_move", "opopencode_computer"]);
-var WRITERS = /* @__PURE__ */ new Set(["edit", "write", "patch", "apply_patch"]);
+var PLACES = /* @__PURE__ */ new Set(["edit", "external_directory", "opencode_session_move"]);
 var onChange = (listener) => {
   shared2.listeners.add(listener);
   return () => void shared2.listeners.delete(listener);
@@ -4912,21 +5072,18 @@ function permissions(ctx) {
   const cwd = ctx.location.directory;
   const stored = async () => {
     const found2 = await ctx.storage.get(KEY3);
-    const last = Object.values(found2?.folders ?? {}).sort((a, b) => b.time - a.time)[0];
-    const all2 = { sessions: { ...found2?.sessions }, next: { ...found2?.next ?? { ...last ? { auto: last.auto, lock: last.lock } : OFF, time: Date.now() } } };
-    if (found2?.next === void 0 && last) await ctx.storage.set(KEY3, all2);
+    const last2 = Object.values(found2?.folders ?? {}).sort((a, b) => b.time - a.time)[0];
+    const all2 = { sessions: { ...found2?.sessions }, next: { ...found2?.next ?? { ...last2 ? { auto: last2.auto, lock: last2.lock } : OFF, time: Date.now() } } };
+    if (found2?.next === void 0 && last2) await ctx.storage.set(KEY3, all2);
     return all2;
   };
   const change = (work) => {
-    const next = shared2.changes.catch(() => {
-    }).then(async () => {
+    return alone5(async () => {
       const all2 = await stored();
       const result = work(all2);
       await ctx.storage.set(KEY3, all2);
       return result;
     });
-    shared2.changes = next;
-    return next;
   };
   const session = async (id) => {
     const found2 = await ctx.session.get({ sessionID: id });
@@ -4941,10 +5098,10 @@ function permissions(ctx) {
     shared2.roots.set(sessionID, root);
     let held2 = all2.sessions[root];
     if (held2 === void 0 && info) {
-      const { auto, lock: lock5, time: time2 } = all2.next;
-      if ((auto !== null || lock5) && Number(new Date(info.time?.created)) >= time2) {
+      const { auto, lock, time: time2 } = all2.next;
+      if ((auto !== null || lock) && Number(new Date(info.time?.created)) >= time2) {
         const dir = real(info.location?.directory ?? cwd);
-        held2 = await change((now) => now.sessions[root] ??= { auto, lock: lock5, dir });
+        held2 = await change((now) => now.sessions[root] ??= { auto, lock, dir });
       }
     }
     return { ...held2 ?? { ...OFF, dir: "" }, root, at };
@@ -4960,45 +5117,32 @@ function permissions(ctx) {
       const held2 = await of(sessionID);
       return write(id, held2.lock ? held2.dir : null, agent);
     } catch (error) {
-      rmSync4(join9(sessions, id.replace(/[^\w-]/g, "_")), { force: true });
+      rmSync4(join10(sessions, id.replace(/[^\w-]/g, "_")), { force: true });
       throw error;
     }
   }
-  function refusal(event, dir, at) {
-    const no = (why) => `${why}. "Only write in this project" is on for this chat.`;
-    if (event.metadata?.cd) return no("That folder is outside this project");
-    if (event.metadata?.automation) return no("Scheduled commands run outside the project lock");
-    if (event.action === "opencode_api") return no("OpenCode's own API runs commands outside the project lock");
-    if (event.action === "external_directory" && WRITERS.has(shared2.calls.get(event.source?.id) ?? "")) return no("That file is outside this project");
-    if (event.action !== "edit") return null;
-    let rules2;
-    try {
-      rules2 = rulesFor(dir, event.sessionID);
-    } catch (error) {
-      return no(`The project lock could not be readied (${error instanceof Error ? error.message : String(error)})`);
-    }
-    for (const resource of event.resources) {
-      if (/^[\w.-]{2,}:/.test(resource)) return no("That file is on another machine");
-      const why = outsideRules(rules2, resolve8(at, resource), [join9(homedir10(), ".opencode", "plan")]);
-      if (why !== null) return no(why);
-      if (real(resolve8(at, resource)) === rules2.project && !plainWorktrees(dir)) return no("The project's .git leads out of it, so a worktree would be made in another repository");
-    }
-    if (event.effect !== "deny" && event.agent !== "plan") for (const resource of event.resources) letGo(rules2, resolve8(at, resource));
-    return null;
-  }
-  async function inWorktree(event, held2) {
-    const moves = event.action === "opencode_session_move";
-    if (!moves && event.action !== "external_directory" || event.metadata?.cd || event.metadata?.automation || event.resources.length === 0) return false;
+  async function look2(event, held2) {
+    const edit = event.action === "edit";
+    const moved = event.action === "opencode_session_move" ? event.metadata?.input?.sessionID : void 0;
     try {
       const rules2 = rulesFor(held2.dir, event.sessionID);
-      const paths = event.resources.map((each) => each.replace(/[\\/]\*+$/, ""));
-      if (paths.some((each) => each === "" || /[*?]|^[a-z]:(?![\\/])|^[\w.-]{2,}:/i.test(each))) return false;
-      const full = paths.map((each) => real(resolve8(held2.at, each)));
-      if (!moves) return full.every((at) => [rules2.project, ...rules2.worktrees].some((root) => within(at, root)));
-      const moved = event.metadata?.input?.sessionID;
-      return full.every((each) => movable(rules2, each)) && typeof moved === "string" && (await of(moved)).root === held2.root;
-    } catch {
-      return false;
+      const places2 = event.resources.map((resource) => {
+        const path = edit ? resource : resource.replace(/[\\/]\*+$/, "");
+        const full = resolve8(held2.at, path);
+        const real3 = real(full);
+        const away = process.platform !== "win32" && /^[\w.-]:/.test(path);
+        return {
+          path,
+          project: real3 === rules2.project,
+          inside: !away && [rules2.project, ...rules2.worktrees].some((root) => within(real3, root)),
+          worktree: movable(rules2, real3),
+          // The Plan agent's own folder for its plans. A relative path is the session's folder now, which may have moved since.
+          refused: !edit ? null : away ? "That file is on another machine" : outsideRules(rules2, full, event.agent === "plan" ? [join10(homedir10(), ".opencode", "plan")] : [])
+        };
+      });
+      return { places: places2, plain: plainWorktrees(held2.dir), same: typeof moved === "string" && (await of(moved)).root === held2.root };
+    } catch (error) {
+      return { problem: said(error), places: [], plain: false, same: false };
     }
   }
   const asked2 = /* @__PURE__ */ new Map();
@@ -5009,10 +5153,10 @@ function permissions(ctx) {
     }
     if (event.source?.type !== "tool") return;
     const key = JSON.stringify([event.source.id, event.action, event.resources]);
-    let answer = asked2.get(key);
-    if (answer === void 0) {
+    let answer2 = asked2.get(key);
+    if (answer2 === void 0) {
       const exact = event.action === "external_directory" || !event.resources.some((each) => /[*?]/.test(each));
-      answer = ctx.permission.assert({
+      answer2 = ctx.permission.assert({
         sessionID: event.sessionID,
         ...event.agent ? { agent: event.agent } : {},
         action: event.action,
@@ -5021,11 +5165,11 @@ function permissions(ctx) {
         source: event.source,
         metadata: { required: true, opopencode: true }
       });
-      asked2.set(key, answer);
+      asked2.set(key, answer2);
       if (asked2.size > 200) asked2.delete(asked2.keys().next().value);
     }
     try {
-      await answer;
+      await answer2;
     } catch (error) {
       const words = error?.error?.feedback ?? error?.feedback;
       if (typeof words !== "string" || words === "") throw error;
@@ -5035,35 +5179,21 @@ function permissions(ctx) {
     }
     event.effect = "allow";
   }
-  async function evaluate(event, risk) {
-    if (event.metadata?.askFirst && event.effect === "allow") event.effect = "ask";
+  async function evaluate(event) {
+    const { action, resources, effect, agent, metadata } = event;
     const held2 = await of(event.sessionID);
-    let escapes = false;
-    let must2 = held2.auto === false;
-    if (held2.lock && await inWorktree(event, held2)) {
-      if (event.effect === "ask" && !must2 && event.agent !== "plan" && !event.metadata?.askFirst) event.effect = "allow";
-    } else if (held2.lock) {
-      const why = refusal(event, held2.dir, held2.at);
-      if (why !== null) {
-        event.effect = "deny";
-        event.message = why;
-        return;
-      }
-      escapes = ESCAPES.has(event.action);
-      if (!KNOWN.has(event.action) && event.effect !== "deny") {
-        event.effect = "ask";
-        event.message = "Runs outside this project's write lock.";
-        must2 ||= escapes;
-      }
+    const verdict = core("permissions.decide", {
+      request: { effect, action, resources, caller: shared2.calls.get(event.source?.id) ?? "", plan: agent === "plan", askFirst: Boolean(metadata?.askFirst), cd: Boolean(metadata?.cd), automation: Boolean(metadata?.automation) },
+      hold: { auto: held2.auto, lock: held2.lock },
+      ...held2.lock && PLACES.has(action) ? { disk: await look2(event, held2) } : {}
+    });
+    if (verdict.release) {
+      const rules2 = rulesFor(held2.dir, event.sessionID);
+      for (const path of resources) letGo(rules2, resolve8(held2.at, path));
     }
-    if (event.effect !== "ask") return;
-    if (held2.auto && event.agent !== "plan" && !escapes && !ASKED.has(event.action)) {
-      event.effect = "allow";
-      return;
-    }
-    const found2 = event.resources.map(risk).find(Boolean);
-    if (found2) event.message = found2;
-    if (must2) await mustAsk(event);
+    event.effect = verdict.effect;
+    if (verdict.message) event.message = verdict.message;
+    if (verdict.must) await mustAsk(event);
   }
   async function forget(sessionID) {
     shared2.roots.delete(sessionID);
@@ -5084,10 +5214,10 @@ function permissions(ctx) {
     }
     return { auto: held2.auto, lock: held2.lock, problem: useless(directory) };
   }
-  async function set({ sessionID, directory, auto, lock: lock5 }) {
+  async function set({ sessionID, directory, auto, lock }) {
     const held2 = sessionID ? await of(sessionID) : null;
     const dir = held2 ? real((await session(held2.root)).location?.directory ?? cwd) : folderOf({ directory });
-    if (lock5 === true) {
+    if (lock === true) {
       recheck();
       const why = useless(dir);
       if (why !== null) throw new Error(why);
@@ -5098,13 +5228,13 @@ function permissions(ctx) {
       }
     }
     await change((all2) => {
-      const own = held2 ? all2.sessions[held2.root] ?? held2 : null;
-      const was = own ?? all2.next;
-      const next = { auto: auto === void 0 ? was.auto : auto, lock: lock5 ?? was.lock };
-      if (held2 && own) all2.sessions[held2.root] = { ...next, dir: own.lock ? own.dir : dir };
+      const own2 = held2 ? all2.sessions[held2.root] ?? held2 : null;
+      const was = own2 ?? all2.next;
+      const next = { auto: auto === void 0 ? was.auto : auto, lock: lock ?? was.lock };
+      if (held2 && own2) all2.sessions[held2.root] = { ...next, dir: own2.lock ? own2.dir : dir };
       else all2.next = { ...next, time: Date.now() };
     });
-    if (await anyLocked()) await Promise.all([...shared2.roots].filter(([, root]) => lock5 === true || root === held2?.root).map(([id]) => file(id).catch(() => {
+    if (await anyLocked()) await Promise.all([...shared2.roots].filter(([, root]) => lock === true || root === held2?.root).map(([id]) => file(id).catch(() => {
     })));
     else release2();
     for (const listener of shared2.listeners) listener();
@@ -5139,7 +5269,7 @@ function permissions(ctx) {
       try {
         if (await anyLocked()) wrapShell(event);
       } catch (error) {
-        event.shell = join9(base, "write-lock-failed", String(error).slice(0, 80).replace(/[^\w ]/g, ""));
+        event.shell = join10(base, "write-lock-failed", String(error).slice(0, 80).replace(/[^\w ]/g, ""));
       }
     });
   }
@@ -5165,41 +5295,42 @@ function permissions(ctx) {
 
 // src/projects.ts
 import { existsSync as existsSync5 } from "node:fs";
-import { stat as stat3 } from "node:fs/promises";
+import { stat as stat4 } from "node:fs/promises";
 import { homedir as homedir11 } from "node:os";
-import { basename as basename6, join as join10, resolve as resolve9 } from "node:path";
+import { basename as basename6, join as join11, resolve as resolve9 } from "node:path";
 var PLAIN_DB = /* @__PURE__ */ new Set(["latest", "dev", "beta", "next", "prod"]);
 var AUTO = "projects.autoHidden";
+var SHOWN3 = -1;
 var BUSY = /database is locked|database table is locked|SQLITE_BUSY/i;
 function databasePath(env = process.env, channel = "prod") {
-  const data = join10(env.XDG_DATA_HOME || join10(homedir11(), ".local", "share"), "opencode");
+  const data = join11(env.XDG_DATA_HOME || join11(homedir11(), ".local", "share"), "opencode");
   if (env.OPENCODE_DB) {
     if (env.OPENCODE_DB === ":memory:") throw new Error("OpenCode is using an in-memory database, so OPopencode can't manage its projects");
     return resolve9(data, env.OPENCODE_DB);
   }
-  const plain4 = PLAIN_DB.has(channel) || env.OPENCODE_DISABLE_CHANNEL_DB === "1" || env.OPENCODE_DISABLE_CHANNEL_DB === "true";
-  return join10(data, plain4 ? "opencode.db" : `opencode-${channel.replace(/[^a-zA-Z0-9._-]/g, "-")}.db`);
+  const plain3 = PLAIN_DB.has(channel) || env.OPENCODE_DISABLE_CHANNEL_DB === "1" || env.OPENCODE_DISABLE_CHANNEL_DB === "true";
+  return join11(data, plain3 ? "opencode.db" : `opencode-${channel.replace(/[^a-zA-Z0-9._-]/g, "-")}.db`);
 }
 async function withDatabase(path, work) {
   if (!existsSync5(path)) throw new Error(`OpenCode's database wasn't found at ${path}`);
   const bun = "bun" in process.versions;
-  const module = await (bun ? import("bun:sqlite") : import("node:sqlite"));
-  let last;
+  const module2 = await (bun ? import("bun:sqlite") : import("node:sqlite"));
+  let last2;
   for (let attempt = 0; attempt < 20; attempt++) {
     if (attempt > 0) await new Promise((done) => setTimeout(done, Math.min(250, 30 + attempt * 20)));
-    const database = bun ? new module.Database(path) : new module.DatabaseSync(path);
+    const database = bun ? new module2.Database(path) : new module2.DatabaseSync(path);
     try {
       database.exec("PRAGMA busy_timeout = 100");
       return await work(database);
     } catch (error) {
-      last = error;
-      const message2 = error instanceof Error ? error.message : String(error);
-      if (!BUSY.test(message2) || attempt === 19) throw error;
+      last2 = error;
+      const message = said(error);
+      if (!BUSY.test(message) || attempt === 19) throw error;
     } finally {
       database.close();
     }
   }
-  throw last;
+  throw last2;
 }
 var all = (database, sql, ...params) => ("query" in database ? database.query(sql) : database.prepare(sql)).all(...params);
 var get = (database, sql, ...params) => ("query" in database ? database.query(sql) : database.prepare(sql)).get(...params);
@@ -5210,33 +5341,27 @@ var label = (row) => row.name || basename6(row.worktree) || row.worktree;
 var isInternal = (id) => id === "global" || id.startsWith("scratch-");
 var isDir = async (path) => {
   try {
-    return (await stat3(path)).isDirectory();
+    return (await stat4(path)).isDirectory();
   } catch {
     return false;
   }
 };
-var lock3 = globalThis.__opopencode_projects ??= { last: Promise.resolve() };
-function alone2(work) {
-  const next = lock3.last.catch(() => {
-  }).then(work);
-  lock3.last = next;
-  return next;
-}
+var alone6 = queue("projects");
 var Projects = class {
   own;
   dbPath;
   store;
   autoHide;
-  constructor({ own, dbPath = () => databasePath(), store, autoHide = async () => true }) {
-    this.own = own;
+  constructor({ own: own2, dbPath = () => databasePath(), store, autoHide = async () => true }) {
+    this.own = own2;
     this.dbPath = dbPath;
     this.store = store;
     this.autoHide = autoHide;
   }
   async apiProjects() {
     const found2 = await this.own("GET", "/api/project?archived=true");
-    const list3 = Array.isArray(found2) ? found2 : Array.isArray(found2?.data) ? found2.data : [];
-    return list3.filter((project) => project && typeof project.id === "string" && !isInternal(project.id));
+    const list2 = Array.isArray(found2) ? found2 : Array.isArray(found2?.data) ? found2.data : [];
+    return list2.filter((project) => project && typeof project.id === "string" && !isInternal(project.id));
   }
   async rows() {
     return withDatabase(this.dbPath(), (database) => all(database, `
@@ -5277,22 +5402,29 @@ var Projects = class {
     });
   }
   archive(id, archived) {
-    return alone2(async () => {
+    return alone6(async () => {
       if (typeof id !== "string" || id === "") throw new Error("Give the project's id, as projects.list returns it");
       const { rows } = await this.verified();
       if (!rows.some((project) => String(project.id) === id)) throw new Error("That project no longer exists");
       const now = archived ? Date.now() : null;
+      const noted2 = await this.store?.get(AUTO) ?? {};
+      const { [id]: _, ...rest } = noted2;
+      const shown = !archived && !await isDir(String(rows.find((project) => String(project.id) === id).worktree));
+      await this.store?.set(AUTO, shown ? { ...rest, [id]: SHOWN3 } : rest);
       await withDatabase(this.dbPath(), (database) => {
         const found2 = get(database, "select id from project where id = ?", id);
         if (!found2) throw new Error("That project isn't in OpenCode's database");
         run2(database, "update project set time_archived = ? where id = ?", now, id);
+      }).catch(async (error) => {
+        await this.store?.set(AUTO, noted2);
+        throw error;
       });
       await this.notify(id);
       return { id, archived };
     });
   }
   remove(id, options = {}) {
-    return alone2(async () => {
+    return alone6(async () => {
       if (typeof id !== "string" || id === "") throw new Error("Give the project's id, as projects.list returns it");
       const { rows } = await this.verified();
       const project = rows.find((row) => String(row.id) === id);
@@ -5315,12 +5447,12 @@ var Projects = class {
             await this.own("DELETE", `/api/session/${encodeURIComponent(sessionID)}`);
             done++;
           } catch (error) {
-            const message2 = error instanceof Error ? error.message : String(error);
-            if (/answered 404\b/.test(message2)) {
+            const message = said(error);
+            if (/answered 404\b/.test(message)) {
               done++;
               continue;
             }
-            throw new Error(`Deleted ${done} of ${sessions2.roots.length} sessions before failing: ${message2}. Run Delete again to finish`);
+            throw new Error(`Deleted ${done} of ${sessions2.roots.length} sessions before failing: ${message}. Run Delete again to finish`);
           }
         }
       }
@@ -5347,7 +5479,7 @@ var Projects = class {
   /** Hides projects whose folder is gone, and brings them back if the folder returns. Never touches sessions or files. */
   syncMissing() {
     if (!this.store) return Promise.resolve({ hidden: [], shown: [] });
-    return alone2(async () => {
+    return alone6(async () => {
       const enabled = await this.autoHide();
       const { api, rows } = await this.verified();
       const rowById = new Map(rows.map((row) => [String(row.id), row]));
@@ -5364,17 +5496,19 @@ var Projects = class {
         const row = rowById.get(id);
         if (!row) continue;
         const gone = !await isDir(String(row.worktree));
-        if (enabled && gone) {
+        if (at === SHOWN3) {
+          if (gone && (row.time_archived === null || row.time_archived === void 0)) next[id] = SHOWN3;
+        } else if (enabled && gone) {
           if (row.time_archived === null || row.time_archived === void 0) {
             const now = Date.now();
-            updates.push({ id, value: now });
+            updates.push({ id, was: null, value: now });
             next[id] = now;
             hidden.push(id);
           } else if (Number(row.time_archived) === at) {
             next[id] = at;
           }
         } else if (row.time_archived !== null && row.time_archived !== void 0 && Number(row.time_archived) === at) {
-          updates.push({ id, value: null });
+          updates.push({ id, was: at, value: null });
           shown.push(id);
         }
       }
@@ -5386,16 +5520,17 @@ var Projects = class {
           if (!row || row.time_archived !== null && row.time_archived !== void 0) continue;
           if (await isDir(String(row.worktree))) continue;
           const now = Date.now();
-          updates.push({ id, value: now });
+          updates.push({ id, was: null, value: now });
           next[id] = now;
           hidden.push(id);
         }
       }
       if (updates.length > 0) {
+        await this.store.set(AUTO, { ...saved, ...next });
         await withDatabase(this.dbPath(), (database) => {
           database.exec("BEGIN IMMEDIATE");
           try {
-            for (const update of updates) run2(database, "update project set time_archived = ? where id = ?", update.value, update.id);
+            for (const update of updates) run2(database, "update project set time_archived = ? where id = ? and time_archived is ?", update.value, update.id, update.was);
             database.exec("COMMIT");
           } catch (error) {
             database.exec("ROLLBACK");
@@ -5406,7 +5541,7 @@ var Projects = class {
       }
       const normalized = Object.fromEntries(Object.entries(next).sort(([a], [b]) => a.localeCompare(b)));
       const was = Object.fromEntries(Object.entries(saved).sort(([a], [b]) => a.localeCompare(b)));
-      if (JSON.stringify(normalized) !== JSON.stringify(was)) await this.store.set(AUTO, normalized);
+      if (updates.length > 0 || JSON.stringify(normalized) !== JSON.stringify(was)) await this.store.set(AUTO, normalized);
       return { hidden, shown };
     });
   }
@@ -5424,15 +5559,15 @@ var Projects = class {
 };
 
 // src/snoozed.ts
-import { mkdtemp as mkdtemp2, readFile as readFile5, rm as rm2, stat as stat4, writeFile as writeFile3 } from "node:fs/promises";
+import { mkdtemp as mkdtemp2, readFile as readFile5, rm as rm3, stat as stat5, writeFile as writeFile4 } from "node:fs/promises";
 import { tmpdir as tmpdir5 } from "node:os";
-import { basename as basename7, dirname as dirname7, join as join11 } from "node:path";
+import { basename as basename7, dirname as dirname8, join as join12 } from "node:path";
 var MOST3 = 256 * 1024 * 1024;
 async function savedAccept(dir) {
   try {
-    const saved = (await stateOf(dir, ["settings.v3"]))?.map((row) => JSON.parse(row.value)?.permissions).find(isObject2);
+    const saved = (await stateOf(dir, ["settings.v3"]))?.map((row) => JSON.parse(row.value)?.permissions).find(plain);
     if (typeof saved?.autoApprove !== "boolean") return null;
-    const projects = isObject2(saved.autoApproveProjects) ? saved.autoApproveProjects : {};
+    const projects = plain(saved.autoApproveProjects) ? saved.autoApproveProjects : {};
     return { on: saved.autoApprove, projects: Object.fromEntries(Object.entries(projects).filter((each) => typeof each[1] === "boolean")) };
   } catch {
     return null;
@@ -5446,39 +5581,49 @@ async function savedTabs(dir) {
     return null;
   }
 }
+var KEYS = ["settings.v3", "tabs", "rune.snoozedTabs", "rune.settings"];
+var last = /* @__PURE__ */ new Map();
 async function stateOf(dir, keys) {
-  if (basename7(dirname7(dir)) !== "plugin-data") return null;
-  const database = join11(dir, "..", "..", "opencode.sqlite");
+  if (basename7(dirname8(dir)) !== "plugin-data") return null;
+  const database = join12(dir, "..", "..", "opencode.sqlite");
+  const stamps = await Promise.all([database, `${database}-wal`].map((path) => stat5(path, { bigint: true }).then((at) => `${at.ino} ${at.size} ${at.mtimeNs} ${at.ctimeNs}`, () => "")));
+  const stamp = process.platform === "win32" ? "" : stamps.join();
+  let known = last.get(database);
+  if (known === void 0 || stamp === "" || known.stamp !== stamp) last.set(database, known = { stamp, rows: readState(database) });
+  const rows = await known.rows;
+  if (rows === null && last.get(database) === known) last.delete(database);
+  return rows?.filter((row) => keys.includes(row.key)) ?? null;
+}
+async function readState(database) {
   let folder = "";
   try {
-    if ((await stat4(database)).size > MOST3) return null;
-    folder = await mkdtemp2(join11(tmpdir5(), "opopencode-"));
-    const copy = join11(folder, "app.sqlite");
-    await writeFile3(copy, await readFile5(database), { mode: 384 });
+    if ((await stat5(database)).size > MOST3) return null;
+    folder = await mkdtemp2(join12(tmpdir5(), "opopencode-"));
+    const copy = join12(folder, "app.sqlite");
+    await writeFile4(copy, await readFile5(database), { mode: 384 });
     const log = await readFile5(`${database}-wal`).catch((error) => {
       if (error.code === "ENOENT") return null;
       throw error;
     });
-    if (log) await writeFile3(`${copy}-wal`, log, { mode: 384 });
-    return await query(copy, `select key, value from state where key in (${keys.map((key) => `'${key}'`).join(", ")})`);
+    if (log) await writeFile4(`${copy}-wal`, log, { mode: 384 });
+    return await query(copy, `select key, value from state where key in (${KEYS.map((key) => `'${key}'`).join(", ")})`);
   } catch {
     return null;
   } finally {
-    if (folder) await rm2(folder, { recursive: true, force: true }).catch(() => {
+    if (folder) await rm3(folder, { recursive: true, force: true }).catch(() => {
     });
   }
 }
-var isObject2 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 function parse2(rows) {
   const values = (key) => rows.filter((row) => row.key === key).map((row) => JSON.parse(row.value));
   const settings = values("rune.settings");
   const strips = values("tabs");
-  const away = values("rune.snoozedTabs").filter((list3) => list3 !== null);
+  const away = values("rune.snoozedTabs").filter((list2) => list2 !== null);
   if (settings.length + strips.length === 0) return null;
-  if (!settings.every((each) => isObject2(each) && [void 0, true, false].includes(each.snoozeTabs))) return null;
+  if (!settings.every((each) => plain(each) && [void 0, true, false].includes(each.snoozeTabs))) return null;
   const tabs = strips.flat();
   const snoozed = away.flat().map((each) => each?.tab);
-  const known = (tab) => isObject2(tab) && typeof tab.type === "string" && (tab.type !== "session" || typeof tab.sessionId === "string");
+  const known = (tab) => plain(tab) && typeof tab.type === "string" && (tab.type !== "session" || typeof tab.sessionId === "string");
   if (!tabs.every(known) || !snoozed.every((tab) => known(tab) && typeof tab.sessionId === "string")) return null;
   return {
     on: away.length > 0 || settings.some((each) => each.snoozeTabs === true),
@@ -5488,8 +5633,8 @@ function parse2(rows) {
 }
 async function query(path, sql) {
   const bun = "bun" in process.versions;
-  const module = await (bun ? import("bun:sqlite") : import("node:sqlite"));
-  const database = bun ? new module.Database(path) : new module.DatabaseSync(path);
+  const module2 = await (bun ? import("bun:sqlite") : import("node:sqlite"));
+  const database = bun ? new module2.Database(path) : new module2.DatabaseSync(path);
   try {
     return database.prepare(sql).all();
   } finally {
@@ -5501,12 +5646,18 @@ async function query(path, sql) {
 var ON_LIMIT = ["wait", "switch", "stop"];
 var KEY4 = "settings";
 var compactable = (value) => value === null || Number.isInteger(value) && value >= COMPACT_K.least && value <= COMPACT_K.most;
-var lock4 = globalThis.__opopencode_settings ??= { last: Promise.resolve() };
-var alone3 = (work) => {
-  const next = lock4.last.catch(() => {
-  }).then(work);
-  lock4.last = next;
-  return next;
+var alone7 = queue("settings");
+var SWITCH = [(value) => typeof value === "boolean", "true or false"];
+var RULES = {
+  autoHideMissing: SWITCH,
+  showLeft: SWITCH,
+  limitNudge: SWITCH,
+  cacheNotice: SWITCH,
+  noCredits: SWITCH,
+  checkDone: SWITCH,
+  onLimit: [(value) => ON_LIMIT.includes(value), "wait, switch or stop"],
+  backup: [(value) => value === null || typeof value === "string" && /^[^/\s]+\/\S+$/.test(value), "provider/model, or null"],
+  compactAt: [compactable, `a whole number from ${COMPACT_K.least} to ${COMPACT_K.most}, in thousands of tokens`]
 };
 var Settings = class {
   store;
@@ -5532,294 +5683,104 @@ var Settings = class {
   }
   set(patch) {
     if (patch === null || typeof patch !== "object" || Array.isArray(patch)) throw new Error("Settings have to be an object");
-    if ("autoHideMissing" in patch && typeof patch.autoHideMissing !== "boolean") throw new Error("autoHideMissing has to be true or false");
-    if ("onLimit" in patch && !ON_LIMIT.includes(patch.onLimit)) throw new Error("onLimit has to be wait, switch or stop");
-    if ("backup" in patch && patch.backup !== null && !(typeof patch.backup === "string" && /^[^/\s]+\/\S+$/.test(patch.backup))) throw new Error("backup has to be provider/model, or null");
-    if ("showLeft" in patch && typeof patch.showLeft !== "boolean") throw new Error("showLeft has to be true or false");
-    if ("limitNudge" in patch && typeof patch.limitNudge !== "boolean") throw new Error("limitNudge has to be true or false");
-    if ("cacheNotice" in patch && typeof patch.cacheNotice !== "boolean") throw new Error("cacheNotice has to be true or false");
-    if ("noCredits" in patch && typeof patch.noCredits !== "boolean") throw new Error("noCredits has to be true or false");
-    if ("checkDone" in patch && typeof patch.checkDone !== "boolean") throw new Error("checkDone has to be true or false");
-    if ("compactAt" in patch && !compactable(patch.compactAt)) throw new Error(`The Auto-compact limit has to be a whole number from ${COMPACT_K.least} to ${COMPACT_K.most}, in thousands of tokens`);
-    return alone3(async () => {
-      const saved = await this.store.get(KEY4) ?? {};
-      const next = { ...saved };
-      if ("autoHideMissing" in patch) next.autoHideMissing = patch.autoHideMissing;
-      if ("onLimit" in patch) next.onLimit = patch.onLimit;
-      if ("backup" in patch) next.backup = patch.backup;
-      if ("showLeft" in patch) next.showLeft = patch.showLeft;
-      if ("limitNudge" in patch) next.limitNudge = patch.limitNudge;
-      if ("cacheNotice" in patch) next.cacheNotice = patch.cacheNotice;
-      if ("noCredits" in patch) next.noCredits = patch.noCredits;
-      if ("checkDone" in patch) next.checkDone = patch.checkDone;
-      if ("compactAt" in patch) next.compactAt = patch.compactAt;
-      await this.store.set(KEY4, next);
+    const known = Object.entries(patch).filter(([name]) => Object.hasOwn(RULES, name));
+    for (const [name, value] of known) {
+      const [fits, wanted] = RULES[name];
+      if (!fits(value)) throw new Error(`${name === "compactAt" ? "The Auto-compact limit" : name} has to be ${wanted}`);
+    }
+    return alone7(async () => {
+      await this.store.set(KEY4, { ...await this.store.get(KEY4), ...Object.fromEntries(known) });
       return this.read();
     });
   }
 };
 
 // src/window.ts
-import { lstat as lstat2, mkdir as mkdir3, readdir as readdir2, readFile as readFile6, rm as rm3, stat as stat5, writeFile as writeFile4 } from "node:fs/promises";
-import { basename as basename8, dirname as dirname8, join as join12 } from "node:path";
+import { lstat as lstat2, mkdir as mkdir4, readdir as readdir2, readFile as readFile6, rm as rm4, stat as stat6, writeFile as writeFile5 } from "node:fs/promises";
+import { basename as basename8, dirname as dirname9, join as join13 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 var ID = "opopencode";
-var exists = (path) => stat5(path).then(() => true, () => false);
+var exists = (path) => stat6(path).then(() => true, () => false);
 async function filesOf(folder) {
   const entries = await readdir2(folder, { recursive: true, withFileTypes: true }).catch(() => []);
   return new Map(await Promise.all(entries.filter((each) => each.isFile()).map(async (each) => {
-    const path = join12(each.parentPath, each.name);
+    const path = join13(each.parentPath, each.name);
     return [path.slice(folder.length + 1).replaceAll("\\", "/"), await readFile6(path)];
   })));
 }
 async function installWindow(dir, from = fileURLToPath4(new URL("../gui", import.meta.url))) {
-  if (basename8(dir) !== ID || basename8(dirname8(dir)) !== "plugin-data") return null;
-  const data = dirname8(dirname8(dir));
-  if (!await exists(join12(data, "opencode.sqlite"))) return null;
-  const to = join12(data, "plugins", ID);
+  if (basename8(dir) !== ID || basename8(dirname9(dir)) !== "plugin-data") return null;
+  const data = dirname9(dirname9(dir));
+  if (!await exists(join13(data, "opencode.sqlite"))) return null;
+  const to = join13(data, "plugins", ID);
   const before = await lstat2(to).catch(() => null);
   if (before?.isSymbolicLink()) return "same";
-  const [wanted2, there] = [await filesOf(from), await filesOf(to)];
-  if (!wanted2.has("plugin.toml")) return null;
-  const changed = [...wanted2].filter(([name, bytes]) => !there.get(name)?.equals(bytes));
-  const extra = [...there.keys()].filter((name) => !wanted2.has(name));
+  const [wanted, there] = [await filesOf(from), await filesOf(to)];
+  if (!wanted.has("plugin.toml")) return null;
+  const changed = [...wanted].filter(([name, bytes]) => !there.get(name)?.equals(bytes));
+  const extra = [...there.keys()].filter((name) => !wanted.has(name));
   if (changed.length + extra.length === 0) return "same";
   for (const [name, bytes] of changed.sort(([a], [b]) => Number(a === "plugin.toml") - Number(b === "plugin.toml"))) {
-    await mkdir3(dirname8(join12(to, name)), { recursive: true });
-    await writeFile4(join12(to, name), bytes);
+    await mkdir4(dirname9(join13(to, name)), { recursive: true });
+    await writeFile5(join13(to, name), bytes);
   }
-  for (const name of extra) await rm3(join12(to, name), { force: true });
+  for (const name of extra) await rm4(join13(to, name), { force: true });
   return before === null ? "new" : "changed";
 }
 
 // src/skills.ts
-import { createHash as createHash6, randomUUID as randomUUID6 } from "node:crypto";
-import { lstat as lstat4, mkdir as mkdir5, readFile as readFile8, readdir as readdir4, rename as rename3, rm as rm5, stat as stat7, writeFile as writeFile6 } from "node:fs/promises";
+import { createHash as createHash6, randomUUID as randomUUID7 } from "node:crypto";
+import { lstat as lstat4, mkdir as mkdir6, readFile as readFile8, readdir as readdir4, rename as rename3, rm as rm6, stat as stat8, writeFile as writeFile6 } from "node:fs/promises";
 import { homedir as homedir13 } from "node:os";
-import { basename as basename10, dirname as dirname10, isAbsolute as isAbsolute3, join as join14, relative as relative6, resolve as resolve10, sep as sep3 } from "node:path";
+import { basename as basename10, dirname as dirname11, isAbsolute as isAbsolute3, join as join15, relative as relative7, resolve as resolve10, sep as sep3 } from "node:path";
 
 // src/sync.ts
-import { createHash as createHash5, randomUUID as randomUUID5 } from "node:crypto";
-import { chmod as chmod2, copyFile as copyFile2, lstat as lstat3, mkdir as mkdir4, readdir as readdir3, readFile as readFile7, rename as rename2, rm as rm4, rmdir as rmdir2, stat as stat6, writeFile as writeFile5 } from "node:fs/promises";
+import { createHash as createHash5, randomUUID as randomUUID6 } from "node:crypto";
+import { constants as constants4, copyFile as copyFile3, lstat as lstat3, mkdir as mkdir5, readdir as readdir3, readFile as readFile7, rm as rm5, rmdir as rmdir2, stat as stat7 } from "node:fs/promises";
 import { homedir as homedir12 } from "node:os";
-import { basename as basename9, dirname as dirname9, join as join13 } from "node:path";
-import { isDeepStrictEqual } from "node:util";
+import { basename as basename9, dirname as dirname10, join as join14 } from "node:path";
 var META = ".opopencode-skill.json";
 var MAX_FILE2 = 1024 * 1024;
 var MAX_ITEM = 4 * MAX_FILE2;
 var MAX_ENTRIES = 300;
 var NONE = { changed: [], deleted: [], kept: [], skipped: [], missing: [] };
-var newer2 = (item2, than) => than === void 0 || item2.time > than.time || item2.time === than.time && item2.origin > than.origin;
-var after2 = (before, time2 = 0) => Math.max(time2 > before ? Math.min(time2, Date.now()) : Date.now(), before + 1);
-var HIDDEN = /* @__PURE__ */ Symbol("hidden");
+var newer2 = (item, than) => core("sync.newer", { item, than: than ?? null });
+var after2 = (before, time2 = 0) => core("sync.after", { before, time: time2, now: Date.now() });
 var OWN = /* @__PURE__ */ new Set(["shell"]);
-var plain2 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-var isPlugins = (path) => path.length === 1 && (path[0] === "plugins" || path[0] === "plugin");
-var pluginName = (entry) => String(Array.isArray(entry) ? entry[0] : plain2(entry) ? entry.package : entry);
-var isLocalPlugin = (entry) => /^-?(file:|[.~/\\]|[a-z]:[\\/])/i.test(pluginName(entry));
-var SECRET_WORD = "(key|token|secret|password|passwd|passphrase|authorization|credentials?|cookie)";
-var SECRET_NAME = new RegExp(`(^|[_\\-. ])(${SECRET_WORD}|auth|secrets|apikey)$`, "i");
-var SECRET_FLAG = new RegExp(`^--?[\\w-]*(${SECRET_WORD}|auth|header|env)$|^-[He]$`, "i");
-var KNOWN_KEY = /\b(sk-(?=[\w-]*\d)[\w-]{20,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xox[a-z]-[\w-]{10,}|AKIA[A-Z0-9]{16}|AIza[\w-]{30,}|ya29\.[\w-]{20,}|hf_\w{20,}|npm_[A-Za-z\d]{30,}|eyJ[\w-]{10,}\.eyJ[\w-]{10,})|-----BEGIN [A-Z ]*PRIVATE KEY/;
-var looksSecret = (text2) => KNOWN_KEY.test(text2) || /^(bearer|basic)\s|\b(bearer\s+[\w.-]{16}|authorization:)/i.test(text2) || /https?:\/\/[^/\s@]+@|:\/\/[^/\s:@]*:[^/\s@]+@/.test(text2) || new RegExp(`${SECRET_WORD}\\w*=\\S`, "i").test(text2) || /^--?[\w-]*(auth|header|env)=\S/i.test(text2) || (text2.match(/[\w+=-]{32,}/g) ?? []).some((run3) => /\d/.test(run3) && (/^[\da-f-]+$/i.test(run3) || /[a-z]/.test(run3) && /[A-Z]/.test(run3)));
-var LITERALS = [
-  /(?:api|access|private|secret)[_-]?key["']?\s*[=:]\s*["']?([^\s"'`,;)]{8,})/gi,
-  /(?:token|secret|password|passwd|passphrase)["']?\s*[=:]\s*["']?([^\s"'`,;)]{8,})/gi,
-  /--[\w-]*(?:token|secret|password|api-?key)[ =]["']?([^\s"'`,;)]{8,})/gi,
-  /\bBearer\s+([\w.+/=-]{16,})/gi,
-  /\b[a-z][\w+.-]*:\/\/[^/\s:@"'`]+:([^/\s@"'`]{6,})@/gi
-];
-var real3 = (value) => /\d/.test(value) && /[a-z]/i.test(value) && !/^[$<{[%*~./\\]|[(\[{]|\.\.|x{4}|\*{3}|example|your|change.?me|^(my|test)?(pass(word)?|secret|token)\d{0,4}$|^[a-z_]\w*(\.[a-z_]\w*)+$/i.test(value);
-var leaks = (text2) => KNOWN_KEY.test(text2) || LITERALS.some((pattern) => [...text2.matchAll(pattern)].some((match) => real3(match[1])));
-var secretName = (name) => SECRET_NAME.test(name.replace(/([a-z\d])([A-Z])/g, "$1_$2"));
-function share(key, value) {
-  const held2 = [];
-  if (OWN.has(key)) return { value: HIDDEN, held: held2 };
-  const walk = (node, path) => {
-    const before = held2.length;
-    const hide = () => {
-      held2.length = before;
-      return HIDDEN;
-    };
-    if (typeof node === "string") return looksSecret(node) ? HIDDEN : node;
-    if (Array.isArray(node)) {
-      if (isPlugins(path)) return node.flatMap((entry, at) => {
-        const inside = [...path, pluginName(entry)];
-        const from = held2.length;
-        const shared5 = isLocalPlugin(entry) ? HIDDEN : walk(entry, inside);
-        if (shared5 !== HIDDEN && (plain2(entry) ? shared5.package === entry.package : held2.length === from)) return [shared5];
-        held2.length = from;
-        held2.push({ path: inside, value: entry, whole: true, at });
-        return [];
-      });
-      const shared4 = node.map((each, at) => at > 0 && typeof node[at - 1] === "string" && SECRET_FLAG.test(node[at - 1]) ? HIDDEN : walk(each, [...path, String(at)]));
-      return shared4.includes(HIDDEN) || held2.length > before ? hide() : shared4;
-    }
-    if (!plain2(node)) return node;
-    const entries = [];
-    for (const [name, child2] of Object.entries(node)) {
-      const inside = [...path, name];
-      const secret = plain2(child2) ? /^(env|environment|headers|auth|credentials?|secrets)$/i.test(name) && Object.keys(child2).length > 0 : secretName(name) && child2 !== "" && child2 !== null && typeof child2 !== "boolean";
-      const shared4 = secret ? HIDDEN : walk(child2, inside);
-      if (shared4 !== HIDDEN) {
-        entries.push([name, shared4]);
-        continue;
-      }
-      if (path[0] === "mcp" && path.length > 1 && (name === "command" || name === "url")) return hide();
-      held2.push({ path: inside, value: child2, whole: path[0] === "mcp" && plain2(child2) && ("command" in child2 || "url" in child2) });
-    }
-    return Object.fromEntries(entries);
-  };
-  return { value: walk(value, [key]), held: held2 };
-}
-var child = (node, name) => Array.isArray(node) ? node.find((entry) => pluginName(entry) === name) : plain2(node) && Object.hasOwn(node, name) ? node[name] : void 0;
-var find = (config, path) => path.reduce(child, config);
-function restore(value, held2) {
-  const result = structuredClone(value);
-  for (const { path, value: own, whole, at } of held2) {
-    let node = result;
-    for (const name2 of path.slice(1, -1)) {
-      if (whole && plain2(node) && !Object.hasOwn(node, name2)) node[name2] = {};
-      node = child(node, name2);
-    }
-    const name = path.at(-1);
-    if (Array.isArray(node)) node.splice(Math.min(at ?? node.length, node.length), 0, own);
-    else if (plain2(node)) node[name] = own;
-  }
-  return result;
-}
-function union(older, recent, top = false) {
-  if (plain2(older) && plain2(recent)) return Object.fromEntries([.../* @__PURE__ */ new Set([...Object.keys(older), ...Object.keys(recent)])].map((name) => [name, !Object.hasOwn(recent, name) ? older[name] : !Object.hasOwn(older, name) ? recent[name] : union(older[name], recent[name])]));
-  if (top && Array.isArray(older) && Array.isArray(recent)) return [...recent, ...older.filter((entry) => child(recent, pluginName(entry)) === void 0)];
-  return recent;
-}
-var hollow = (value) => typeof value === "object" && value !== null && Object.values(value).every(hollow);
-var blank = (text2) => text2.replace(/^\uFEFF/, " ").replace(/"(?:[^"\\]|\\.)*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (part) => part.startsWith('"') ? part : part.replace(/[^\r\n]/g, " "));
+var isPlugins = (key) => key === "plugins" || key === "plugin";
+var share = (key, value) => core("secrets.share", { key, value });
 function parseJsonc(text2) {
-  const value = JSON.parse(blank(text2).replace(/"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])/g, (part) => part === "," ? " " : part));
-  if (!plain2(value)) throw new Error("The config is not an object");
+  const value = JSON.parse(core("jsonc.clean", text2));
+  if (!plain(value)) throw new Error("The config is not an object");
   return value;
 }
-function spans(text2) {
-  const clean = blank(text2);
-  const all2 = [];
-  let depth = 0;
-  let open = null;
-  let close = -1;
-  const finish = (at, comma) => {
-    if (open === null) return;
-    all2.push({ ...open, end: open.value + clean.slice(open.value, at).trimEnd().length, comma });
-    open = null;
-  };
-  for (const { 0: part, index } of clean.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\],:]/g)) {
-    if (part === "{" || part === "[") depth++;
-    else if (part === "}" || part === "]") {
-      if (--depth === 0) {
-        finish(index, -1);
-        close = index;
-      }
-    } else if (depth !== 1) continue;
-    else if (part === ",") finish(index, index);
-    else if (part === ":" && open !== null) open.value = index + 1 + clean.slice(index + 1).search(/\S/);
-    else if (open === null) open = { name: JSON.parse(part), start: index, value: 0, end: 0, comma: -1 };
-  }
-  return { all: all2, close };
-}
-function editJsonc(text2, key, value) {
-  const expected = parseJsonc(text2);
-  const line = text2.includes("\r\n") ? "\r\n" : "\n";
-  const indent = /\n([ \t]+)"/.exec(text2)?.[1] ?? "  ";
-  const body = JSON.stringify(value, null, indent)?.replaceAll("\n", `${line}${indent}`);
-  const { all: all2, close } = spans(text2);
-  const at = all2.findLastIndex((span) => span.name === key);
-  const found2 = all2[at];
-  let result;
-  if (value !== void 0) {
-    const last = all2.at(-1);
-    if (found2 !== void 0) result = text2.slice(0, found2.value) + body + text2.slice(found2.end);
-    else {
-      const comma = last !== void 0 && last.comma < 0;
-      const from = last === void 0 ? close : last.end;
-      const between = text2.slice(from, close).trimEnd();
-      result = `${text2.slice(0, from)}${comma ? "," : ""}${between}${line}${indent}${JSON.stringify(key)}: ${body}${line}${text2.slice(close)}`;
-    }
-    Object.defineProperty(expected, key, { value, enumerable: true, configurable: true, writable: true });
-  } else {
-    if (found2 === void 0) return text2;
-    const previous = all2[at - 1];
-    const end = found2.comma < 0 ? found2.end : found2.comma + 1;
-    const head = found2.comma < 0 && previous !== void 0 ? text2.slice(0, previous.comma) + text2.slice(previous.comma + 1, found2.start) : text2.slice(0, found2.start);
-    const alone4 = /\n[ \t]*$/.test(head) && /^[ \t]*\r?\n/.test(text2.slice(end));
-    result = alone4 ? head.replace(/[ \t]*$/, "") + text2.slice(end).replace(/^[ \t]*\r?\n/, "") : head + text2.slice(end);
-    delete expected[key];
-    if (all2.filter((span) => span.name === key).length > 1) return editJsonc(result, key, void 0);
-  }
-  if (!isDeepStrictEqual(parseJsonc(result), expected)) throw new Error(`Couldn't change ${key} in the config safely`);
-  return result;
-}
+var editJsonc = (text2, key, value) => core("jsonc.edit", { text: text2, key, gone: value === void 0, value: value ?? null });
 var digest2 = (...parts) => {
   const hash = createHash5("sha256");
   for (const part of parts) hash.update(part).update("\0");
   return hash.digest("hex");
 };
-var sorted = (value) => Array.isArray(value) ? value.map(sorted) : plain2(value) ? Object.fromEntries(Object.keys(value).sort().map((name) => [name, sorted(value[name])])) : value;
+var sorted = (value) => Array.isArray(value) ? value.map(sorted) : plain(value) ? Object.fromEntries(Object.keys(value).sort().map((name) => [name, sorted(value[name])])) : value;
 var hashValue = (value) => digest2(JSON.stringify(sorted(value)));
 var byName = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 var hashFiles = (files) => digest2(...Object.keys(files).sort(byName).flatMap((name) => [name, digest2(files[name])]));
-var missing2 = (error) => error.code === "ENOENT";
-var ifMissing = (value) => (error) => {
-  if (missing2(error)) return value;
-  throw error;
-};
-var safeName = (name) => name.length <= 200 && !/^\.{1,2}$|[\\/:*?"<>|\u0000-\u001f]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name) && name !== "";
-var safePath = (path) => path.length <= 400 && path.split("/").every(safeName);
-var PRIVATE_FILE = /^(\.env.*|.*\.(pem|key|p12|pfx)|credentials?(\..*)?|auth\.json|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa).*|\.ds_store|thumbs\.db|\.opopencode-.*)$/i;
 var PRIVATE_FOLDER = /^(\.git|node_modules|__pycache__|\.venv)$/i;
-var RECORD = /^skills\/[^/]+\/\.opopencode-skill\.json$/;
-var isPrivate2 = (path) => {
-  if (RECORD.test(path)) return false;
-  const names = path.split("/");
-  return PRIVATE_FILE.test(names.pop()) || names.some((name) => PRIVATE_FOLDER.test(name));
-};
-var FILE_KEY = /^(AGENTS\.md|(agents?|commands?)\/.+\.md|skills\/[^/]+\.md|skills\/[^/]+\/\.opopencode-skill\.json)$/;
-function validKey(key) {
-  const [, kind, name] = /^(skill|file|config)\/([\s\S]+)$/.exec(key) ?? [];
-  if (kind === "skill") return safeName(name) && !name.startsWith(".") && !PRIVATE_FOLDER.test(name);
-  if (kind === "file") return (!RECORD.test(name) || validKey(`skill/${name.split("/")[1]}`)) && FILE_KEY.test(name) && safePath(name) && !isPrivate2(name);
-  return kind === "config" && name.length <= 100 && name !== "__proto__";
-}
+var isRecord = (path) => core("names.record", path);
+var isPrivate2 = (path) => core("names.private", path);
+var validKey = (key) => core("names.key", key);
 async function guard(root, path) {
   let at = root;
   for (const name of path.split("/")) {
-    at = join13(at, name);
+    at = join14(at, name);
     if ((await lstat3(at).catch(ifMissing(null)))?.isSymbolicLink()) throw new Error(`${path} goes through a link`);
   }
 }
-async function writeAtomic(path, content, mode) {
-  await mkdir4(dirname9(path), { recursive: true });
-  const temporary2 = join13(dirname9(path), `.opopencode-${randomUUID5()}.tmp`);
-  try {
-    const old = (await stat6(path).catch(ifMissing(null)))?.mode;
-    await writeFile5(temporary2, content, { mode: mode ?? 420 });
-    if (old !== void 0) await chmod2(temporary2, old);
-    for (let tries = 0; ; tries++) {
-      try {
-        await rename2(temporary2, path);
-        return;
-      } catch (error) {
-        if (tries === 10 || !["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw error;
-        await new Promise((resolve11) => setTimeout(resolve11, 50));
-      }
-    }
-  } finally {
-    await rm4(temporary2, { force: true });
-  }
-}
-var running = globalThis.__opopencode_sync ??= { locks: /* @__PURE__ */ new Map(), owners: /* @__PURE__ */ new Set(), syncs: /* @__PURE__ */ new Map(), last: /* @__PURE__ */ new Map() };
+var running = globalThis.__opopencode_sync ??= { owners: /* @__PURE__ */ new Set(), syncs: /* @__PURE__ */ new Map(), last: /* @__PURE__ */ new Map(), locks: /* @__PURE__ */ new Map() };
+var hashesOf = (state, keys) => Object.fromEntries(keys.flatMap((key) => state.items[key] === void 0 ? [] : [[key, state.items[key].hash]]));
 async function describes(folder, record) {
   try {
     const { files } = JSON.parse(String(record));
-    return plain2(files) && matchesInstalled(folder, files);
+    return plain(files) && matchesInstalled(folder, files);
   } catch {
     return false;
   }
@@ -5828,8 +5789,10 @@ var Sync = class {
   config;
   data;
   ask;
+  /** What the record's file holds, to leave it alone when nothing changed. */
+  stored = null;
   /** `config` is OpenCode's config folder and `data` is the plugin's own, for its records and backups. */
-  constructor(config = configFolder(), data = join13(process.env.XDG_DATA_HOME || join13(homedir12(), ".local", "share"), "opencode", "opopencode"), ask2 = plugin) {
+  constructor(config = configFolder(), data = join14(process.env.XDG_DATA_HOME || join14(homedir12(), ".local", "share"), "opencode", "opopencode"), ask2 = plugin) {
     this.config = config;
     this.data = data;
     this.ask = ask2;
@@ -5840,42 +5803,45 @@ var Sync = class {
       const saved = await this.load();
       const scan2 = await this.scan();
       await this.record(saved, scan2);
-      const items = Object.fromEntries(Object.entries(saved.items).filter(([key]) => !saved.pending.includes(key) && (saved.items[key].deleted && !scan2.skipped.has(key) || scan2.found.has(key))).map(([key, { seen: _, ...item2 }]) => [key, { ...item2, ...scan2.found.get(key)?.left?.length ? { left: scan2.found.get(key).left } : {} }]));
+      const items = Object.fromEntries(Object.entries(saved.items).filter(([key]) => !saved.pending.includes(key) && (saved.items[key].deleted && !scan2.skipped.has(key) || scan2.found.has(key))).map(([key, { seen: _, ...item }]) => [key, { ...item, ...scan2.found.get(key)?.left?.length ? { left: scan2.found.get(key).left } : {} }]));
       return { id: saved.id, met: saved.met, items, skipped: [...scan2.skipped].map(([key, why]) => ({ key, why })) };
     });
   }
-  content(keys) {
+  /** `asked`: the hashes the state gave for them, which another look may have replaced since. 0.1.3 doesn't send them. */
+  content(keys, asked2) {
     return this.alone(async () => {
+      const { items } = await this.load();
       const { found: found2 } = await this.scan();
-      return Object.fromEntries(keys.flatMap((key) => found2.has(key) ? [[key, found2.get(key).content()]] : []));
+      const same2 = (key) => found2.get(key)?.hash === (items[key]?.seen ?? items[key]?.hash) && (asked2 === void 0 || asked2[key] === items[key]?.hash);
+      return Object.fromEntries(keys.flatMap((key) => found2.has(key) && same2(key) ? [[key, found2.get(key).content()]] : []));
     });
   }
   /** Takes what is newer in another computer's state. Safe to repeat. `more` says that state isn't all of it yet. */
   apply(input, contents = {}, more = false) {
     return this.alone(async () => {
-      const theirs = checked(input);
+      const theirs = core("sync.checked", input ?? null);
       const saved = await this.load();
       if (theirs.id === saved.id) throw new Error("That is this same computer");
       const scan2 = await this.scan();
       await this.record(saved, scan2);
       const first2 = !saved.met.includes(theirs.id);
       const report = { changed: [], deleted: [], kept: [], skipped: [], missing: [] };
-      const backup = join13(this.data, "backups", `${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}-${randomUUID5().slice(0, 4)}`);
+      const backup = join14(this.data, "backups", `${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}-${randomUUID6().slice(0, 4)}`);
       let partial = more || scan2.config === null || theirs.skipped.some((each) => each.key === "config");
       const edits = /* @__PURE__ */ new Map();
-      for (const [key, { left: left2 = [], ...item2 }] of Object.entries(theirs.items).sort(([a], [b]) => Number(RECORD.test(a.slice(5))) - Number(RECORD.test(b.slice(5))))) {
+      for (const [key, { left: left3, ...item }] of Object.entries(theirs.items).sort(([a], [b]) => Number(isRecord(a.slice(5))) - Number(isRecord(b.slice(5))))) {
         const mine = saved.items[key];
         const here = scan2.found.get(key);
         const name = key.slice(key.indexOf("/") + 1);
         const isConfig = key.startsWith("config/");
         const skip = (why) => report.skipped.push({ key, why });
         try {
-          if (here !== void 0 && !item2.deleted && item2.hash === mine?.hash) {
-            if (newer2(item2, mine)) saved.items[key] = { ...item2, ...mine.seen === void 0 ? {} : { seen: mine.seen } };
+          if (here !== void 0 && !item.deleted && item.hash === mine?.hash) {
+            if (newer2(item, mine)) saved.items[key] = { ...item, ...mine.seen === void 0 ? {} : { seen: mine.seen } };
             continue;
           }
-          const joins = first2 && isConfig && here !== void 0 && !item2.deleted;
-          if (!newer2(item2, mine) && !joins) continue;
+          const joins = first2 && isConfig && here !== void 0 && !item.deleted;
+          if (!newer2(item, mine) && !joins) continue;
           const why = scan2.skipped.get(key) ?? (isConfig && scan2.config === null ? "this computer's config can't be read" : void 0);
           if (why !== void 0) {
             skip(why);
@@ -5885,23 +5851,23 @@ var Sync = class {
             skip("each computer has its own");
             continue;
           }
-          if (item2.deleted) {
+          if (item.deleted) {
             if (here === void 0) {
-              saved.items[key] = item2;
+              saved.items[key] = item;
               continue;
             }
             if (first2) {
-              saved.items[key] = { hash: here.hash, size: here.size, deleted: false, time: after2(item2.time), origin: saved.id };
+              saved.items[key] = { hash: here.hash, size: here.size, deleted: false, time: after2(item.time), origin: saved.id };
               report.kept.push(key);
               continue;
             }
             if (isConfig) {
               this.editConfig(scan2.config, name, void 0, []);
-              edits.set(key, item2);
+              edits.set(key, item);
               continue;
             }
             if (await this.replace(saved, key, here.hash, backup, {})) {
-              this.end(saved, key, item2);
+              this.end(saved, key, item);
               report.deleted.push(key);
             } else skip("it changed during the sync");
             continue;
@@ -5913,42 +5879,43 @@ var Sync = class {
           }
           if (isConfig) {
             const arrived = share(name, content);
-            if (arrived.value === HIDDEN || arrived.held.length > 0) {
+            if (arrived.hidden || arrived.held.length > 0) {
               skip("what arrived holds a secret or a local path");
               continue;
             }
             const local = here?.content();
-            const value = !joins ? content : newer2(item2, mine) ? union(local, content, isPlugins([name])) : union(content, local, isPlugins([name]));
-            const seen = this.editConfig(scan2.config, name, value, left2);
-            if (joins && seen !== item2.hash && (hashValue(value) !== item2.hash || !newer2(item2, mine))) edits.set(key, { ...item2, hash: seen, time: after2(Math.max(item2.time, mine.time)), origin: saved.id });
-            else edits.set(key, { ...newer2(item2, mine) ? item2 : mine, ...seen === item2.hash ? {} : { seen } });
+            const value = !joins ? content : core("secrets.merge", { ...newer2(item, mine) ? { older: local, recent: content } : { older: content, recent: local }, plugins: isPlugins(name) });
+            const seen = this.editConfig(scan2.config, name, value, left3 ?? []);
+            if (joins && seen !== item.hash && (hashValue(value) !== item.hash || !newer2(item, mine))) edits.set(key, { ...item, hash: seen, time: after2(Math.max(item.time, mine.time)), origin: saved.id });
+            else edits.set(key, { ...newer2(item, mine) ? item : mine, ...seen === item.hash ? {} : { seen } });
             continue;
           }
           const files = decode(key, content);
-          if (hashFiles(files) !== item2.hash) {
+          if (hashFiles(files) !== item.hash) {
             skip("it changed on the way");
             continue;
           }
-          if (RECORD.test(name) && !await describes(join13(this.config, dirname9(name)), files[""])) continue;
+          if (isRecord(name) && !await describes(join14(this.config, dirname10(name)), files[""])) continue;
           if (await this.replace(saved, key, here?.hash, backup, files)) {
-            this.end(saved, key, item2);
+            this.end(saved, key, item);
             report.changed.push(key);
           } else skip("it changed during the sync");
         } catch (error) {
           partial ||= isConfig;
-          skip(error instanceof Error ? error.message : String(error));
+          skip(said(error));
         }
       }
-      const written = await this.writeConfig((scan2.config ?? []).filter((file) => file.text !== file.original), backup);
-      if (!written) report.skipped.push({ key: "config", why: "the config changed during the sync" });
-      else for (const [key, item2] of edits) {
-        saved.items[key] = item2;
-        report[item2.deleted ? "deleted" : "changed"].push(key);
+      const written2 = await configuring(() => this.writeConfig((scan2.config ?? []).filter((file) => file.text !== file.original), backup));
+      if (!written2) report.skipped.push({ key: "config", why: "the config changed during the sync" });
+      else for (const [key, item] of edits) {
+        saved.items[key] = item;
+        report[item.deleted ? "deleted" : "changed"].push(key);
       }
-      if (first2 && written && !partial) saved.met.push(theirs.id);
+      if (first2 && written2 && !partial) saved.met.push(theirs.id);
       await this.save(saved);
       const config = Object.assign({}, ...(scan2.config ?? []).map((file) => parseJsonc(file.text)));
-      report.missing = Object.values(theirs.items).flatMap((item2) => item2.deleted ? [] : item2.left ?? []).filter(({ path }) => find(config, path) === void 0).map(({ path }) => path.join("."));
+      const left2 = Object.values(theirs.items).flatMap((item) => item.deleted ? [] : item.left ?? []);
+      report.missing = left2.length === 0 ? [] : core("secrets.lacks", { config, left: left2 });
       return report;
     });
   }
@@ -5962,7 +5929,7 @@ var Sync = class {
         return report;
       },
       (error) => {
-        running.last.set(computer.name, { at: Date.now(), error: error instanceof Error ? error.message : String(error) });
+        running.last.set(computer.name, { at: Date.now(), error: said(error) });
         throw error;
       }
     ).finally(() => running.syncs.delete(computer.url));
@@ -5991,27 +5958,24 @@ var Sync = class {
     };
   }
   async both(computer) {
-    const theirs = checked(await this.ask(computer, "sync.state"));
+    const theirs = core("sync.checked", await this.ask(computer, "sync.state") ?? null);
     const mine = await this.state();
+    const before = this.stored;
     const contents = {};
-    for (const keys of batches(wanted(theirs.items, mine.items, !mine.met.includes(theirs.id)), theirs.items)) Object.assign(contents, await this.ask(computer, "sync.content", { keys }, 6e4));
+    for (const keys of core("sync.wanted", { mine, theirs })) Object.assign(contents, await this.ask(computer, "sync.content", { keys, hashes: hashesOf(theirs, keys) }, 6e4));
     const received = await this.apply(theirs, contents);
-    const now = await this.state();
-    const news = Object.keys(now.items).filter((key) => newer2(now.items[key], theirs.items[key]) || now.items[key].left !== void 0);
-    const refused = (key) => theirs.skipped.some((each) => each.key === key || each.key === "config" && key.startsWith("config/"));
-    const heavy = wanted(now.items, theirs.items, !theirs.met.includes(now.id)).filter((key) => !refused(key));
-    const light = news.filter((key) => !heavy.includes(key) && !refused(key));
-    const calls = [...light.length > 0 || !theirs.met.includes(now.id) ? [{ keys: light, full: false }] : [], ...batches(heavy, now.items).map((keys) => ({ keys, full: true }))];
+    const now = this.stored === before && received.changed.length + received.deleted.length + received.kept.length + received.skipped.length === 0 && mine.met.includes(theirs.id) ? mine : await this.state();
+    const calls = core("sync.handover", { mine: now, theirs });
     const unread = now.skipped.filter((each) => each.key === "config");
     const answers2 = [];
     for (const [at, { keys, full }] of calls.entries()) {
       const state = { ...now, skipped: unread, items: Object.fromEntries(keys.map((key) => [key, now.items[key]])) };
-      answers2.push(await this.ask(computer, "sync.receive", { state, contents: full ? await this.content(keys) : {}, more: at < calls.length - 1 }, 6e4));
+      answers2.push(await this.ask(computer, "sync.receive", { state, contents: full ? await this.content(keys, hashesOf(now, keys)) : {}, more: at < calls.length - 1 }, 6e4));
     }
     const sent = answers2.reduce((all2, each) => ({ changed: [...all2.changed, ...each.changed], deleted: [...all2.deleted, ...each.deleted], kept: [...all2.kept, ...each.kept], skipped: [...all2.skipped, ...each.skipped], missing: [.../* @__PURE__ */ new Set([...all2.missing, ...each.missing])] }), NONE);
     const stayed = /* @__PURE__ */ new Map();
-    const note = (list3, where) => {
-      for (const { key, why } of list3) if (!stayed.has(key) && !(RECORD.test(key.slice(5)) && stayed.has(`skill/${key.split("/")[2]}`))) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` });
+    const note = (list2, where) => {
+      for (const { key, why } of list2) if (!stayed.has(key) && !(isRecord(key.slice(5)) && stayed.has(`skill/${key.split("/")[2]}`))) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` });
     };
     note(now.skipped, "");
     note(theirs.skipped, `on ${computer.name}`);
@@ -6021,59 +5985,55 @@ var Sync = class {
   }
   // One at a time per data folder, however many project folders have the plugin open.
   alone(work) {
-    const next = (running.locks.get(this.data) ?? Promise.resolve()).catch(() => {
-    }).then(work);
-    running.locks.set(this.data, next);
-    return next;
+    return inLine(() => running.locks.get(this.data), (next) => void running.locks.set(this.data, next))(work);
   }
   async load() {
-    const text2 = await readFile7(join13(this.data, "sync.json"), "utf8").catch(ifMissing(null));
+    const path = join14(this.data, "sync.json");
+    const blank = { id: randomUUID6(), met: [], items: {}, pending: [] };
+    const read2 = () => readFile7(path, "utf8").catch(ifMissing(null));
+    let text2 = await read2();
+    if (text2 === null) {
+      await writeAtomic(path, JSON.stringify(blank), { mode: 384, fresh: true }).catch((error) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+      text2 = await read2();
+    }
+    this.stored = text2;
     try {
       if (text2 !== null) return JSON.parse(text2);
     } catch {
     }
-    return { id: randomUUID5(), met: [], items: {}, pending: [] };
+    return blank;
   }
-  save(saved) {
-    return writeAtomic(join13(this.data, "sync.json"), JSON.stringify(saved), 384);
+  async save(saved) {
+    const text2 = JSON.stringify(saved);
+    if (text2 === this.stored) return;
+    await writeAtomic(join14(this.data, "sync.json"), text2, { mode: 384 });
+    this.stored = text2;
   }
   /** Backs an item up and rewrites it, unless the user changed it since the round looked. */
   async replace(saved, key, seen, backup, files) {
+    const kept = await this.keep(backup, key);
     const pending = saved.pending.includes(key);
     if (!pending) saved.pending.push(key);
     await this.save(saved);
-    await this.keep(backup, key);
     const now = await this.look(saved, key);
     if (now.found.get(key)?.hash !== seen || now.skipped.has(key)) {
       if (!pending) saved.pending = saved.pending.filter((each) => each !== key);
       return false;
     }
-    await this.writeFiles(key, files);
-    return true;
+    const written2 = await this.writeFiles(key, files, seen === void 0, kept, backup);
+    if (!written2 && !pending) saved.pending = saved.pending.filter((each) => each !== key);
+    return written2;
   }
-  end(saved, key, item2) {
-    saved.items[key] = item2;
+  end(saved, key, item) {
+    saved.items[key] = item;
     saved.pending = saved.pending.filter((each) => each !== key);
   }
   /** Notes what the user changed since the last look. */
-  async record(saved, { found: found2, skipped, hollow: empty, config, gone }) {
-    for (const key of [...saved.pending]) {
-      if (found2.has(key) || skipped.has(key) || gone) continue;
-      delete saved.items[key];
-      saved.pending = saved.pending.filter((each) => each !== key);
-    }
-    if (gone) {
-      for (const [key, old] of Object.entries(saved.items)) if (!old.deleted) delete saved.items[key];
-    }
-    for (const [key, { hash, mtime, size }] of found2) {
-      const old = saved.items[key];
-      if (saved.pending.includes(key) || old !== void 0 && !old.deleted && (old.seen ?? old.hash) === hash) continue;
-      saved.items[key] = { hash, size, deleted: false, origin: saved.id, time: old === void 0 ? Math.min(Math.round(mtime), Date.now()) : after2(old.time, Math.round(mtime)) };
-    }
-    for (const [key, old] of Object.entries(saved.items)) {
-      if (old.deleted || found2.has(key) || saved.pending.includes(key) || skipped.has(key) || empty.has(key) || key.startsWith("config/") && config === null) continue;
-      saved.items[key] = { hash: "", size: 0, deleted: true, origin: saved.id, time: after2(old.time) };
-    }
+  async record(saved, { found: found2, skipped, hollow, config, gone }) {
+    const here = Object.fromEntries([...found2].map(([key, { hash, mtime, size }]) => [key, { hash, mtime, size }]));
+    Object.assign(saved, core("sync.record", { id: saved.id, items: saved.items, pending: saved.pending, found: here, skipped: [...skipped.keys()], outOfReach: [...hollow], unreadConfig: config === null, gone, now: Date.now() }));
     await this.save(saved);
   }
   async scan() {
@@ -6082,17 +6042,17 @@ var Sync = class {
     await this.addFile(scan2, "AGENTS.md");
     for (const folder of ["agent", "agents", "command", "commands"]) {
       const walk = async (path) => {
-        const info = await lstat3(join13(this.config, path)).catch(ifMissing(null));
+        const info = await lstat3(join14(this.config, path)).catch(ifMissing(null));
         if (info?.isSymbolicLink()) {
           for (const key of [`file/${path}`, ...Object.keys(saved.items).filter((each) => each.startsWith(`file/${path}/`))]) scan2.skipped.set(key, "its folder is a link");
           return;
         }
         if (!info?.isDirectory()) return this.addFile(scan2, path);
-        for (const entry of await readdir3(join13(this.config, path))) await walk(`${path}/${entry}`);
+        for (const entry of await readdir3(join14(this.config, path))) await walk(`${path}/${entry}`);
       };
       await walk(folder);
     }
-    const skills = join13(this.config, "skills");
+    const skills = join14(this.config, "skills");
     if ((await lstat3(skills).catch(ifMissing(null)))?.isSymbolicLink()) for (const key of ["skill/*", ...Object.keys(saved.items).filter((each) => /^(skill|file\/skills)\//.test(each))]) scan2.skipped.set(key, "the skills folder is a link");
     else for (const entry of await readdir3(skills, { withFileTypes: true }).catch(ifMissing([]))) {
       const key = `skill/${entry.name}`;
@@ -6116,39 +6076,39 @@ var Sync = class {
     return scan2;
   }
   async blank() {
-    return { found: /* @__PURE__ */ new Map(), skipped: /* @__PURE__ */ new Map(), hollow: /* @__PURE__ */ new Set(), config: null, gone: await stat6(this.config).catch(ifMissing(null)) === null };
+    return { found: /* @__PURE__ */ new Map(), skipped: /* @__PURE__ */ new Map(), hollow: /* @__PURE__ */ new Set(), config: null, gone: await stat7(this.config).catch(ifMissing(null)) === null };
   }
   /** One file or skill, looked at again. */
   async look(saved, key) {
     const scan2 = await this.blank();
     if (key.startsWith("file/")) await this.addFile(scan2, key.slice(5));
-    else if ((await lstat3(join13(this.config, "skills", key.slice(6))).catch(ifMissing(null)))?.isDirectory()) await this.addSkill(scan2, key.slice(6));
+    else if ((await lstat3(join14(this.config, "skills", key.slice(6))).catch(ifMissing(null)))?.isDirectory()) await this.addSkill(scan2, key.slice(6));
     return scan2;
   }
   async addFile(scan2, path) {
     const key = `file/${path}`;
     if (!validKey(key)) return;
-    const info = await lstat3(join13(this.config, path)).catch(ifMissing(null));
+    const info = await lstat3(join14(this.config, path)).catch(ifMissing(null));
     if (info === null) return;
     if (info.isSymbolicLink()) return void scan2.skipped.set(key, "it is a link");
     if (!info.isFile()) return;
     if (info.size > MAX_FILE2) return void scan2.skipped.set(key, "it is too large");
-    const bytes = await readFile7(join13(this.config, path));
-    if (leaks(bytes.toString("utf8"))) return void scan2.skipped.set(key, "it holds what looks like a key");
+    const bytes = await readFile7(join14(this.config, path));
+    if (core("secrets.leaks", bytes.toString("utf8"))) return void scan2.skipped.set(key, "it holds what looks like a key");
     scan2.found.set(key, { hash: hashFiles({ "": bytes }), mtime: info.mtimeMs, size: bytes.length, content: () => bytes.toString("base64") });
   }
   async addSkill(scan2, folder) {
     const key = `skill/${folder}`;
-    const skills = join13(this.config, "skills");
+    const skills = join14(this.config, "skills");
     const files = {};
     let size = 0;
     let mtime = 0;
     const walk = async (path) => {
-      mtime = Math.max(mtime, (await lstat3(join13(skills, folder, path))).mtimeMs);
-      for (const inside of await readdir3(join13(skills, folder, path), { withFileTypes: true })) {
+      mtime = Math.max(mtime, (await lstat3(join14(skills, folder, path))).mtimeMs);
+      for (const inside of await readdir3(join14(skills, folder, path), { withFileTypes: true })) {
         const name = path === "" ? inside.name : `${path}/${inside.name}`;
         if (inside.isDirectory() ? PRIVATE_FOLDER.test(inside.name) : isPrivate2(name)) continue;
-        if (!safePath(name)) return `${name} has a name other systems refuse`;
+        if (!isSafeRelPath(name)) return `${name} has a name other systems refuse`;
         if (inside.isSymbolicLink()) return `${name} is a link`;
         if (inside.isDirectory()) {
           const why2 = await walk(name);
@@ -6156,12 +6116,12 @@ var Sync = class {
           continue;
         }
         if (!inside.isFile()) continue;
-        const info = await lstat3(join13(skills, folder, name));
+        const info = await lstat3(join14(skills, folder, name));
         size += info.size;
         mtime = Math.max(mtime, info.mtimeMs);
         if (info.size > MAX_FILE2 || size > MAX_ITEM || Object.keys(files).length >= MAX_ENTRIES) return "it is too large";
-        files[name] = await readFile7(join13(skills, folder, name));
-        if (leaks(files[name].toString("utf8"))) return `${name} holds what looks like a key`;
+        files[name] = await readFile7(join14(skills, folder, name));
+        if (core("secrets.leaks", files[name].toString("utf8"))) return `${name} holds what looks like a key`;
       }
     };
     const why = await walk("");
@@ -6172,7 +6132,7 @@ var Sync = class {
     const files = [];
     try {
       for (const name of ["opencode.json", "opencode.jsonc"]) {
-        const path = join13(this.config, name);
+        const path = join14(this.config, name);
         const info = await lstat3(path).catch(ifMissing(null));
         if (info === null) continue;
         if (info.isSymbolicLink()) throw new Error("it is a link");
@@ -6183,46 +6143,38 @@ var Sync = class {
         for (const [key, value] of Object.entries(values)) {
           if (!validKey(`config/${key}`)) continue;
           for (const set of [scan2.found, scan2.skipped, scan2.hollow]) set.delete(`config/${key}`);
-          const { value: shared4, held: held2 } = share(key, value);
+          const { hidden, value: shared3, held: held2, left: left2, hollow } = share(key, value);
           const before = saved.items[`config/${key}`];
-          if (shared4 === HIDDEN) scan2.skipped.set(`config/${key}`, OWN.has(key) ? "each computer has its own" : "it holds what looks like a key");
-          else if (held2.length > 0 && hollow(shared4) && (before === void 0 ? held2.every((each) => each.whole) : before.deleted)) scan2.hollow.add(`config/${key}`);
-          else scan2.found.set(`config/${key}`, { hash: hashValue(shared4), mtime: info.mtimeMs, size: JSON.stringify(shared4).length, left: held2.filter((each) => !(isPlugins(each.path.slice(0, 1)) && each.whole && isLocalPlugin(each.value)) && !each.path.some((name2) => looksSecret(name2) || leaks(name2))).map(({ path: at, whole }) => ({ path: at, whole })), content: () => shared4 });
+          if (hidden) scan2.skipped.set(`config/${key}`, OWN.has(key) ? "each computer has its own" : "it holds what looks like a key");
+          else if (held2.length > 0 && hollow && (before === void 0 ? held2.every((each) => each.whole) : before.deleted)) scan2.hollow.add(`config/${key}`);
+          else scan2.found.set(`config/${key}`, { hash: hashValue(shared3), mtime: info.mtimeMs, size: JSON.stringify(shared3).length, left: left2, content: () => shared3 });
         }
       }
     } catch (error) {
       for (const key of [...scan2.found.keys()].filter((each) => each.startsWith("config/"))) scan2.found.delete(key);
-      scan2.skipped.set("config", error instanceof SyntaxError ? "the config file has a syntax error" : error instanceof Error ? error.message : String(error));
+      scan2.skipped.set("config", error instanceof SyntaxError ? "the config file has a syntax error" : said(error));
       return;
     }
-    if (!scan2.gone && files.length === 0 && Object.entries(saved.items).some(([key, item2]) => key.startsWith("config/") && !item2.deleted)) {
+    if (!scan2.gone && files.length === 0 && Object.entries(saved.items).some(([key, item]) => key.startsWith("config/") && !item.deleted)) {
       scan2.skipped.set("config", "the config file is gone");
       return;
     }
     scan2.config = files;
   }
   /** Changes one key in the texts to be written, and says what this computer then shares of it. */
-  editConfig(files, key, shared4, left2) {
-    if (files.length === 0) files.push({ path: join13(this.config, "opencode.jsonc"), text: "{}\n", original: "", values: {} });
-    const file = files.findLast((each) => Object.hasOwn(each.values, key)) ?? files.at(-1);
-    const held2 = Object.hasOwn(file.values, key) ? share(key, file.values[key]).held : [];
-    const theirs = left2.map((each) => ({ ...each, value: find(file.values, each.path) })).filter(({ path, value: value2 }) => value2 !== void 0 && !held2.some((each) => isDeepStrictEqual(each.path, path)));
-    const whole = held2.filter((each) => each.whole);
-    const only = (own) => own.length > 0 ? restore(isPlugins([key]) ? [] : {}, own) : void 0;
-    const value = shared4 !== void 0 ? restore(shared4, [...held2, ...theirs]) : only(whole);
-    file.text = editJsonc(file.text, key, value);
-    if (shared4 === void 0) {
-      for (const each of files) if (each !== file && Object.hasOwn(each.values, key)) each.text = editJsonc(each.text, key, only(share(key, each.values[key]).held.filter((one) => one.whole)));
-    }
-    return hashValue(share(key, value ?? null).value);
+  editConfig(files, key, shared3, left2) {
+    if (files.length === 0) files.push({ path: join14(this.config, "opencode.jsonc"), text: "{}\n", original: "", values: {} });
+    const { texts, shared: now } = core("secrets.takeIn", { files: files.map(({ text: text2, values }) => ({ text: text2, values })), key, gone: shared3 === void 0, value: shared3 ?? null, left: left2 });
+    for (const [at, file] of files.entries()) file.text = texts[at];
+    return hashValue(now.value);
   }
   /** False, with nothing written, when a file is no longer what was read. */
   async writeConfig(files, backup) {
     for (const file of files) if (await readFile7(file.path, "utf8").catch(ifMissing("")) !== file.original) return false;
     for (const file of files) {
       if (file.original !== "") {
-        await mkdir4(backup, { recursive: true });
-        await copyFile2(file.path, join13(backup, basename9(file.path)));
+        await mkdir5(backup, { recursive: true });
+        await copyFile3(file.path, join14(backup, basename9(file.path)));
       }
       await writeAtomic(file.path, file.text);
     }
@@ -6231,74 +6183,78 @@ var Sync = class {
   place(key) {
     return key.startsWith("skill/") ? `skills/${key.slice(6)}` : key.slice(5);
   }
+  /** Copies an item to the backups, and says which files that were. */
   async keep(backup, key) {
-    const place = this.place(key);
-    for (const path of await this.files(place)) {
-      await mkdir4(dirname9(join13(backup, path)), { recursive: true });
-      await copyFile2(join13(this.config, path), join13(backup, path));
+    const paths = await this.files(this.place(key));
+    for (const path of paths) {
+      await mkdir5(dirname10(join14(backup, path)), { recursive: true });
+      await copyFile3(join14(this.config, path), join14(backup, path));
     }
+    return new Set(paths);
   }
   /** Every file at a place, private ones too. */
   async files(place) {
-    const info = await lstat3(join13(this.config, place)).catch(ifMissing(null));
+    const info = await lstat3(join14(this.config, place)).catch(ifMissing(null));
     if (info?.isFile()) return [place];
     if (!info?.isDirectory()) return [];
-    return (await Promise.all((await readdir3(join13(this.config, place))).filter((name) => !PRIVATE_FOLDER.test(name)).map((name) => this.files(`${place}/${name}`)))).flat();
+    return (await Promise.all((await readdir3(join14(this.config, place))).filter((name) => !PRIVATE_FOLDER.test(name)).map((name) => this.files(`${place}/${name}`)))).flat();
   }
-  /** Makes an item hold exactly these files, apart from the private ones, which are this computer's own. */
-  async writeFiles(key, files) {
+  /**
+   * Makes an item hold exactly these files, apart from the private ones, which are this computer's own. `fresh`: there
+   * was none. `kept`: the files that are in `backup`, and only those are replaced. False, with everything as it was,
+   * when the user made one of the others meanwhile.
+   */
+  async writeFiles(key, files, fresh, kept, backup) {
     const place = this.place(key);
     const at = (name) => name === "" ? place : `${place}/${name}`;
-    const wanted2 = new Set(Object.keys(files).map(at));
-    for (const path of wanted2) await guard(this.config, path);
+    const wanted = new Set(Object.keys(files).map(at));
+    for (const path of wanted) await guard(this.config, path);
     await guard(this.config, place);
-    for (const path of await this.files(place)) {
-      if (wanted2.has(path) || isPrivate2(path.slice(place.length + 1) || path)) continue;
-      await rm4(join13(this.config, path));
-      if (RECORD.test(path)) await rmdir2(join13(this.config, dirname9(path))).catch(() => {
+    const all2 = await this.files(place);
+    if (all2.some((path) => wanted.has(path) && !kept.has(path))) return false;
+    const there = all2.filter((path) => !isPrivate2(path.slice(place.length + 1) || path));
+    if (fresh && there.some((path) => !isRecord(path))) return false;
+    const gone = [];
+    for (const path of there) {
+      if (wanted.has(path) || !kept.has(path)) continue;
+      await rm5(join14(this.config, path));
+      gone.push(path);
+      if (isRecord(path)) await rmdir2(join14(this.config, dirname10(path))).catch(() => {
       });
-      for (let folder = dirname9(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname9(folder)) if (!await rmdir2(join13(this.config, folder)).then(() => true, () => false)) break;
+      for (let folder = dirname10(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname10(folder)) if (!await rmdir2(join14(this.config, folder)).then(() => true, () => false)) break;
     }
-    for (const [name, bytes] of Object.entries(files)) await writeAtomic(join13(this.config, at(name)), bytes);
+    const made = [];
+    for (const [name, bytes] of Object.entries(files).sort(([one], [other]) => Number(kept.has(at(one))) - Number(kept.has(at(other))))) {
+      const path = join14(this.config, at(name)), added = !kept.has(at(name));
+      try {
+        await writeAtomic(path, bytes, { fresh: added });
+        made.push([path, bytes]);
+      } catch (error) {
+        if (!added || error.code !== "EEXIST") throw error;
+        for (const [mine, was] of made) {
+          if (!(await readFile7(mine).catch(() => null))?.equals(was)) continue;
+          await rm5(mine, { force: true });
+          for (let folder = dirname10(mine); folder.length >= join14(this.config, place).length; folder = dirname10(folder)) if (!await rmdir2(folder).then(() => true, () => false)) break;
+        }
+        for (const path2 of gone) {
+          await mkdir5(dirname10(join14(this.config, path2)), { recursive: true });
+          await copyFile3(join14(backup, path2), join14(this.config, path2), constants4.COPYFILE_EXCL).catch((problem2) => {
+            if (problem2.code !== "EEXIST") throw problem2;
+          });
+        }
+        return false;
+      }
+    }
+    return true;
   }
 };
-function checked(input) {
-  if (!plain2(input) || typeof input.id !== "string" || input.id === "" || !plain2(input.items) || !Array.isArray(input.met)) throw new Error("That computer's OPopencode sent something this one doesn't understand");
-  const items = {};
-  for (const [key, item2] of Object.entries(input.items)) {
-    if (!validKey(key) || !plain2(item2) || typeof item2.hash !== "string" || typeof item2.origin !== "string" || typeof item2.deleted !== "boolean") continue;
-    if (!Number.isSafeInteger(item2.time) || item2.time < 0 || item2.time > 864e13) continue;
-    items[key] = { hash: item2.hash, origin: item2.origin, deleted: item2.deleted, time: item2.time, size: Number(item2.size) || 0, ...Array.isArray(item2.left) ? { left: item2.left.filter((each) => plain2(each) && Array.isArray(each.path) && !each.path.includes("__proto__")).map((each) => ({ path: each.path.map(String), whole: each.whole === true })) } : {} };
-  }
-  return { id: input.id, met: input.met.map(String), items, skipped: Array.isArray(input.skipped) ? input.skipped.filter(plain2).map(({ key, why }) => ({ key: String(key), why: String(why) })) : [] };
-}
-function wanted(there, here, first2) {
-  return Object.entries(there).filter(([key, item2]) => {
-    const mine = here[key];
-    if (item2.deleted || mine !== void 0 && !mine.deleted && mine.hash === item2.hash) return false;
-    return newer2(item2, mine) || first2 && key.startsWith("config/") && !mine.deleted;
-  }).map(([key]) => key);
-}
-function batches(keys, items) {
-  const all2 = [];
-  let size = Infinity;
-  for (const key of keys) {
-    if (size + items[key].size > MAX_ITEM) {
-      all2.push([]);
-      size = 0;
-    }
-    all2.at(-1).push(key);
-    size += items[key].size;
-  }
-  return all2;
-}
 function decode(key, content) {
-  const entries = key.startsWith("skill/") ? plain2(content) ? Object.entries(content) : [] : [["", content]];
+  const entries = key.startsWith("skill/") ? plain(content) ? Object.entries(content) : [] : [["", content]];
   if (entries.length === 0 || entries.length > MAX_ENTRIES) throw new Error("it is empty or too large");
   let size = 0;
   return Object.fromEntries(entries.map(([name, text2]) => {
     if (typeof text2 !== "string") throw new Error("it isn't readable");
-    if (key.startsWith("skill/") && (!safePath(name) || isPrivate2(name))) throw new Error(`${name} isn't a path a skill may write`);
+    if (key.startsWith("skill/") && (!isSafeRelPath(name) || isPrivate2(name))) throw new Error(`${name} isn't a path a skill may write`);
     const bytes = Buffer.from(text2, "base64");
     size += bytes.length;
     if (bytes.length > MAX_FILE2 || size > MAX_ITEM) throw new Error("it is too large");
@@ -6344,15 +6300,9 @@ function rateLimit(response) {
 var compareLex = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 var asciiLower = (text2) => text2.replace(/[A-Z]/g, (letter) => String.fromCharCode(letter.charCodeAt(0) + 32));
 var eqIgnoreAsciiCase = (a, b) => a.length === b.length && asciiLower(a) === asciiLower(b);
-var messageOf = (error) => error instanceof Error ? error.message : String(error);
 var sha256 = (bytes) => createHash6("sha256").update(bytes).digest("hex");
-var plain3 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-function safeName2(name) {
-  return name.length > 0 && name.length <= 200 && !/^\.{1,2}$|[\\/:*?"<>|\u0000-\u001f]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(name);
-}
-function validSkillName(name) {
-  return name.length > 0 && name.length <= 128 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && !name.includes("..") && safeName2(name);
-}
+var safeName = (name) => core("names.safe", name);
+var validSkillName = (name) => core("names.skill", name);
 function validRepoSegment(part) {
   return part.length > 0 && part.length <= 100 && part !== "." && part !== ".." && !part.includes("..") && /^[A-Za-z0-9._-]+$/.test(part);
 }
@@ -6379,8 +6329,8 @@ function parseGitHubInput(input) {
   const raw = input.trim();
   if (raw === "") return null;
   if (!raw.includes("://") && !/^(?:www\.)?github\.com\//i.test(raw) && !/^git@github\.com:/i.test(raw)) {
-    const plain4 = raw.replace(/\.git$/i, "");
-    return validSource(plain4) ? { source: plain4, path: "", fromUrl: false } : null;
+    const plain3 = raw.replace(/\.git$/i, "");
+    return validSource(plain3) ? { source: plain3, path: "", fromUrl: false } : null;
   }
   const ssh = /^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(raw);
   if (ssh) {
@@ -6442,24 +6392,12 @@ function parseGitHubInput(input) {
   if (!isSafeRelPath(path)) return null;
   return { source, path, fromUrl: true };
 }
-function isSafeRelPath(path) {
-  if (typeof path !== "string" || path === "" || path.length > 400 || path.includes("\\") || path.includes("\0")) return false;
-  if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) return false;
-  return path.split("/").every(safeName2);
-}
+var isSafeRelPath = (path) => typeof path === "string" && core("names.path", path);
 function folderName(entry) {
   for (const candidate of [entry.name, entry.skillId]) if (validSkillName(candidate)) return candidate;
   return null;
 }
-function percentEncode(input) {
-  const bytes = Buffer.from(input, "utf8");
-  let out = "";
-  for (const byte of bytes) {
-    const safe = byte >= 48 && byte <= 57 || byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122 || byte === 45 || byte === 95 || byte === 46 || byte === 126;
-    out += safe ? String.fromCharCode(byte) : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
-  }
-  return out;
-}
+var percentEncode = (text2) => encodeURIComponent(text2.toWellFormed()).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
 var BLOCK_SCALARS = /* @__PURE__ */ new Set([">", ">-", ">+", "|", "|-", "|+"]);
 function unquoteYaml(raw) {
   for (const quote of ['"', "'"]) if (raw.length >= 2 && raw.startsWith(quote) && raw.endsWith(quote)) return raw.slice(1, -1);
@@ -6545,18 +6483,18 @@ function decodeCatalogEntries(raw) {
   } catch {
     throw new Error("skills.sh sent something unexpected.");
   }
-  if (!plain3(parsed)) throw new Error("skills.sh sent something unexpected.");
-  const list3 = parsed["skills"];
-  if (list3 === void 0) return [];
-  if (!Array.isArray(list3)) throw new Error("skills.sh sent something unexpected.");
-  if (list3.length > 500) throw new Error("skills.sh sent too many results.");
-  return list3.flatMap((item2) => {
-    if (!plain3(item2)) return [];
-    const { source, skillId, name } = item2;
+  if (!plain(parsed)) throw new Error("skills.sh sent something unexpected.");
+  const list2 = parsed["skills"];
+  if (list2 === void 0) return [];
+  if (!Array.isArray(list2)) throw new Error("skills.sh sent something unexpected.");
+  if (list2.length > 500) throw new Error("skills.sh sent too many results.");
+  return list2.flatMap((item) => {
+    if (!plain(item)) return [];
+    const { source, skillId, name } = item;
     if (typeof source !== "string" || typeof skillId !== "string" || typeof name !== "string") return [];
     if (!validSource(source) || !validSkillName(skillId)) return [];
-    const installs = typeof item2["installs"] === "number" && Number.isFinite(item2["installs"]) && item2["installs"] >= 0 ? Math.floor(item2["installs"]) : 0;
-    return [{ source, skillId, name, installs, isOfficial: item2["isOfficial"] === true }];
+    const installs = typeof item["installs"] === "number" && Number.isFinite(item["installs"]) && item["installs"] >= 0 ? Math.floor(item["installs"]) : 0;
+    return [{ source, skillId, name, installs, isOfficial: item["isOfficial"] === true }];
   });
 }
 function decodeTree(raw) {
@@ -6566,14 +6504,14 @@ function decodeTree(raw) {
   } catch {
     throw new Error("GitHub sent something unexpected.");
   }
-  if (!plain3(parsed)) throw new Error("GitHub sent something unexpected.");
+  if (!plain(parsed)) throw new Error("GitHub sent something unexpected.");
   if (parsed["truncated"] === true) throw new Error("That repository is too large to list.");
   const tree = parsed["tree"];
   if (!Array.isArray(tree)) throw new Error("GitHub sent something unexpected.");
   if (tree.length > MAX_TREE_ENTRIES) throw new Error("That repository has too many files to list.");
-  return tree.map((item2) => {
-    if (!plain3(item2) || typeof item2["path"] !== "string" || typeof item2["type"] !== "string") throw new Error("GitHub sent something unexpected.");
-    return { path: item2["path"], type: item2["type"], mode: typeof item2["mode"] === "string" ? item2["mode"] : "100644", ...typeof item2["sha"] === "string" ? { sha: item2["sha"] } : {} };
+  return tree.map((item) => {
+    if (!plain(item) || typeof item["path"] !== "string" || typeof item["type"] !== "string") throw new Error("GitHub sent something unexpected.");
+    return { path: item["path"], type: item["type"], mode: typeof item["mode"] === "string" ? item["mode"] : "100644", ...typeof item["sha"] === "string" ? { sha: item["sha"] } : {} };
   });
 }
 function packageDir(path) {
@@ -6645,11 +6583,11 @@ function locateSkillFiles(source, entries, skillId, folder) {
     chosen = candidates[0];
     if (!named(chosen) && candidates.length > 1) return null;
   }
-  const elsewhere = (path) => chosen === "" && candidates.some((dir) => dir !== "" && path.startsWith(`${dir}/`));
+  const elsewhere2 = (path) => chosen === "" && candidates.some((dir) => dir !== "" && path.startsWith(`${dir}/`));
   const files = [];
   const seen = /* @__PURE__ */ new Set();
   for (const entry of entries) {
-    if (entry.type !== "blob" || elsewhere(entry.path)) continue;
+    if (entry.type !== "blob" || elsewhere2(entry.path)) continue;
     let rel;
     if (chosen === "") rel = entry.path;
     else if (entry.path.startsWith(`${chosen}/`)) rel = entry.path.slice(chosen.length + 1);
@@ -6664,7 +6602,7 @@ function locateSkillFiles(source, entries, skillId, folder) {
   if (!seen.has("SKILL.md")) return null;
   return { prefix: chosen, files };
 }
-var isRule = (value) => plain3(value) && typeof value.action === "string" && typeof value.resource === "string" && typeof value.effect === "string";
+var isRule = (value) => plain(value) && typeof value.action === "string" && typeof value.resource === "string" && typeof value.effect === "string";
 function wildcard(pattern, value) {
   if (!pattern.includes("*")) return eqIgnoreAsciiCase(pattern, value);
   const source = pattern.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*");
@@ -6676,7 +6614,7 @@ function isSkillOff(policies, id) {
   return off;
 }
 function within2(root, path) {
-  const rel = relative6(root, path);
+  const rel = relative7(root, path);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute3(rel);
 }
 function unreachable(label2, error) {
@@ -6690,7 +6628,7 @@ var ruled2 = (global, project) => [...[...project].reverse(), ...[...global].rev
 async function configDocs(folder, names, strict) {
   const docs = [];
   for (const rel of names) {
-    const path = join14(folder, ...rel.split("/"));
+    const path = join15(folder, ...rel.split("/"));
     const info = await lstat4(path).catch(() => null);
     if (info === null) continue;
     try {
@@ -6715,38 +6653,38 @@ async function configDocs(folder, names, strict) {
 async function scan(root) {
   const found2 = [];
   const queue2 = [{ dir: root, depth: 0, link: false }];
-  for (const item2 of queue2) {
+  for (const item of queue2) {
     const children = [];
-    for (const name of (await readdir4(item2.dir).catch(() => [])).sort(compareLex)) {
+    for (const name of (await readdir4(item.dir).catch(() => [])).sort(compareLex)) {
       if (name.startsWith(".") || FOLDERS.test(name)) continue;
-      const path = join14(item2.dir, name);
-      const own = await lstat4(path).catch(() => null);
-      const info = own?.isSymbolicLink() ? await stat7(path).catch(() => null) : own;
-      if (info) children.push({ name, path, folder: info.isDirectory(), link: item2.link || own.isSymbolicLink() });
+      const path = join15(item.dir, name);
+      const own2 = await lstat4(path).catch(() => null);
+      const info = own2?.isSymbolicLink() ? await stat8(path).catch(() => null) : own2;
+      if (info) children.push({ name, path, folder: info.isDirectory(), link: item.link || own2.isSymbolicLink() });
     }
-    const skill = children.find((child2) => !child2.folder && child2.name === "SKILL.md");
+    const skill = children.find((child) => !child.folder && child.name === "SKILL.md");
     if (skill) {
-      found2.push({ id: basename10(item2.dir), file: skill.path, link: skill.link });
+      found2.push({ id: basename10(item.dir), file: skill.path, link: skill.link });
       continue;
     }
-    for (const child2 of children) {
-      if (child2.folder) {
-        if (item2.depth < 6) queue2.push({ dir: child2.path, depth: item2.depth + 1, link: child2.link });
-      } else if (item2.depth === 0 && child2.name.endsWith(".md")) found2.push({ id: child2.name.slice(0, -3), file: child2.path, link: child2.link });
+    for (const child of children) {
+      if (child.folder) {
+        if (item.depth < 6) queue2.push({ dir: child.path, depth: item.depth + 1, link: child.link });
+      } else if (item.depth === 0 && child.name.endsWith(".md")) found2.push({ id: child.name.slice(0, -3), file: child.path, link: child.link });
     }
   }
   return found2;
 }
 async function upward(folder, home2) {
   const out = [];
-  for (let at = folder; at !== home2 && dirname10(at) !== at; at = dirname10(at)) {
+  for (let at = folder; at !== home2 && dirname11(at) !== at; at = dirname11(at)) {
     out.push(at);
-    if (await lstat4(join14(at, ".git")).catch(() => null) !== null) break;
+    if (await lstat4(join15(at, ".git")).catch(() => null) !== null) break;
   }
   return out.reverse();
 }
 function parseEntry(value) {
-  if (!plain3(value) || typeof value.source !== "string" || typeof value.skillId !== "string" || typeof value.name !== "string") throw new Error("Pick a skill from the catalog.");
+  if (!plain(value) || typeof value.source !== "string" || typeof value.skillId !== "string" || typeof value.name !== "string") throw new Error("Pick a skill from the catalog.");
   const entry = { source: value.source, skillId: value.skillId, name: value.name, installs: 0, isOfficial: false };
   if (value.ref !== void 0) {
     if (typeof value.ref !== "string" || !validRef(value.ref)) throw new Error("Invalid GitHub ref.");
@@ -6760,7 +6698,7 @@ async function readTextFile(path, limit) {
   return readFile8(path, "utf8").catch(() => null);
 }
 async function readMeta(dir) {
-  const text2 = await readTextFile(join14(dir, META), 64 * 1024);
+  const text2 = await readTextFile(join15(dir, META), 64 * 1024);
   if (text2 === null) return null;
   let value;
   try {
@@ -6768,9 +6706,9 @@ async function readMeta(dir) {
   } catch {
     return null;
   }
-  if (!plain3(value)) return null;
+  if (!plain(value)) return null;
   const { source, skillId, name, commit, ref, folder, files, installedAt } = value;
-  if (typeof source !== "string" || !validSource(source) || typeof skillId !== "string" || !validSkillName(skillId) || typeof name !== "string" || !validSkillName(name) || typeof commit !== "string" || !OID.test(commit) || !plain3(files)) return null;
+  if (typeof source !== "string" || !validSource(source) || typeof skillId !== "string" || !validSkillName(skillId) || typeof name !== "string" || !validSkillName(name) || typeof commit !== "string" || !OID.test(commit) || !plain(files)) return null;
   if (ref !== void 0 && (typeof ref !== "string" || !validRef(ref))) return null;
   const hashes = {};
   for (const [path, hash] of Object.entries(files)) {
@@ -6780,25 +6718,28 @@ async function readMeta(dir) {
   return { source, skillId, name, commit, ...ref === void 0 ? {} : { ref }, ...typeof folder === "string" ? { folder } : {}, files: hashes, installedAt: typeof installedAt === "number" ? installedAt : 0 };
 }
 async function stampOf(path) {
-  const info = await lstat4(path).catch(() => null);
-  if (!info?.isDirectory()) return info === null ? "" : `${info.ino} ${info.size} ${info.mtimeMs}`;
-  const names = (await readdir4(path)).filter((name) => !FOLDERS.test(name)).sort(compareLex);
-  return JSON.stringify(await Promise.all(names.map(async (name) => [name, await stampOf(join14(path, name))])));
+  const look2 = async (at) => {
+    const info = await lstat4(at).catch(() => null);
+    if (!info?.isDirectory()) return info === null ? "" : `${info.ino} ${info.size} ${info.mtimeMs}`;
+    const names = (await readdir4(at)).filter((name) => !FOLDERS.test(name)).sort(compareLex);
+    return Promise.all(names.map(async (name) => [name, await look2(join15(at, name))]));
+  };
+  return JSON.stringify(await look2(path));
 }
 var CHANGED = "It was changed meanwhile, so it was left alone. Try again.";
 var locate = (meta, entries) => (meta.folder === void 0 ? null : locateSkillFiles(meta.source, entries, meta.skillId, meta.folder)) ?? locateSkillFiles(meta.source, entries, meta.skillId);
 async function matchesInstalled(dir, expected) {
   const actual = {};
   const walk = async (rel) => {
-    const full = rel === "" ? dir : join14(dir, ...rel.split("/"));
+    const full = rel === "" ? dir : join15(dir, ...rel.split("/"));
     const info = await lstat4(full).catch(() => null);
     if (info === null || info.isSymbolicLink()) return false;
     if (info.isDirectory()) {
       const names = await readdir4(full).catch(() => null);
       if (names === null) return false;
-      for (const child2 of names) {
-        if (child2 === META || child2.startsWith(".opopencode-") || FOLDERS.test(child2)) continue;
-        if (!await walk(rel === "" ? child2 : `${rel}/${child2}`)) return false;
+      for (const child of names) {
+        if (child === META || child.startsWith(".opopencode-") || FOLDERS.test(child)) continue;
+        if (!await walk(rel === "" ? child : `${rel}/${child}`)) return false;
       }
       return true;
     }
@@ -6810,30 +6751,12 @@ async function matchesInstalled(dir, expected) {
     return true;
   };
   if (!await walk("")) return false;
-  const wanted2 = Object.keys(expected).sort(compareLex);
+  const wanted = Object.keys(expected).sort(compareLex);
   const got = Object.keys(actual).sort(compareLex);
-  return wanted2.length === got.length && wanted2.every((key, at) => key === got[at] && expected[key] === actual[key]);
+  return wanted.length === got.length && wanted.every((key, at) => key === got[at] && expected[key] === actual[key]);
 }
-async function writeAtomic2(path, text2) {
-  await mkdir5(dirname10(path), { recursive: true });
-  const temporary2 = join14(dirname10(path), `.opopencode-${randomUUID6()}.tmp`);
-  try {
-    await writeFile6(temporary2, text2);
-    for (let tries = 0; ; tries++) {
-      try {
-        await rename3(temporary2, path);
-        return;
-      } catch (error) {
-        if (tries === 10 || !["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw error;
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
-      }
-    }
-  } finally {
-    await rm5(temporary2, { force: true }).catch(() => {
-    });
-  }
-}
-var placing = globalThis.__opopencode_placing ??= { last: Promise.resolve() };
+var placing = queue("placing");
+var configuring = queue("config");
 var Skills = class {
   config;
   project;
@@ -6843,8 +6766,6 @@ var Skills = class {
   gh;
   /** Repositories only the user's own sign-in opens. */
   closed = /* @__PURE__ */ new Set();
-  /** One switch is written at a time, so two can't overwrite each other. */
-  switching = Promise.resolve();
   constructor(options) {
     this.home = options.home ?? process.env.OPENCODE_TEST_HOME ?? homedir13();
     this.discover = options.discover;
@@ -6862,7 +6783,7 @@ var Skills = class {
     try {
       return await this.search(query2);
     } catch (error) {
-      const empty = error instanceof Trouble ? { title: error.title, hint: error.hint, retry: error.retry } : { title: messageOf(error).replace(/\.$/, ""), hint: "Try again in a moment.", retry: true };
+      const empty = error instanceof Trouble ? { title: error.title, hint: error.hint, retry: error.retry } : { title: said(error).replace(/\.$/, ""), hint: "Try again in a moment.", retry: true };
       return { entries: [], empty };
     }
   }
@@ -6926,11 +6847,11 @@ var Skills = class {
     const old = input.replace === true ? (await this.installed({ scope, project })).findLast((each) => each.name === name) : void 0;
     if (old?.meta) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
     const before = old === void 0 ? void 0 : { path: old.path, stamp: await stampOf(old.path) };
-    const root = old === void 0 ? await this.installRoot(scope, project) : dirname10(old.path);
-    await mkdir5(root, { recursive: true }).catch((error) => {
-      throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`);
+    const root = old === void 0 ? await this.installRoot(scope, project) : dirname11(old.path);
+    await mkdir6(root, { recursive: true }).catch((error) => {
+      throw new Error(`Couldn't create the skills folder: ${said(error)}`);
     });
-    if (old?.path !== join14(root, name) && await lstat4(join14(root, name)).catch(() => null) !== null) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
+    if (old?.path !== join15(root, name) && await lstat4(join15(root, name)).catch(() => null) !== null) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
     const commit = await this.resolveRevision(entry.source, entry.ref);
     const entries = await this.tree(entry.source, commit);
     const located = locateSkillFiles(entry.source, entries, entry.skillId);
@@ -6947,8 +6868,8 @@ var Skills = class {
     if (scope === null) throw new Error("Choose whether to install the skills for everyone or for this project.");
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
     const root = await this.installRoot(scope, project);
-    await mkdir5(root, { recursive: true }).catch((error) => {
-      throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`);
+    await mkdir6(root, { recursive: true }).catch((error) => {
+      throw new Error(`Couldn't create the skills folder: ${said(error)}`);
     });
     const discovered = await this.repoSkills(parsed.source, parsed.ref, parsed.path);
     if (discovered.skills.length === 0) {
@@ -6964,7 +6885,7 @@ var Skills = class {
       const key = asciiLower(name);
       if (names.has(key)) throw new Error(`Several packages in ${parsed.source} would install to ${name}.`);
       names.add(key);
-      const final = join14(root, name);
+      const final = join15(root, name);
       const existing = await lstat4(final).catch(() => null);
       if (existing !== null) {
         const meta = existing.isDirectory() && !existing.isSymbolicLink() ? await readMeta(final) : null;
@@ -6991,43 +6912,43 @@ var Skills = class {
         const staged = await this.stage(parsed.source, discovered.commit, target.name, target.entry.skillId, located, root);
         prepared.push({ target, staging: staged.staging, files: staged.files, skillMd: staged.skillMd });
       }
-      for (const item2 of prepared) {
+      for (const item of prepared) {
         const meta = {
           source: parsed.source,
-          skillId: item2.target.entry.skillId,
-          name: item2.target.name,
+          skillId: item.target.entry.skillId,
+          name: item.target.name,
           commit: discovered.commit,
           ...parsed.ref === void 0 ? {} : { ref: parsed.ref },
-          files: item2.files,
+          files: item.files,
           installedAt: Date.now()
         };
-        await writeFile6(join14(item2.staging, META), JSON.stringify(meta, null, 2));
+        await writeFile6(join15(item.staging, META), JSON.stringify(meta, null, 2));
       }
       const done = [];
       try {
-        for (const item2 of prepared) {
-          await this.place(root, item2.target.name, item2.staging);
-          done.push(item2.target.name);
+        for (const item of prepared) {
+          await this.place(root, item.target.name, item.staging);
+          done.push(item.target.name);
         }
       } catch (error) {
-        for (const name of done) await rm5(join14(root, name), { recursive: true, force: true }).catch(() => {
+        for (const name of done) await rm6(join15(root, name), { recursive: true, force: true }).catch(() => {
         });
         throw error;
       }
       const policies = await this.rules(project);
-      return prepared.map((item2) => ({
-        name: item2.target.name,
-        description: parseFrontmatter(item2.skillMd)[1] ?? "",
+      return prepared.map((item) => ({
+        name: item.target.name,
+        description: parseFrontmatter(item.skillMd)[1] ?? "",
         scope,
         source: parsed.source,
         commit: discovered.commit,
         managed: true,
-        off: isSkillOff(policies, item2.target.name),
+        off: isSkillOff(policies, item.target.name),
         own: true,
         from: ""
       }));
     } finally {
-      for (const item2 of prepared) await rm5(item2.staging, { recursive: true, force: true }).catch(() => {
+      for (const item of prepared) await rm6(item.staging, { recursive: true, force: true }).catch(() => {
       });
     }
   }
@@ -7043,7 +6964,7 @@ var Skills = class {
     for (const [name, at] of skills) {
       const off = isSkillOff(rules2, name);
       if (!at.listed && !off) continue;
-      const meta = at.own && basename10(at.file) === "SKILL.md" ? await readMeta(dirname10(at.file)) : null;
+      const meta = at.own && basename10(at.file) === "SKILL.md" ? await readMeta(dirname11(at.file)) : null;
       out.set(name, {
         name,
         description: at.description ?? parseFrontmatter(await readTextFile(at.file, MAX_BYTES_PER_FILE) ?? "")[1] ?? "",
@@ -7067,7 +6988,7 @@ var Skills = class {
     if (at === void 0) throw new Error("That skill's text isn't available.");
     const markdown = at.content ?? await readTextFile(at.file, MAX_BYTES_PER_FILE);
     if (markdown === null) throw new Error("That skill's text can't be read.");
-    return { markdown, folder: at.file.startsWith("skill://") ? "" : this.short(dirname10(at.file)) };
+    return { markdown, folder: at.file.startsWith("skill://") ? "" : this.short(dirname11(at.file)) };
   }
   short(path) {
     return (path === this.home || path.startsWith(this.home + sep3) ? `~${path.slice(this.home.length)}` : path).replaceAll("\\", "/");
@@ -7075,25 +6996,25 @@ var Skills = class {
   /** Every skill by name, where OpenCode's wins over a folder read here, and later folders over earlier ones. */
   async everywhere(project) {
     const above = project === null ? [] : await upward(project, this.home);
-    const own = [
+    const own2 = [
       ...this.ownRoots("global", null).map((root) => ({ root, scope: "global" })),
       ...project === null ? [] : this.ownRoots("project", project).map((root) => ({ root, scope: "project" }))
     ];
-    const compat = [".claude", ".agents"].flatMap((folder) => [this.home, ...above].map((base2, index) => ({ root: join14(base2, folder, "skills"), scope: index === 0 ? "global" : "project" })));
+    const compat = [".claude", ".agents"].flatMap((folder) => [this.home, ...above].map((base2, index) => ({ root: join15(base2, folder, "skills"), scope: index === 0 ? "global" : "project" })));
     const parents = above.filter((folder) => folder !== project).flatMap((folder) => this.ownRoots("project", folder).map((root) => ({ root, scope: "project" })));
     const out = /* @__PURE__ */ new Map();
-    for (const [list3, mine] of [[compat, false], [parents, false], [own, true]]) {
-      for (const { root, scope } of list3) {
+    for (const [list2, mine] of [[compat, false], [parents, false], [own2, true]]) {
+      for (const { root, scope } of list2) {
         const linked = (await lstat4(root).catch(() => null))?.isSymbolicLink() === true;
-        for (const { id, file, link } of await scan(root)) {
-          const removable = mine && !link && !linked;
+        for (const { id, file, link: link2 } of await scan(root)) {
+          const removable = mine && !link2 && !linked;
           out.set(id, { file, scope, own: removable, from: removable ? "" : this.short(root), listed: this.discover === void 0 || mine });
         }
       }
     }
     for (const skill of await this.discover?.(project) ?? []) {
       const virtual = skill.path.startsWith("skill://");
-      if (!virtual && await stat7(skill.path).catch(() => null) === null) continue;
+      if (!virtual && await stat8(skill.path).catch(() => null) === null) continue;
       const known = out.get(skill.id);
       const same2 = known !== void 0 && resolve10(known.file) === resolve10(skill.path);
       out.set(skill.id, {
@@ -7103,7 +7024,7 @@ var Skills = class {
         content: skill.content,
         scope: same2 ? known.scope : project !== null && skill.path.startsWith(project + sep3) ? "project" : "global",
         own: same2 && known.own,
-        from: same2 ? known.from : virtual ? "OpenCode" : this.short(dirname10(dirname10(skill.path)))
+        from: same2 ? known.from : virtual ? "OpenCode" : this.short(dirname11(dirname11(skill.path)))
       });
     }
     return out;
@@ -7128,14 +7049,14 @@ var Skills = class {
         }
         head = await pending;
       } catch (error) {
-        errors.push({ name, error: messageOf(error) });
+        errors.push({ name, error: said(error) });
         continue;
       }
       if (recorded === null) {
         try {
           if (await this.adopt(path, meta, head, trees)) continue;
         } catch (error) {
-          errors.push({ name, error: messageOf(error) });
+          errors.push({ name, error: said(error) });
           continue;
         }
       }
@@ -7146,14 +7067,14 @@ var Skills = class {
   /** Sources that `npx skills` wrote down, for skills that were copied here without a record. Their `commit` is empty: what is installed isn't known. */
   async named() {
     const out = /* @__PURE__ */ new Map();
-    let lock5;
+    let lock;
     try {
-      lock5 = JSON.parse(await readTextFile(join14(this.home, ".agents", ".skill-lock.json"), MAX_BYTES_PER_FILE) ?? "null");
+      lock = JSON.parse(await readTextFile(join15(this.home, ".agents", ".skill-lock.json"), MAX_BYTES_PER_FILE) ?? "null");
     } catch {
       return out;
     }
-    for (const [name, each] of Object.entries(plain3(lock5) && plain3(lock5["skills"]) ? lock5["skills"] : {})) {
-      if (!plain3(each) || each["sourceType"] !== "github" || typeof each["source"] !== "string" || !validSource(each["source"]) || !validSkillName(name) || typeof each["skillPath"] !== "string") continue;
+    for (const [name, each] of Object.entries(plain(lock) && plain(lock["skills"]) ? lock["skills"] : {})) {
+      if (!plain(each) || each["sourceType"] !== "github" || typeof each["source"] !== "string" || !validSource(each["source"]) || !validSkillName(name) || typeof each["skillPath"] !== "string") continue;
       const folder = packageDir(each["skillPath"]);
       const skillId = folder ? folder.slice(folder.lastIndexOf("/") + 1) : name;
       const ref = each["ref"];
@@ -7171,7 +7092,7 @@ var Skills = class {
     const shas = new Map(entries.map((entry) => [entry.path, entry.sha]));
     const files = {};
     for (const rel of located.files) {
-      const path = join14(dir, ...rel.split("/"));
+      const path = join15(dir, ...rel.split("/"));
       const info = await lstat4(path).catch(() => null);
       if (!info?.isFile() || info.size > MAX_BYTES_PER_FILE) return false;
       const bytes = await readFile8(path);
@@ -7179,7 +7100,7 @@ var Skills = class {
       files[rel] = sha256(bytes);
     }
     if (!await matchesInstalled(dir, files)) return false;
-    await writeAtomic2(join14(dir, META), JSON.stringify({ ...meta, commit, files, installedAt: Date.now() }, null, 2));
+    await writeAtomic(join15(dir, META), JSON.stringify({ ...meta, commit, files, installedAt: Date.now() }, null, 2));
     return true;
   }
   /** The skills in OpenCode's own folders, with what was recorded when this plugin installed them. */
@@ -7189,9 +7110,9 @@ var Skills = class {
       const project = scope === "project" ? await this.findProject(input.project, true) : null;
       for (const root of this.ownRoots(scope, project)) {
         if ((await lstat4(root).catch(() => null))?.isSymbolicLink()) continue;
-        for (const { id, file, link } of await scan(root)) {
-          const single = basename10(file) !== "SKILL.md" || dirname10(file) === root;
-          if (!link) out.push({ name: id, scope, path: single ? file : dirname10(file), single, meta: single ? null : await readMeta(dirname10(file)) });
+        for (const { id, file, link: link2 } of await scan(root)) {
+          const single = basename10(file) !== "SKILL.md" || dirname11(file) === root;
+          if (!link2) out.push({ name: id, scope, path: single ? file : dirname11(file), single, meta: single ? null : await readMeta(dirname11(file)) });
         }
       }
     }
@@ -7222,7 +7143,7 @@ var Skills = class {
     const heads = /* @__PURE__ */ new Map();
     for (const target of targets) {
       const { name, path, meta } = target;
-      const root = dirname10(path);
+      const root = dirname11(path);
       try {
         const before = { path, stamp: await stampOf(path) };
         const key = `${meta.source}\0${meta.ref ?? ""}`;
@@ -7246,16 +7167,16 @@ var Skills = class {
             result.conflicts.push(name);
             continue;
           }
-          await writeFile6(join14(staged.staging, META), JSON.stringify({ source: meta.source, skillId: meta.skillId, name, commit, ...meta.ref === void 0 ? {} : { ref: meta.ref }, ...meta.folder === void 0 ? {} : { folder: located.prefix }, files: staged.files, installedAt: Date.now() }, null, 2));
+          await writeFile6(join15(staged.staging, META), JSON.stringify({ source: meta.source, skillId: meta.skillId, name, commit, ...meta.ref === void 0 ? {} : { ref: meta.ref }, ...meta.folder === void 0 ? {} : { folder: located.prefix }, files: staged.files, installedAt: Date.now() }, null, 2));
           await this.place(root, name, staged.staging, before);
           keep = true;
           result.updated.push(name);
         } finally {
-          if (!keep) await rm5(staged.staging, { recursive: true, force: true }).catch(() => {
+          if (!keep) await rm6(staged.staging, { recursive: true, force: true }).catch(() => {
           });
         }
       } catch (error) {
-        result.failures.push({ name, error: messageOf(error) });
+        result.failures.push({ name, error: said(error) });
       }
     }
     return result;
@@ -7263,22 +7184,22 @@ var Skills = class {
   /** Deletes a skill from OpenCode's own folder. Links are refused, never followed. */
   async remove(input = {}) {
     const name = typeof input.name === "string" ? input.name : "";
-    if (!safeName2(name) || name.startsWith(".")) throw new Error("Invalid skill name.");
+    if (!safeName(name) || name.startsWith(".")) throw new Error("Invalid skill name.");
     const scope = input.scope === "project" ? "project" : "global";
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
-    let removed = false;
+    const all2 = [];
     for (const root of this.ownRoots(scope, project)) {
       const linked = (await lstat4(root).catch(() => null))?.isSymbolicLink() === true;
-      for (const { id, file, link } of await scan(root)) {
-        if (id !== name) continue;
-        if (link || linked) throw new Error(`\u201C${name}\u201D is a link; remove it yourself.`);
-        const target = basename10(file) === "SKILL.md" ? dirname10(file) : file;
-        if (!within2(root, target)) continue;
-        await rm5(target, { recursive: true, force: true });
-        removed = true;
+      for (const { id, file, link: link2 } of await scan(root)) {
+        const target = basename10(file) === "SKILL.md" ? dirname11(file) : file;
+        if (id === name && within2(root, target)) all2.push({ target, file, link: link2 || linked });
       }
     }
-    if (!removed) throw new Error(`No skill named \u201C${name}\u201D is installed${scope === "project" ? " in this project" : ""}.`);
+    const shown = all2.length > 1 ? (await this.everywhere(project)).get(name)?.file : void 0;
+    const found2 = all2.find((each) => shown !== void 0 && resolve10(each.file) === resolve10(shown)) ?? all2.at(-1);
+    if (found2 === void 0) throw new Error(`No skill named \u201C${name}\u201D is installed${scope === "project" ? " in this project" : ""}.`);
+    if (found2.link) throw new Error(`\u201C${name}\u201D is a link; remove it yourself.`);
+    await rm6(found2.target, { recursive: true, force: true });
     return { name, scope };
   }
   /**
@@ -7286,10 +7207,7 @@ var Skills = class {
    * otherwise. OpenCode then leaves it out everywhere: its own tool, its instructions and the list lent to the others.
    */
   toggle(input = {}) {
-    const done = this.switching.then(() => this.flip(input));
-    this.switching = done.catch(() => {
-    });
-    return done;
+    return configuring(() => this.flip(input));
   }
   async flip(input) {
     const name = typeof input.name === "string" ? input.name : "";
@@ -7299,7 +7217,7 @@ var Skills = class {
     const project = await this.findProject(input.project, input.scope === "project");
     const global = await configDocs(this.config, GLOBAL_CONFIGS, true);
     const local = project === null ? [] : await configDocs(project, PROJECT_CONFIGS, true);
-    const fresh = (folder) => ({ path: join14(folder, "opencode.json"), text: "{}\n", policies: [] });
+    const fresh = (folder) => ({ path: join15(folder, "opencode.json"), text: "{}\n", policies: [] });
     if (global.length === 0) global.push(fresh(this.config));
     if (project !== null && local.length === 0) local.push(fresh(project));
     const docs = [...global, ...local];
@@ -7310,7 +7228,7 @@ var Skills = class {
     if (!on || isSkillOff(ruled2(global, local), name)) target.policies.push(rule2);
     if (isSkillOff(ruled2(global, local), name) === on && target !== global.at(-1)) global.at(-1).policies.push(rule2);
     for (const [at, doc] of docs.entries()) {
-      if (JSON.stringify(doc.policies) !== before[at]) await writeAtomic2(doc.path, editJsonc(doc.text, "policies", doc.policies.length === 0 ? void 0 : doc.policies));
+      if (JSON.stringify(doc.policies) !== before[at]) await writeAtomic(doc.path, editJsonc(doc.text, "policies", doc.policies.length === 0 ? void 0 : doc.policies));
     }
     return { name, off: !on };
   }
@@ -7319,13 +7237,13 @@ var Skills = class {
   }
   /** The two folder names OpenCode reads. */
   ownRoots(scope, project) {
-    const base2 = scope === "global" ? this.config : join14(project, ".opencode");
-    return [join14(base2, "skills"), join14(base2, "skill")];
+    const base2 = scope === "global" ? this.config : join15(project, ".opencode");
+    return [join15(base2, "skills"), join15(base2, "skill")];
   }
   /** Never into a linked folder: the files would land in whatever it points at, such as `~/.agents`. */
   async installRoot(scope, project) {
     const linked = async (path) => (await lstat4(path).catch(() => null))?.isSymbolicLink() === true;
-    for (const root of this.ownRoots(scope, project)) if (!await linked(root) && !(scope === "project" && await linked(dirname10(root)))) return root;
+    for (const root of this.ownRoots(scope, project)) if (!await linked(root) && !(scope === "project" && await linked(dirname11(root)))) return root;
     throw new Error("OpenCode's skills folder is a link, so nothing is installed into it.");
   }
   async findProject(value, required) {
@@ -7336,7 +7254,7 @@ var Skills = class {
     }
     if (typeof given !== "string" || !isAbsolute3(given)) throw new Error("Project folder must be an absolute path.");
     const folder = resolve10(given);
-    const info = await stat7(folder).catch(() => null);
+    const info = await stat8(folder).catch(() => null);
     if (info?.isDirectory() !== true) {
       if (required) throw new Error("That project folder doesn't exist.");
       return null;
@@ -7379,12 +7297,12 @@ var Skills = class {
         files: staged.files,
         installedAt: Date.now()
       };
-      await writeFile6(join14(staged.staging, META), JSON.stringify(meta, null, 2));
+      await writeFile6(join15(staged.staging, META), JSON.stringify(meta, null, 2));
       await this.place(root, name, staged.staging, old);
       const off = isSkillOff(await this.rules(project), name);
       return { name, description, scope, source: entry.source, commit, managed: true, off, own: true, from: "" };
     } finally {
-      await rm5(staged.staging, { recursive: true, force: true }).catch(() => {
+      await rm6(staged.staging, { recursive: true, force: true }).catch(() => {
       });
     }
   }
@@ -7407,7 +7325,7 @@ var Skills = class {
     try {
       advertisement = parseAdvertisement(body);
     } catch (error) {
-      throw new Error(`GitHub sent something unexpected for ${source}: ${messageOf(error)}`);
+      throw new Error(`GitHub sent something unexpected for ${source}: ${said(error)}`);
     }
     if (ref === void 0) {
       if (advertisement.head === null) throw new Error(`GitHub sent something unexpected for ${source}: the ref advertisement does not name HEAD`);
@@ -7429,11 +7347,11 @@ var Skills = class {
   }
   /** Downloads every file into a hidden temporary folder next to its final place. */
   async stage(source, commit, name, skillId, located, root) {
-    await mkdir5(root, { recursive: true }).catch((error) => {
-      throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`);
+    await mkdir6(root, { recursive: true }).catch((error) => {
+      throw new Error(`Couldn't create the skills folder: ${said(error)}`);
     });
-    const staging = join14(root, `.opopencode-staging-${randomUUID6()}`);
-    await mkdir5(staging, { recursive: true });
+    const staging = join15(root, `.opopencode-staging-${randomUUID7()}`);
+    await mkdir6(staging, { recursive: true });
     try {
       const files = {};
       let total = 0;
@@ -7445,34 +7363,32 @@ var Skills = class {
         if (total > MAX_BYTES_PER_SKILL) throw new Error(`Skill \u201C${name}\u201D is larger than ${MAX_BYTES_PER_SKILL / (1024 * 1024)} MiB.`);
         const dst = resolve10(staging, ...rel.split("/"));
         if (!within2(staging, dst) || !isSafeRelPath(rel)) throw new Error(`Refusing unsafe file path \u201C${rel}\u201D.`);
-        await mkdir5(dirname10(dst), { recursive: true });
+        await mkdir6(dirname11(dst), { recursive: true });
         await writeFile6(dst, body);
         files[rel] = sha256(body);
       }
-      const markdown = await readFile8(join14(staging, "SKILL.md")).catch(() => null);
+      const markdown = await readFile8(join15(staging, "SKILL.md")).catch(() => null);
       if (markdown === null) throw new Error(`The download for \u201C${skillId}\u201D has no SKILL.md.`);
       return { staging, files, skillMd: markdown.toString("utf8") };
     } catch (error) {
-      await rm5(staging, { recursive: true, force: true }).catch(() => {
+      await rm6(staging, { recursive: true, force: true }).catch(() => {
       });
       throw error;
     }
   }
   /** `old` is what it takes the place of, as it was when that was decided. */
   place(root, name, staging, old) {
-    const done = placing.last.then(() => this.swap(root, name, staging, old));
-    placing.last = done.catch(() => {
-    });
-    return done;
+    return placing(() => this.swap(root, name, staging, old));
   }
   async swap(root, name, staging, old) {
-    const final = join14(root, name);
+    const final = join15(root, name);
     if (old !== void 0 && await stampOf(old.path) !== old.stamp) throw new Error(CHANGED);
     const existing = await lstat4(final).catch(() => null);
     if (existing !== null && old?.path !== final) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
     if (existing?.isSymbolicLink()) throw new Error(`\u201C${name}\u201D is a link; remove it yourself.`);
+    if (existing !== null && await lstat4(join15(final, ".git")).catch(() => null) !== null) throw new Error(`\u201C${name}\u201D is a git project of its own, so it was left alone. Update it with git, or move it away first.`);
     if (existing !== null && !existing.isDirectory()) throw new Error(`A file named \u201C${name}\u201D is in the way.`);
-    const backup = join14(root, `.opopencode-old-${randomUUID6()}`);
+    const backup = join15(root, `.opopencode-old-${randomUUID7()}`);
     let moved = false;
     try {
       if (existing !== null) {
@@ -7486,11 +7402,11 @@ var Skills = class {
         });
         throw error;
       }
-      if (moved) await rm5(backup, { recursive: true, force: true }).catch(() => {
+      if (moved) await rm6(backup, { recursive: true, force: true }).catch(() => {
       });
-      else if (old !== void 0) await rm5(old.path, { force: true });
+      else if (old !== void 0) await rm6(old.path, { force: true });
     } catch (error) {
-      throw new Error(`Couldn't place \u201C${name}\u201D: ${messageOf(error)}`);
+      throw new Error(`Couldn't place \u201C${name}\u201D: ${said(error)}`);
     }
   }
   async get(url, label2, limit) {
@@ -7576,13 +7492,13 @@ ${lines.join("\n")}`;
 async function modelOutput(skill) {
   const head = [`<skill_content name="${skill.id}">`, `# Skill: ${skill.id}`, "", skill.content.trim()];
   if (skill.path.startsWith("skill://")) return [...head, "</skill_content>"].join("\n");
-  const folder = dirname10(skill.path);
+  const folder = dirname11(skill.path);
   const files = [];
   if (basename10(skill.path) === "SKILL.md") {
     const entries = await readdir4(folder, { recursive: true, withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      const path = join14(entry.parentPath, entry.name);
-      if (entry.isFile() && entry.name !== "SKILL.md" && entry.name !== META && !relative6(folder, path).split(sep3).some((part) => FOLDERS.test(part))) files.push(path);
+      const path = join15(entry.parentPath, entry.name);
+      if (entry.isFile() && entry.name !== "SKILL.md" && entry.name !== META && !relative7(folder, path).split(sep3).some((part) => FOLDERS.test(part))) files.push(path);
     }
   }
   return [
@@ -7600,20 +7516,20 @@ async function modelOutput(skill) {
 }
 
 // src/subagent.ts
-var SHOWN3 = 12;
+var SHOWN4 = 12;
 var ABOUT = [
   "Start another agent in a child session, on any model the user has in OpenCode, also of another provider.",
   'It always runs in the background: the call returns its sessionID at once, and a `<background-result kind="subagent">` message reaches you when it is done. Don\'t wait, poll or do its work meanwhile: go on with something else, or end your turn.',
   "A new one knows nothing of this chat, so put all it needs in the prompt."
 ].join("\n");
-function modelFor(models, wanted2) {
-  const [name, effort, ...more] = wanted2.split("#").map((each) => each.trim());
-  if (more.length > 0) throw new Error(`${wanted2} names more than one effort. Write provider/model#effort`);
+function modelFor(models, wanted) {
+  const [name, effort, ...more] = wanted.split("#").map((each) => each.trim());
+  if (more.length > 0) throw new Error(`${wanted} names more than one effort. Write provider/model#effort`);
   const names = models.map((model) => `${model.providerID}/${model.id}`);
   if (!names.includes(name)) {
     const words = name.toLowerCase().split(/[^a-z0-9.]+/).filter(Boolean);
     const near = words.length === 0 ? [] : names.filter((each) => words.every((word) => each.toLowerCase().includes(word)));
-    if (near.length > 0) throw new Error(`No model is called ${name}. Those with that in their name: ${near.slice(0, SHOWN3).join(", ")}${near.length > SHOWN3 ? `, and ${near.length - SHOWN3} more` : ""}`);
+    if (near.length > 0) throw new Error(`No model is called ${name}. Those with that in their name: ${near.slice(0, SHOWN4).join(", ")}${near.length > SHOWN4 ? `, and ${near.length - SHOWN4} more` : ""}`);
   }
   const { providerID, id, variant } = pickModel(models, null, name, effort || void 0);
   return `${providerID}/${id}${variant ? `#${variant}` : ""}`;
@@ -7648,8 +7564,8 @@ ${lines.join("\n")}`;
       sessionID: text("Only to send more to a subagent you started: the sessionID it was given")
     }, ["agent", "description", "prompt"]),
     async execute(input, call) {
-      const own = (await ctx.tool.list()).find((each) => each.id === "subagent");
-      if (own === void 0) throw new Error("OpenCode's subagent tool is off");
+      const own2 = (await ctx.tool.list()).find((each) => each.id === "subagent");
+      if (own2 === void 0) throw new Error("OpenCode's subagent tool is off");
       const { model, sessionID, ...task } = { ...input, model: input.model?.trim(), sessionID: input.sessionID?.trim() };
       const order = { ...task, ...model ? { model: modelFor(await all2(ctx.model), model) } : {}, ...sessionID ? { sessionID } : {} };
       const asks = call.metadata?.askFirst && (await startable(call.agent)).find((each) => each.id === input.agent)?.effect === "allow";
@@ -7659,498 +7575,9 @@ ${lines.join("\n")}`;
       going();
       if (asks) await assert(ctx, call, "subagent", [input.agent], order).catch(because);
       going();
-      return { content: (await own.execute(order, { ...call, progress: async () => {
+      return { content: (await own2.execute(order, { ...call, progress: async () => {
       } }).catch(because)).content };
     }
-  };
-}
-
-// src/updates.ts
-import { spawn as spawn4 } from "node:child_process";
-import { readFile as readFile9 } from "node:fs/promises";
-import { basename as basename11, join as join15 } from "node:path";
-import { fileURLToPath as fileURLToPath5 } from "node:url";
-var UPDATE_METHODS = ["updates.list", "updates.start", "updates.startAll", "updates.status", "updates.state", "updates.opencode", "updates.plugin"];
-var shared3 = globalThis.__opopencode_updates ??= { jobs: /* @__PURE__ */ new Map(), remotes: /* @__PURE__ */ new Map(), pulling: /* @__PURE__ */ new Map() };
-var LAST_KEY = "updates.last";
-var GIT_TTL = 3e4;
-var LATEST_TTL = 6e4;
-var OUTPUT_TAIL = 2e3;
-var CHOICES2 = ["all", "opencode", "plugin"];
-function newerVersion(current, latest) {
-  if (latest === "" || latest === current) return false;
-  const parts = (value) => value.replace(/^v/, "").split("-")[0].split(".").map((part) => /^\d+$/.test(part) ? Number(part) : NaN);
-  const [a, b] = [parts(current), parts(latest)];
-  if ([...a, ...b].some((part) => Number.isNaN(part))) return false;
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    const [x, y] = [a[i] ?? 0, b[i] ?? 0];
-    if (x !== y) return y > x;
-  }
-  return false;
-}
-var message = (error) => error instanceof Error ? error.message : String(error);
-var tail = (text2) => {
-  const clean = text2.trim();
-  return clean.length <= OUTPUT_TAIL ? clean : `\u2026${clean.slice(-(OUTPUT_TAIL - 1))}`;
-};
-var plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
-var firstLine = (text2) => text2.trim().split(/\r?\n/)[0] ?? "";
-async function defaultLatest(version, channel) {
-  const url = `https://opencode.ai/update/api/${encodeURIComponent(channel)}/cli/npm?current=${encodeURIComponent(version)}`;
-  const response = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(1e4) });
-  if (!response.ok) throw new Error(`OpenCode's update service answered ${response.status}`);
-  const data = await response.json();
-  return typeof data?.version === "string" ? data.version : null;
-}
-function opencodeCommand() {
-  const name = basename11(process.execPath).toLowerCase();
-  return /^opencode(?:-server)?(?:\.exe)?$/.test(name) ? process.execPath : "opencode";
-}
-function updateHandlers(ctx, computers, options = {}) {
-  const app = ctx.app ?? {};
-  const pluginDir = options.pluginDir ?? fileURLToPath5(new URL("..", import.meta.url));
-  const prefix = `${pluginDir}|`;
-  const askFn = options.ask ?? ask;
-  const pluginFn = options.plugin ?? plugin;
-  const now = options.now ?? Date.now;
-  const sleep = options.sleep ?? ((ms) => new Promise((resolve11) => setTimeout(resolve11, ms)));
-  const pollMs = options.pollMs ?? 1e3;
-  const restartTimeoutMs = options.restartTimeoutMs ?? 12e4;
-  const upgradeTimeoutMs = options.upgradeTimeoutMs ?? 10 * 6e4;
-  const latestFn = options.latest ?? defaultLatest;
-  const git2 = options.git ?? (async (args, timeout) => {
-    const ran = await run("git", ["-C", pluginDir, ...args], {
-      timeout,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" }
-    });
-    return { code: ran.code, stdout: ran.stdout, stderr: ran.stderr };
-  });
-  const own = options.own ?? ownServer();
-  const packageOf = async (method, path, body) => {
-    const answer = await own(method, path, body);
-    const source = (answer?.data ?? answer)?.find?.((each) => each.id === "opopencode")?.source;
-    return source?.type === "package" ? source : null;
-  };
-  const upgradeFn = options.upgrade ?? (async () => {
-    const ran = await run(opencodeCommand(), ["upgrade"], { timeout: upgradeTimeoutMs });
-    return { code: ran.code, output: [ran.stdout, ran.stderr].filter(Boolean).join("\n").trim() };
-  });
-  const restartFn = options.restart ?? (async () => {
-    const child2 = spawn4(opencodeCommand(), ["service", "restart"], { detached: true, windowsHide: true, stdio: "ignore" });
-    child2.on("error", () => {
-    });
-    child2.unref();
-  });
-  const remoteFor = () => {
-    let found2 = shared3.remotes.get(pluginDir);
-    if (found2 === void 0) {
-      found2 = { job: null };
-      shared3.remotes.set(pluginDir, found2);
-    }
-    return found2;
-  };
-  const jobKey = (name) => `${prefix}${name.toLowerCase()}`;
-  async function readLast() {
-    try {
-      return await ctx.storage?.get(LAST_KEY) ?? null;
-    } catch {
-      return null;
-    }
-  }
-  async function writeLast(last) {
-    try {
-      await ctx.storage?.set(LAST_KEY, last);
-    } catch {
-    }
-  }
-  async function readPluginVersion() {
-    try {
-      const parsed = JSON.parse(await readFile9(join15(pluginDir, "package.json"), "utf8"));
-      return typeof parsed?.version === "string" ? parsed.version : "unknown";
-    } catch {
-      return "unknown";
-    }
-  }
-  async function computeGit(fetchRemote) {
-    const version = await readPluginVersion();
-    const fail = (state, reason) => ({ version, git: { state, ahead: 0, behind: 0, canPull: false, message: reason } });
-    const call = async (args, timeout = 3e4) => {
-      try {
-        return await git2(args, timeout);
-      } catch (error) {
-        return { code: 1, stdout: "", stderr: message(error) };
-      }
-    };
-    const installed = await packageOf("GET", "/api/plugin").catch(() => null);
-    if (installed !== null) {
-      try {
-        const outdated = (await packageOf("POST", "/api/plugin/check", { target: installed.target }))?.outdated === true;
-        return { version, git: { state: outdated ? "behind" : "up-to-date", ahead: 0, behind: outdated ? 1 : 0, canPull: outdated, message: outdated ? "update available" : "up to date" } };
-      } catch (error) {
-        return fail("error", `couldn't check for a new version: ${message(error)}`);
-      }
-    }
-    const within3 = await call(["rev-parse", "--show-prefix"]);
-    if (within3.code !== 0 || within3.stdout.trim() !== "") return fail("not-git", "not a git checkout; update it where it was installed");
-    const status2 = await call(["status", "--porcelain"]);
-    if (status2.code !== 0) return fail("error", `couldn't check its git checkout: ${firstLine(status2.stderr || status2.stdout) || "git failed"}`);
-    if (status2.stdout.trim() !== "") return fail("changed", "local changes; not updated automatically");
-    const upstream = await call(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
-    if (upstream.code !== 0) return fail("no-upstream", "no upstream branch; can't tell if it's up to date");
-    if (fetchRemote) {
-      const fetched = await call(["fetch", "--quiet"], 3e4);
-      if (fetched.code !== 0) return fail("error", `couldn't check its git remote: ${firstLine(fetched.stderr || fetched.stdout) || "git fetch failed"}`);
-    }
-    const count = async (range) => {
-      const ran = await call(["rev-list", "--count", range]);
-      const value = Number.parseInt(ran.stdout.trim(), 10);
-      return ran.code === 0 && Number.isFinite(value) ? value : 0;
-    };
-    const [behind, ahead] = await Promise.all([count("HEAD..@{u}"), count("@{u}..HEAD")]);
-    if (ahead > 0) {
-      const both = behind > 0 ? ` and ${plural(behind, "new commit")}` : "";
-      return { version, git: { state: "unpushed", ahead, behind, canPull: false, message: `has ${plural(ahead, "unpushed commit")}${both}; not updated automatically` } };
-    }
-    if (behind > 0) return { version, git: { state: "behind", ahead, behind, canPull: true, message: `update available: ${plural(behind, "new commit")} (git pull --ff-only)` } };
-    return { version, git: { state: "up-to-date", ahead: 0, behind: 0, canPull: false, message: "up to date" } };
-  }
-  async function pluginState(refresh) {
-    const remote = remoteFor();
-    const version = await readPluginVersion();
-    const cached = remote.git;
-    if (!refresh && cached !== void 0 && now() - cached.at < GIT_TTL && cached.value.version === version) return cached.value;
-    const value = await computeGit(true);
-    remote.git = { value, at: now() };
-    return value;
-  }
-  async function checkLatest(refresh) {
-    const version = String(app.version ?? "unknown");
-    const channel = String(app.channel ?? "latest");
-    const key = `${version}|${channel}`;
-    const remote = remoteFor();
-    if (!refresh && remote.latest !== void 0 && remote.latest.key === key && now() - remote.latest.at < LATEST_TTL) return remote.latest.value;
-    let value;
-    if (channel === "local" || version === "local" || !/^\d+\.\d+/.test(version)) {
-      value = { latest: null, available: null, error: "this copy runs from a source checkout or dev build and doesn't update itself" };
-    } else {
-      try {
-        const latest = await latestFn(version, channel);
-        value = latest === null ? { latest: null, available: null, error: "OpenCode's update service didn't name a version" } : { latest, available: newerVersion(version, latest), error: null };
-      } catch (error) {
-        value = { latest: null, available: null, error: `couldn't reach OpenCode's update service: ${message(error)}` };
-      }
-    }
-    remote.latest = { key, value, at: now() };
-    return value;
-  }
-  async function remoteState(refresh) {
-    const version = String(app.version ?? "unknown");
-    const channel = String(app.channel ?? "latest");
-    const [checked2, pluginStateNow, last] = await Promise.all([checkLatest(refresh), pluginState(refresh), readLast()]);
-    const remote = remoteFor();
-    return {
-      opencode: { version, channel, latest: checked2.latest, available: checked2.available, error: checked2.error },
-      plugin: pluginStateNow,
-      job: remote.job === null ? null : { ...remote.job },
-      last
-    };
-  }
-  async function startOpenCode() {
-    const remote = remoteFor();
-    if (remote.job !== null) return { started: false, text: "An OpenCode update is already running on this computer." };
-    const from = String(app.version ?? "unknown");
-    const job = { kind: "opencode", phase: "upgrading", startedAt: now() };
-    remote.job = job;
-    void (async () => {
-      try {
-        const ran = await upgradeFn();
-        const output = tail(ran.output);
-        if (ran.code !== 0) {
-          await writeLast({ kind: "opencode", ok: false, from, at: now(), text: output || `OpenCode's updater exited with code ${ran.code}` });
-          remote.job = null;
-          return;
-        }
-        const skipped = /upgrade skipped|already installed/i.test(output);
-        await writeLast({ kind: "opencode", ok: true, restarting: true, skipped, from, at: now(), text: output });
-        job.phase = "restarting";
-        await restartFn();
-        remote.job = null;
-      } catch (error) {
-        await writeLast({ kind: "opencode", ok: false, from, at: now(), text: `OpenCode's update failed: ${message(error)}` });
-        remote.job = null;
-      }
-    })();
-    return { started: true };
-  }
-  async function pullPlugin() {
-    const running2 = shared3.pulling.get(pluginDir);
-    if (running2 !== void 0) return running2;
-    const work = (async () => {
-      const remote = remoteFor();
-      const before = await computeGit(true);
-      remote.git = { value: before, at: now() };
-      const version = before.version;
-      if (!before.git.canPull) return { ok: true, updated: false, skipped: true, version, state: before.git.state, message: before.git.message };
-      const installed = await packageOf("GET", "/api/plugin").catch(() => null);
-      if (installed !== null) {
-        try {
-          await own("POST", "/api/plugin/update", { targets: [installed.target] });
-        } catch (error) {
-          return { ok: false, updated: false, version, text: message(error) };
-        }
-        delete remote.git;
-        return { ok: true, updated: true, version: "the newest version", from: version };
-      }
-      let pulled;
-      try {
-        pulled = await git2(["pull", "--ff-only"], 12e4);
-      } catch (error) {
-        return { ok: false, updated: false, version, text: `git pull --ff-only failed: ${message(error)}` };
-      }
-      if (pulled.code !== 0) {
-        return { ok: false, updated: false, version, text: `git pull --ff-only failed: ${tail([pulled.stderr, pulled.stdout].filter(Boolean).join("\n")) || `git exited with code ${pulled.code}`}` };
-      }
-      const after3 = await computeGit(false);
-      remote.git = { value: after3, at: now() };
-      return { ok: true, updated: true, version: after3.version, from: version };
-    })().finally(() => shared3.pulling.delete(pluginDir));
-    shared3.pulling.set(pluginDir, work);
-    return work;
-  }
-  async function activeOn(computer) {
-    try {
-      const answer = await askFn(computer, "GET", "/api/session/active", void 0, 8e3);
-      return Object.keys(answer?.data ?? {}).length;
-    } catch (error) {
-      return /can't be reached/.test(message(error)) ? "unreachable" : "unknown";
-    }
-  }
-  async function needsConfirm(all2) {
-    const checks2 = await Promise.all(all2.map(async (computer) => ({ name: computer.name, active: await activeOn(computer) })));
-    return checks2.filter((each) => each.active === "unknown" || typeof each.active === "number" && each.active > 0).map((each) => ({ name: each.name, sessions: typeof each.active === "number" ? each.active : null }));
-  }
-  function explain2(error, name) {
-    const text2 = message(error);
-    if (text2.includes("rpc.method_not_found")) return `OPopencode on ${name} is too old to update from here. Update it there first.`;
-    if (text2.includes("doesn't have OPopencode")) return `OPopencode isn't running on ${name}.`;
-    return text2;
-  }
-  function publicJob(name) {
-    const found2 = shared3.jobs.get(jobKey(name));
-    return found2 === void 0 ? null : { ...found2 };
-  }
-  function addLine(job, line) {
-    job.result = job.result === "" ? line : `${job.result}
-${line}`;
-  }
-  function finish(job, ok) {
-    job.ok = ok;
-    job.phase = "done";
-    job.finishedAt = now();
-    job.text = ok ? "Done" : "Failed";
-  }
-  function startJob(computer, choice2) {
-    const key = jobKey(computer.name);
-    const existing = shared3.jobs.get(key);
-    if (existing !== void 0 && existing.finishedAt === null) return existing;
-    const job = { name: computer.name, phase: "starting", text: "Starting\u2026", result: "", ok: null, startedAt: now(), finishedAt: null };
-    shared3.jobs.set(key, job);
-    void runJob(job, computer, choice2).catch((error) => {
-      addLine(job, `Update failed: ${message(error)}`);
-      finish(job, false);
-    });
-    return job;
-  }
-  async function runJob(job, computer, choice2) {
-    let ok = true;
-    if (choice2 === "all" || choice2 === "plugin") {
-      job.phase = "plugin";
-      job.text = `Updating OPopencode on ${computer.name}\u2026`;
-      try {
-        const answer = await pluginFn(computer, "updates.plugin", {}, 15e4);
-        if (answer.ok === false) {
-          ok = false;
-          addLine(job, `Couldn't update OPopencode on ${computer.name}: ${answer.text || "git pull --ff-only failed"}`);
-        } else if (answer.updated) {
-          addLine(job, answer.from && answer.from !== answer.version ? `Updated OPopencode on ${computer.name} from ${answer.from} to ${answer.version}.` : `Pulled OPopencode on ${computer.name} (version ${answer.version}).`);
-        } else {
-          addLine(job, `OPopencode on ${computer.name} ${pulledNote(answer) || "is already up to date"}.`);
-        }
-      } catch (error) {
-        ok = false;
-        addLine(job, `Couldn't update OPopencode on ${computer.name}: ${explain2(error, computer.name)}`);
-      }
-    }
-    if (choice2 === "all" || choice2 === "opencode") {
-      job.phase = "opencode-upgrade";
-      job.text = `Updating OpenCode on ${computer.name}\u2026`;
-      const result = await updateOpenCode(job, computer);
-      addLine(job, result.text);
-      if (!result.ok) ok = false;
-    }
-    finish(job, ok);
-  }
-  function pulledNote(answer) {
-    switch (answer.state) {
-      case "changed":
-        return "has local changes, so it was left as it is";
-      case "unpushed":
-        return "has unpushed commits, so it was left as it is";
-      case "not-git":
-        return "isn't a git checkout, so update it where it was installed";
-      case "no-upstream":
-        return "has no upstream branch, so git pull can't update it";
-      case "error":
-        return `couldn't check its git checkout: ${String(answer.message ?? "").replace(/^couldn't check its git checkout: /, "")}`;
-      default:
-        return "is already up to date";
-    }
-  }
-  async function updateOpenCode(job, computer) {
-    let before;
-    try {
-      before = await askFn(computer, "GET", "/api/info", void 0, 8e3);
-    } catch (error) {
-      return { ok: false, text: `Couldn't reach ${computer.name}: ${message(error)}` };
-    }
-    let baselineAt = 0;
-    try {
-      const state = await pluginFn(computer, "updates.state", { refresh: false }, 3e4);
-      baselineAt = typeof state?.last?.at === "number" ? state.last.at : 0;
-      const started = await pluginFn(computer, "updates.opencode", {}, 2e4);
-      if (started?.started === false) return { ok: false, text: started.text || `An OpenCode update is already running on ${computer.name}.` };
-    } catch (error) {
-      return { ok: false, text: `Couldn't update OpenCode on ${computer.name}: ${explain2(error, computer.name)}` };
-    }
-    const startedAt = now();
-    let restartSeenAt = null;
-    let skipped = false;
-    const startRestartClock = () => {
-      if (restartSeenAt !== null) return;
-      restartSeenAt = now();
-      job.phase = "opencode-restart";
-      job.text = `Restarting OpenCode on ${computer.name}\u2026`;
-    };
-    for (; ; ) {
-      let info = null;
-      try {
-        info = await askFn(computer, "GET", "/api/info", void 0, 5e3);
-      } catch {
-      }
-      if (info !== null && typeof info.version === "string") {
-        const changed = info.version !== before.version || info.pid !== void 0 && before.pid !== void 0 && info.pid !== before.pid;
-        if (changed) {
-          return {
-            ok: true,
-            text: info.version !== before.version ? `Updated OpenCode on ${computer.name} from ${before.version} to ${info.version}.` : skipped ? `OpenCode on ${computer.name} was already the newest version (${info.version}).` : `OpenCode on ${computer.name} restarted on version ${info.version}.`
-          };
-        }
-        try {
-          const state = await pluginFn(computer, "updates.state", { refresh: false }, 5e3);
-          if (state?.job?.kind === "opencode") {
-            job.phase = state.job.phase === "restarting" ? "opencode-restart" : "opencode-upgrade";
-            job.text = state.job.phase === "restarting" ? `Restarting OpenCode on ${computer.name}\u2026` : `Updating OpenCode on ${computer.name}\u2026`;
-            if (state.job.phase === "restarting") startRestartClock();
-          }
-          const last = state?.last;
-          if (last !== null && last !== void 0 && last.kind === "opencode" && (last.at ?? 0) > baselineAt) {
-            if (last.ok === false) return { ok: false, text: `Couldn't update OpenCode on ${computer.name}: ${last.text || "the updater failed"}` };
-            skipped ||= last.skipped === true;
-            if (last.restarting || last.ok === true) startRestartClock();
-          }
-        } catch {
-        }
-      } else {
-        startRestartClock();
-      }
-      const current = now();
-      if (restartSeenAt !== null && current - restartSeenAt >= restartTimeoutMs) {
-        const seconds = Math.round(restartTimeoutMs / 100) / 10;
-        return {
-          ok: false,
-          text: info !== null ? `OpenCode on ${computer.name} didn't restart (it still answers as version ${info.version}). Restart it there by hand.` : `OpenCode on ${computer.name} didn't come back within ${seconds} seconds of restarting. It may still be starting; check it there.`
-        };
-      }
-      if (current - startedAt >= upgradeTimeoutMs) {
-        return { ok: false, text: `Updating OpenCode on ${computer.name} didn't finish within ${Math.round(upgradeTimeoutMs / 6e4)} minutes.` };
-      }
-      await sleep(pollMs);
-    }
-  }
-  async function list3(input) {
-    const refresh = input?.refresh === true;
-    const all2 = await computers.list();
-    return Promise.all(all2.map(async (computer) => {
-      const [infoR, activeR, stateR] = await Promise.allSettled([
-        askFn(computer, "GET", "/api/info", void 0, 8e3),
-        activeOn(computer),
-        pluginFn(computer, "updates.state", { refresh }, 3e4)
-      ]);
-      const info = infoR.status === "fulfilled" ? infoR.value : null;
-      const active = activeR.status === "fulfilled" && typeof activeR.value === "number" ? activeR.value : null;
-      const job = publicJob(computer.name);
-      if (stateR.status === "fulfilled") {
-        const state = stateR.value;
-        return {
-          name: computer.name,
-          url: computer.url,
-          active,
-          job,
-          opencode: { version: info?.version ?? state.opencode.version, latest: state.opencode.latest, available: state.opencode.available, error: state.opencode.error ?? null },
-          plugin: state.plugin
-        };
-      }
-      const error = explain2(stateR.reason, computer.name);
-      return {
-        name: computer.name,
-        url: computer.url,
-        active,
-        job,
-        error,
-        opencode: {
-          version: info?.version ?? null,
-          latest: null,
-          available: null,
-          error: info ? "update OPopencode there first to check and update OpenCode from here" : null
-        },
-        plugin: null
-      };
-    }));
-  }
-  function choiceOf(input) {
-    if (input === void 0 || input === null) return "all";
-    if (!CHOICES2.includes(input)) throw new Error("Unknown update choice");
-    return input;
-  }
-  async function start3(input) {
-    const computer = await computers.named(typeof input?.name === "string" ? input.name : "");
-    const choice2 = choiceOf(input?.choice);
-    const confirm = await needsConfirm([computer]);
-    if (confirm.length > 0 && input?.confirmed !== true) return { started: false, needsConfirm: confirm };
-    const job = startJob(computer, choice2);
-    return { started: true, job: { ...job } };
-  }
-  async function startAll(input) {
-    const choice2 = choiceOf(input?.choice);
-    const all2 = await computers.list();
-    const confirm = await needsConfirm(all2);
-    if (confirm.length > 0 && input?.confirmed !== true) return { started: [], needsConfirm: confirm };
-    for (const computer of all2) startJob(computer, choice2);
-    return { started: all2.map((computer) => computer.name), needsConfirm: [] };
-  }
-  function status() {
-    const jobs = {};
-    for (const [key, job] of shared3.jobs) if (key.startsWith(prefix)) jobs[job.name] = { ...job };
-    return jobs;
-  }
-  return {
-    "updates.list": async (input) => list3(input ?? {}),
-    "updates.start": async (input) => start3(input ?? {}),
-    "updates.startAll": async (input) => startAll(input ?? {}),
-    "updates.status": async () => status(),
-    "updates.state": async (input) => remoteState(input?.refresh === true),
-    "updates.opencode": async () => startOpenCode(),
-    "updates.plugin": async () => pullPlugin()
   };
 }
 
@@ -8164,7 +7591,7 @@ async function nameSession(ctx, sessionID) {
   };
   if (!await unnamed()) return;
   const messages = await ctx.session.context({ sessionID });
-  const title = titleOf((messages?.data ?? messages).find((message2) => message2.type === "user")?.text ?? "");
+  const title = titleOf((messages?.data ?? messages).find((message) => message.type === "user")?.text ?? "");
   if (title !== "" && await unnamed()) await ctx.session.update({ sessionID, title });
 }
 
@@ -8188,20 +7615,7 @@ var addTodo = (ctx) => ctx.tool.transform((editor) => editor.add({
 // src/index.ts
 var GUIDANCE = `Never add co-author trailers, "generated with" footers or other agent credits to commits or pull requests.`;
 var KEEP_ALIVE = "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK";
-var GIT = String.raw`\bgit\s+(?:-[Cc]\s+\S+\s+|-(?![Cc]\s)\S+\s+)*`;
-var WITH = String.raw`\b[^|;&\n]*\s`;
-var RISKY = [
-  [/(?<![\w-])rm\s(?:[^|;&\n]*\s)?-(?:\w*[rf]\w*|-recursive|-force)(?![\w-])|\bfind\b[^|;&\n]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|Remove-Item\b.*-Recurse|\brd\s+\/s|\brmdir\s+\/s/i, "Deletes files or folders for good."],
-  [new RegExp(String.raw`${GIT}push${WITH}(?:--force|--mirror\b|-\w*f\w*(?![\w-])|\+\S)`, "i"), "Overwrites history on the remote."],
-  [new RegExp(String.raw`${GIT}push${WITH}(?:--delete\b|-d\b|:\S)`, "i"), "Deletes a branch or tag on the remote."],
-  [new RegExp(String.raw`${GIT}(?:reset${WITH}--hard|clean${WITH}-(?:\w*f|-force)|checkout${WITH}(?:--\s|\.(?!\S))|(?:checkout|switch)${WITH}(?:-f\b|--force\b|--discard-changes\b)|restore\s|stash\s+(?:drop|clear)\b)`, "i"), "Throws away uncommitted changes."],
-  // Not `-d`, which git refuses for work that is nowhere else.
-  [new RegExp(String.raw`${GIT}branch${WITH}-(?:\w*D|-delete\s+--force|-force\s+--delete)\b`), "Deletes a branch, also one that isn't merged."],
-  [/\b(curl|wget|iwr|irm)\b.*\|\s*(ba|z)?sh\b|\biex\b/i, "Runs a script straight from the internet."],
-  [/\b(npm|pnpm|yarn|cargo)\s+publish\b/i, "Publishes a package for everyone."],
-  [/\bdrop\s+(table|database)\b/i, "Deletes a database or table."]
-];
-var riskOf = (command) => RISKY.find(([pattern]) => pattern.test(command))?.[1];
+var riskOf = (command) => core("risk", command) ?? void 0;
 function limitWarning(providerID, all2 = knownLimits(), model) {
   const windows2 = windowsOf(limitsOf(providerID, all2), model).filter((window2) => window2.used >= 90 || window2.used >= 20 && (window2.ahead ?? 0) >= 10);
   if (windows2.length === 0) return null;
@@ -8255,7 +7669,6 @@ var methods = [
   "move.finish",
   "move.discard",
   "move.holds",
-  ...UPDATE_METHODS,
   ...SKILLS.map((name) => `skills.${name}`)
 ];
 var Rpc = { id: "opopencode", methods: Object.fromEntries(methods.map((name) => [name, { input: any, output: any }])), events: { secret: { schema: { type: "object" } }, open: { schema: { type: "object" } } } };
@@ -8300,8 +7713,8 @@ var index_default = {
     const settings = new Settings(ctx.storage, ctx.options ?? {});
     const stopLimit = await limitModels(ctx, async () => (await settings.read()).compactAt, config);
     const moves = new Moves({ computers, store: ctx.storage, own: api, choice: async (sessionID) => {
-      const { auto, lock: lock5 } = await switches.get({ sessionID });
-      return { auto, lock: lock5 };
+      const { auto, lock } = await switches.get({ sessionID });
+      return { auto, lock };
     }, choose: (sessionID, choice2) => switches.set({ sessionID, ...choice2 }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {
     }) });
     const projects = new Projects({
@@ -8317,6 +7730,7 @@ var index_default = {
     const syncTimer = ctx.app ? setInterval(syncProjects, 6e4) : null;
     syncTimer?.unref?.();
     syncProjects();
+    const repository = github(cwd);
     const lsp = languageTools(ctx);
     await ctx.tool.hook("execute.before", lsp.before);
     await ctx.tool.hook("execute.after", lsp.after);
@@ -8333,7 +7747,7 @@ var index_default = {
       const text2 = await guidance();
       if (text2) event.system.push({ type: "text", text: text2 });
     });
-    const told2 = /* @__PURE__ */ new Map();
+    const told3 = /* @__PURE__ */ new Map();
     await ctx.session.hook("experimental.step", async (event) => {
       if (!event.first) return;
       void limits2().catch(() => {
@@ -8344,8 +7758,8 @@ var index_default = {
       const model = session?.model?.id ?? session?.data?.model?.id;
       const warning = provider === void 0 ? null : limitWarning(provider, void 0, model);
       const level = warning === null ? "" : windowsOf(limitsOf(provider), model).map((window2) => `${window2.label}${window2.used >= 90}`).join();
-      if (warning === null || told2.get(event.sessionID) === level) return;
-      told2.set(event.sessionID, level);
+      if (warning === null || told3.get(event.sessionID) === level) return;
+      told3.set(event.sessionID, level);
       event.messages.push({ text: warning, description: "Told the agent about your usage limit" });
     });
     const askCheck = checkBeforeDone(ctx, api, async () => (await settings.read()).checkDone);
@@ -8385,11 +7799,11 @@ var index_default = {
       const form = await ctx.session.form.create({ sessionID, title, fields, metadata: { kind: "question", opopencode: true } });
       return new Promise((resolve11) => answers.set(form.id ?? form.data?.id, resolve11));
     };
-    const own = commands({ ask: askUser, limits: limits2, showLeft: async () => (await settings.read()).showLeft, switches, computers, moves });
+    const own2 = commands({ ask: askUser, limits: limits2, showLeft: async () => (await settings.read()).showLeft, switches, computers, moves });
     await ctx.command.transform((editor) => {
-      for (const each of own) editor.add(each);
+      for (const each of own2) editor.add(each);
     });
-    await ctx.permission.hook("evaluate", (event) => switches.evaluate(event, riskOf));
+    await ctx.permission.hook("evaluate", (event) => switches.evaluate(event));
     const lent = [...tools, skillTool(ctx), subagentTool(ctx)];
     const host = {
       cwd,
@@ -8400,7 +7814,7 @@ var index_default = {
       holding: switches.holding,
       messageOf: async (sessionID) => {
         const result = await ctx.session.context({ sessionID });
-        return (result?.data ?? result).findLast((message2) => message2.type === "assistant")?.id;
+        return (result?.data ?? result).findLast((message) => message.type === "assistant")?.id;
       },
       keepAlive: async () => {
         const prompt = lastOf(await config().catch(() => null), (info) => info.warming?.prompt);
@@ -8455,10 +7869,10 @@ ${transcript(messages?.data ?? messages)}
         Object.assign(event.headers, { "x-opopencode-session": event.sessionID, "x-opopencode-kind": event.kind, "x-opopencode-agent": event.agent ?? "", "x-opopencode-effort": event.model.variant ?? "" });
       }, { providerID: kind.id });
       await ctx.session.hook("title", (event) => {
-        const first2 = event.messages.find((message2) => message2.role === "user")?.content;
+        const first2 = event.messages.find((message) => message.role === "user")?.content;
         const text2 = (typeof first2 === "string" ? first2 : (first2 ?? []).map((part) => part.text ?? "").join(" ")).trim();
-        const said4 = titleOf(/<message>\s*([\s\S]*?)\s*<\/message>/.exec(text2)?.[1] ?? text2);
-        if (said4) event.result = said4;
+        const said2 = titleOf(/<message>\s*([\s\S]*?)\s*<\/message>/.exec(text2)?.[1] ?? text2);
+        if (said2) event.result = said2;
       }, { providerID: kind.id });
     }
     for (const name of ["context", "compaction", "generate", "title"]) await ctx.session.hook(name, (event) => {
@@ -8468,28 +7882,28 @@ ${transcript(messages?.data ?? messages)}
     }));
     const handlers = {
       "limits": async (input) => (await limits2(input?.refresh === true)).map((plan) => ({ ...plan, windows: plan.windows.map((window2) => ({ ...window2, clock: window2.resetsAt === null ? null : clock(window2.resetsAt) })) })),
-      "github.list": ({ kind, search, state, limit }) => list(cwd, kind, search ?? "", state, limit),
-      "github.diff": ({ number }) => diff(cwd, number),
-      "github.act": async ({ kind, number, act: act2 }) => ({ text: await act(cwd, kind, number, act2) }),
-      "github.choices": ({ kind }) => choices2(cwd, kind),
-      "github.item": ({ kind, number }) => item(cwd, kind, number),
+      "github.list": ({ kind, search, state, limit }) => repository.list(kind, search ?? "", state, limit),
+      "github.diff": ({ number }) => repository.diff(number),
+      "github.act": async ({ kind, number, act }) => ({ text: await repository.act(kind, number, act) }),
+      "github.choices": ({ kind }) => repository.choices(kind),
+      "github.item": ({ kind, number }) => repository.item(kind, number),
       "github.comment": async ({ kind, number, body }) => {
-        await comment(cwd, kind, number, body);
+        await repository.comment(kind, number, body);
         return {};
       },
       "computers.list": async () => (await computers.list()).map(({ name, url }) => ({ name, url })),
       // With an invite the other computer links back. When it can't, the link still works one way.
-      "computers.link": async ({ link, invite }) => {
-        const name = await computers.link(link);
-        const problem2 = invite === void 0 ? "OpenCode here couldn't make a pairing code" : await computers.invite(name, invite).then(() => null, (error) => error instanceof Error ? error.message : String(error));
+      "computers.link": async ({ link: link2, invite }) => {
+        const name = await computers.link(link2);
+        const problem2 = invite === void 0 ? "OpenCode here couldn't make a pairing code" : await computers.invite(name, invite).then(() => null, (error) => said(error));
         return { name, problem: problem2 };
       },
       "computers.back": async (input) => {
         await computers.back(input);
         return {};
       },
-      "computers.forget": async ({ name, told: told3 }) => {
-        await (told3 === true ? computers.forget(name) : computers.part(name));
+      "computers.forget": async ({ name, told: told4 }) => {
+        await (told4 === true ? computers.forget(name) : computers.part(name));
         return {};
       },
       // With the access tokens, for the window to open their sessions. Whoever may call this already has full access here.
@@ -8524,14 +7938,13 @@ ${transcript(messages?.data ?? messages)}
       // scripts/dev.mjs hands the window its half itself.
       "window.install": async ({ dir }) => process.env.OPOPENCODE_DEV ? null : installWindow(String(dir)),
       ...moveMethods(moves),
-      ...updateHandlers(ctx, computers),
       ...Object.fromEntries(SKILLS.map((name) => [`skills.${name}`, (input) => skills[name](input ?? {})])),
       "name": () => ownName(),
       "scheme.get": () => ownScheme(ctx.storage),
       "scheme.set": ({ scheme, time: time2 }) => publishScheme(ctx.storage, { scheme, time: time2 }),
       "scheme.sync": async (input) => syncScheme(ctx.storage, await computers.list(), input),
       "sync.state": () => sync.state(),
-      "sync.content": ({ keys }) => sync.content(keys),
+      "sync.content": ({ keys, hashes }) => sync.content(keys, hashes),
       "sync.receive": ({ state, contents, more }) => sync.apply(state, contents, more === true),
       "sync.now": async ({ name }) => sync.run(await computers.named(name)),
       "sync.status": async () => sync.status(),
@@ -8549,79 +7962,82 @@ ${transcript(messages?.data ?? messages)}
       try {
         return JSON.parse(JSON.stringify({ value: await handlers[name](input ?? {}) }));
       } catch (error) {
-        return { error: error instanceof Error ? error.message : String(error) };
+        return { error: said(error) };
       }
     }])));
     const announce = (each) => void registration.events.emit("secret", each).catch(() => {
     });
     announcers.add(announce);
     let live = true;
+    const heard = async (event) => {
+      if (event.type === "project.updated") {
+        syncProjects();
+        return;
+      }
+      if (event.type === "session.step.ended") {
+        const info = claudeRateLimitOf(event.data?.native);
+        if (info !== void 0) await rememberClaude(info).catch(() => {
+        });
+        return;
+      }
+      if (event.type === "session.step.failed") {
+        const body = event.data?.error?.response?.body;
+        if (typeof body === "string") {
+          try {
+            await rememberClaude(JSON.parse(body)).catch(() => {
+            });
+          } catch {
+          }
+        }
+        return;
+      }
+      if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") {
+        closeIfEnded(ctx, event.data.sessionID);
+        left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
+        return;
+      }
+      if (event.type === "session.execution.interrupted") {
+        void host.settle(event.data.sessionID).catch(() => {
+        });
+        closeIfEnded(ctx, event.data.sessionID);
+        left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
+        if (event.data.reason === "user" || event.data.reason === "inactivity") interrupt(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
+        return;
+      }
+      if (event.type === "session.inbox.enqueued") {
+        if (event.data.item?.type === "user" && event.data.item.delivery === "steer" && !steered.has(event.data.inboxID)) {
+          steered.add(event.data.inboxID);
+          steer(event.data.sessionID, event.data.item.payload?.text ?? "");
+        }
+        if (event.data.item?.type === "user") keepOpen(event.data.sessionID);
+        if (servesWindows() && event.data.item?.type === "user") void open.add([], [event.data.sessionID]).catch(() => {
+        });
+        return;
+      }
+      if (event.type === "session.archived" || event.type === "session.deleted") void open.remove(event.data?.sessionID).catch(() => {
+      });
+      if (event.type === "session.archived") return;
+      const id = event.data?.id;
+      const answer2 = event.type === "form.replied" ? event.data.answer?.answer : null;
+      if (event.type.startsWith("form.")) {
+        answers.get(id)?.(event.type === "form.replied" ? event.data.answer : null);
+        answers.delete(id);
+        const question = asked.get(id);
+        asked.delete(id);
+        if (question !== void 0 && answer2 !== null) await question.ctx.session.prompt({ sessionID: event.data.sessionID, text: `> ${question.question}
+
+${answer2}`, delivery: "steer" }).catch(() => {
+        });
+      } else {
+        endChat(event.data?.sessionID);
+        await switches.forget(event.data?.sessionID).catch(() => {
+        });
+      }
+    };
     void (async () => {
       for await (const event of ctx.event.subscribe({ types: ["form.replied", "form.cancelled", "session.deleted", "session.archived", "session.inbox.enqueued", "session.execution.interrupted", "session.execution.succeeded", "session.execution.failed", "session.step.ended", "session.step.failed", "project.updated"] })) {
         if (!live) return;
-        if (event.type === "project.updated") {
-          syncProjects();
-          continue;
-        }
-        if (event.type === "session.step.ended") {
-          const info = claudeRateLimitOf(event.data?.native);
-          if (info !== void 0) await rememberClaude(info).catch(() => {
-          });
-          continue;
-        }
-        if (event.type === "session.step.failed") {
-          const body = event.data?.error?.response?.body;
-          if (typeof body === "string") {
-            try {
-              await rememberClaude(JSON.parse(body)).catch(() => {
-              });
-            } catch {
-            }
-          }
-          continue;
-        }
-        if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") {
-          closeIfEnded(ctx, event.data.sessionID);
-          left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
-          continue;
-        }
-        if (event.type === "session.execution.interrupted") {
-          void host.settle(event.data.sessionID).catch(() => {
-          });
-          closeIfEnded(ctx, event.data.sessionID);
-          left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
-          if (event.data.reason === "user" || event.data.reason === "inactivity") interrupt(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
-          continue;
-        }
-        if (event.type === "session.inbox.enqueued") {
-          if (event.data.item?.type === "user" && event.data.item.delivery === "steer" && !steered.has(event.data.inboxID)) {
-            steered.add(event.data.inboxID);
-            steer(event.data.sessionID, event.data.item.payload?.text ?? "");
-          }
-          if (event.data.item?.type === "user") keepOpen(event.data.sessionID);
-          if (servesWindows() && event.data.item?.type === "user") void open.add([], [event.data.sessionID]).catch(() => {
-          });
-          continue;
-        }
-        if (event.type === "session.archived" || event.type === "session.deleted") void open.remove(event.data?.sessionID).catch(() => {
-        });
-        if (event.type === "session.archived") continue;
-        const id = event.data?.id;
-        const answer = event.type === "form.replied" ? event.data.answer?.answer : null;
-        if (event.type.startsWith("form.")) {
-          answers.get(id)?.(event.type === "form.replied" ? event.data.answer : null);
-          answers.delete(id);
-          const question = asked.get(id);
-          asked.delete(id);
-          if (question !== void 0 && answer !== null) await question.ctx.session.prompt({ sessionID: event.data.sessionID, text: `> ${question.question}
-
-${answer}`, delivery: "steer" }).catch(() => {
-          });
-        } else {
-          endChat(event.data?.sessionID);
-          await switches.forget(event.data?.sessionID).catch(() => {
-          });
-        }
+        await heard(event).catch((error) => console.warn("opopencode: an event could not be handled", error));
       }
     })().catch(() => {
     });
