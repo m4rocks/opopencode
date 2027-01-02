@@ -37,7 +37,9 @@ To link both ways, each computer must be able to reach the other. Run `opencode 
 
 ## Work on it
 
-Clone it, run `npm install` and `npm run build`, and put the folder's path in `plugins` instead of the package. Build again after changing `src/` or `web/`. `npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types.
+Clone it, run `npm install`, then `npm run dev`. A second OpenCode opens with your copy of the plugin, beside the one you work in, and reloads it when you save. It has its own settings, sign-ins and sessions in `.dev/`; delete that folder to start afresh. Connect a provider in it once to try the plugin with a model. `npm run dev -- --no-window` starts its server alone. If OpenCode is not in its usual place, set `OPOPENCODE_DEV_CLI` and `OPOPENCODE_DEV_DESKTOP` to its two programs.
+
+`npm test` runs the tests, `npm run test:quick` all but the slow ones of moving a session, and `npm run check` checks the types.
 
 To release, set the new version in `package.json`, `package-lock.json` and `gui/plugin.toml`, commit, and push a tag such as `v0.1.0`. GitHub builds it onto the `release` branch.
 

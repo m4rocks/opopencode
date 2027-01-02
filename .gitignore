@@ -2,3 +2,4 @@ node_modules
 dist
 gui/github.page.js
 .try
+.dev

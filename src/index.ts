@@ -222,7 +222,8 @@ export default {
       "sessions.open": ({ ids, opened }) => open.add(Array.isArray(ids) ? ids : [], Array.isArray(opened) ? opened : []),
       "sessions.close": ({ id }) => open.remove(id),
       "sessions.snoozed": ({ dir }) => savedTabs(String(dir)),
-      "window.install": ({ dir }) => installWindow(String(dir)),
+      // scripts/dev.mjs hands the window its half itself.
+      "window.install": async ({ dir }) => process.env.OPOPENCODE_DEV ? null : installWindow(String(dir)),
       ...moveMethods(moves),
       ...updateHandlers(ctx, computers),
       ...Object.fromEntries(SKILLS.map((name) => [`skills.${name}`, (input: Json) => skills[name](input ?? {})])),
