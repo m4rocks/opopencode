@@ -10,13 +10,22 @@ export const plain = (value: unknown): value is Record<string, Json> => typeof v
 export const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 export const ifMissing = <A>(value: A) => (error: unknown): A => { if (missing(error)) return value; throw error; };
 
-// OpenCode loads the plugin once per project folder, and all of them write the same things.
-const queues: Map<string, Promise<unknown>> = ((globalThis as Json).__opopencode_queues ??= new Map());
-/** Runs what it is given one at a time per `name`, in order, in however many project folders. */
-export const queue = (name: string) => <T>(work: () => Promise<T>): Promise<T> => {
-  const next = (queues.get(name) ?? Promise.resolve()).catch(() => {}).then(work);
-  queues.set(name, next);
+/** Runs what it is given one at a time, in order. `last` is what is waited for, and `keep` holds it for the next. */
+export const inLine = (last: () => Promise<unknown> | undefined, keep: (next: Promise<void>) => void) => <T>(work: () => Promise<T>): Promise<T> => {
+  const next = (last() ?? Promise.resolve()).catch(() => {}).then(work);
+  // Without its result, which would be held until the next one.
+  keep(next.then(() => {}, () => {}));
   return next;
+};
+/**
+ * One line per `name`, in however many project folders, as OpenCode loads the plugin once for each and all of them write
+ * the same things. 0.1.3 kept its lines at these places too. An update replaces the plugin while the old one may still
+ * be writing, so they stay where they are.
+ */
+export const queue = (name: string, key = "last") => {
+  const line: Record<string, Promise<unknown>> = ((globalThis as Json)[`__opopencode_${name}`] ??= {});
+  line[key] ??= Promise.resolve();
+  return inLine(() => line[key], (next) => { line[key] = next; });
 };
 
 /** Writes a file whole or not at all. `fresh`: only where there is none, failing with EEXIST otherwise. */

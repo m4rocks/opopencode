@@ -117,7 +117,7 @@ export function claudeUsageAnswer(response: unknown): ClaudeUsage {
 }
 
 const claudeState = (): ClaudeState => ((globalThis as any).__opopencode_claude_limits ??= { at: 0, windows: {} });
-const claudeWrite = queue("limits.claude");
+const claudeWrite = queue("claude_write");
 
 /** Clears the in-memory reading; the next restore reads what storage kept. Used by tests. */
 export function resetClaude(): void {
@@ -173,7 +173,9 @@ function publishClaude(now: number): void {
   if (entry === undefined) return;
   entry.last = windows.length === 0 ? undefined : { id: "claude", name: "Claude", windows };
   // The sidebar reads this one, and has to say what the agent is told.
-  if (entry.last !== undefined && !entry.pending) entry.value = Promise.resolve(entry.last);
+  if (entry.pending) return;
+  if (entry.last === undefined) entry.at = 0;
+  else entry.value = Promise.resolve(entry.last);
 }
 
 async function applyClaude(readings: ClaudeReading[], now: number): Promise<boolean> {

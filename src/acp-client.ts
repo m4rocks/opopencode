@@ -72,12 +72,11 @@ export class Agent {
     const { pid } = this.child;
     if (pid === undefined) return;
     const end = (signal: NodeJS.Signals) => {
-      if (process.platform !== "win32") { try { process.kill(-pid, signal); } catch { /* All gone. */ } return; }
       // The number of a program that has ended may be another one's by now.
+      if (process.platform !== "win32") { try { process.kill(-pid, signal); if (signal === "SIGTERM") setTimeout(() => end("SIGKILL"), 2_500).unref(); } catch { /* All gone. */ } return; }
       if (this.child.exitCode === null && this.child.signalCode === null) void run("taskkill", ["/pid", String(pid), "/T", "/F"]).catch(() => this.child.kill());
     };
     setTimeout(() => end("SIGTERM"), 500).unref();
-    if (process.platform !== "win32") setTimeout(() => end("SIGKILL"), 3_000).unref();
   }
 }
 

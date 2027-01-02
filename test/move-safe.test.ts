@@ -135,3 +135,39 @@ test("a copy that couldn't be taken back is taken back by the next try", async (
   await a.moves.send(session, "there");
   assert.equal([...b.sessions.values()].filter((each) => !each.info.parentID).length, 1);
 });
+
+test("another session that took the id isn't deleted by a later clean-up either", async () => {
+  const { a, b, session, there } = await pair();
+  const { store } = (b.moves as any).deps, { set } = store;
+  let broken = false;
+  store.set = async (key: string, value: unknown) => { if (broken) { broken = false; throw new Error("disk full"); } return set.call(store, key, value); };
+  b.fail = (call) => { if (call.endsWith("session/import")) { broken = true; b.sessions.set(session, { info: { ...a.sessions.get(session)!.info, location: { directory: there }, time: { archived: 1 } }, messages: [said("other")] }); } };
+  await assert.rejects(a.moves.send(session, "there"), /already exists/);
+  assert.deepEqual([open(a), texts(b, session)], [[session], ["other"]]);
+});
+
+test("a copy that got messages of its own stays when the move falls through", async () => {
+  const { a, b, session } = await pair();
+  a.fail = (call) => { if (call.startsWith("PATCH") && b.sessions.get(session)!.messages.length === a.sessions.get(session)!.messages.length) { b.sessions.get(session)!.messages.push(said("said there")); a.sessions.get(session)!.messages.push(said("said here"), said("and here")); } };
+  await assert.rejects(a.moves.send(session, "there"), /went on.*messages of its own/s);
+  assert.deepEqual(open(a), [session]);
+  assert.equal(texts(b, session)!.at(-1), "said there");
+});
+
+test("two pieces of news that say the same both arrive", async () => {
+  const { a, b, session } = await pair();
+  const notice = (job: number) => ({ type: "synthetic", payload: { text: "done", metadata: { job } } });
+  a.inbox.push(notice(1), notice(2));
+  let count = 0;
+  b.fail = (call) => { if (call.endsWith("/synthetic") && ++count === 2) { b.inbox.push(notice(1)); return "deaf"; } };
+  await a.moves.send(session, "there");
+  assert.deepEqual(b.news.map((each) => each.metadata.job), [1, 2]);
+});
+
+test("a copy that is gone again doesn't count as open", async () => {
+  const { a, b, session } = await pair();
+  let count = 0;
+  b.fail = (call) => { if (call.endsWith("/move.finish")) { if (count++ === 0) return "drop"; b.sessions.delete(session); } };
+  await assert.rejects(a.moves.send(session, "there"), /no longer has the copy/);
+  assert.deepEqual(open(a), [session]);
+});

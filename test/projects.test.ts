@@ -301,3 +301,14 @@ test("a project shown by hand stays, a failed note loses none, and a newer choic
   await f.projects.syncMissing();
   assert.equal(f.project("p5").time_archived, 999);
 });
+
+test("a project that couldn't be shown by hand still comes back with its folder", async () => {
+  const f = fixture();
+  f.insertProject("p6", join(f.dir, "away"), null);
+  await f.projects.syncMissing();
+  f.query("create trigger full before update on project begin select raise(abort, 'disk full'); end");
+  await assert.rejects(f.projects.archive("p6", false), /disk full/);
+  f.query("drop trigger full");
+  mkdirSync(join(f.dir, "away"));
+  assert.deepEqual((await f.projects.syncMissing()).shown, ["p6"]);
+});

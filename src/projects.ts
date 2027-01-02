@@ -144,14 +144,15 @@ export class Projects {
       if (!rows.some((project) => String(project.id) === id)) throw new Error("That project no longer exists");
       const now = archived ? Date.now() : null;
       // One whose folder is gone would be hidden again right away.
-      const { [id]: _, ...rest }: Json = (await this.store?.get(AUTO)) ?? {};
+      const noted: Json = (await this.store?.get(AUTO)) ?? {};
+      const { [id]: _, ...rest } = noted;
       const shown = !archived && !(await isDir(String(rows.find((project) => String(project.id) === id)!.worktree)));
       await this.store?.set(AUTO, shown ? { ...rest, [id]: SHOWN } : rest);
       await withDatabase(this.dbPath(), (database) => {
         const found = get(database, "select id from project where id = ?", id);
         if (!found) throw new Error("That project isn't in OpenCode's database");
         run(database, "update project set time_archived = ? where id = ?", now, id);
-      });
+      }).catch(async (error) => { await this.store?.set(AUTO, noted); throw error; });
       await this.notify(id);
       return { id, archived };
     });

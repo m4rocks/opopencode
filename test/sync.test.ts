@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { after } from "node:test";
 
+import { Skills } from "../src/skills.ts";
 import { editJsonc, parseJsonc, share, Sync, validKey } from "../src/sync.ts";
 
 const root = await mkdtemp(join(tmpdir(), "opopencode-sync-"));
@@ -22,8 +23,8 @@ class Box {
   readonly sync = new Sync(this.config, this.data, async (_, method, input) => {
     this.calls.push(method);
     const to = this.other.sync;
-    const { keys, state, contents, more } = JSON.parse(JSON.stringify(input ?? {}));
-    return JSON.parse(JSON.stringify(await (method === "sync.state" ? to.state() : method === "sync.content" ? to.content(keys) : to.apply(state, contents, more))));
+    const { keys, hashes, state, contents, more } = JSON.parse(JSON.stringify(input ?? {}));
+    return JSON.parse(JSON.stringify(await (method === "sync.state" ? to.state() : method === "sync.content" ? to.content(keys, hashes) : to.apply(state, contents, more))));
   });
   async put(path: string, text: string, ageMinutes?: number) {
     const at = join(this.config, path);
@@ -609,10 +610,10 @@ test("a setting that changes while it is fetched isn't taken for the one the sta
   const [a, b] = await pair();
   await b.put("opencode.json", json({ model: "p/original" }));
   const content = b.sync.content.bind(b.sync);
-  b.sync.content = async (keys) => {
+  b.sync.content = async (keys, hashes) => {
     b.sync.content = content;
     await b.put("opencode.json", json({ model: "p/passing" }));
-    const found = await content(keys);
+    const found = await content(keys, hashes);
     await b.put("opencode.json", json({ model: "p/original" }));
     return found;
   };
@@ -654,4 +655,80 @@ test("a round with nothing new writes nothing, and two OpenCodes that start at o
   const data = join(root, "twins");
   const ids = await Promise.all([1, 2, 3].map(() => (new Sync(b.config, data) as any).load().then((saved: { id: string }) => saved.id)));
   assert.equal(new Set(ids).size, 1);
+});
+
+test("a skill the user makes while one by its name arrives stays theirs, whichever file they wrote", async () => {
+  const [a, b] = await pair();
+  await b.put("skills/demo/a/first.md", "theirs");
+  await b.put("skills/demo/SKILL.md", "theirs");
+  const write = (a.sync as any).writeFiles.bind(a.sync);
+  (a.sync as any).writeFiles = async (...given: unknown[]) => { (a.sync as any).writeFiles = write; await a.put("skills/demo/SKILL.md", "mine"); return write(given[0], Object.fromEntries(Object.entries(given[1] as object).sort(([x]) => (x === "SKILL.md" ? 1 : -1))), given[2]); };
+  assert.deepEqual((await a.run()).received.changed, []);
+  assert.equal(await a.text("skills/demo/SKILL.md"), "mine");
+  assert.deepEqual(await readdir(join(a.config, "skills", "demo")), ["SKILL.md"]);
+  assert.deepEqual((await a.saved()).pending, []);
+  for (let round = 0; round < 2; round++) await a.run();
+  assert.equal(await a.text("skills/demo/SKILL.md"), "mine");
+});
+
+test("a value that another look noted in between isn't sent for the one that was asked for", async () => {
+  const [a, b] = await pair();
+  await b.put("opencode.json", json({ model: "p/original" }));
+  const content = b.sync.content.bind(b.sync);
+  b.sync.content = async (keys, hashes) => {
+    b.sync.content = content;
+    await b.put("opencode.json", json({ model: "p/passing" }));
+    await b.sync.state();
+    const found = await content(keys, hashes);
+    await b.put("opencode.json", json({ model: "p/original" }));
+    return found;
+  };
+  for (let round = 0; round < 3; round++) await a.run();
+  assert.deepEqual([(await a.settings()).model, (await b.settings("opencode.json")).model], ["p/original", "p/original"]);
+});
+
+test("files made under a place that something arrives at stay", async () => {
+  const [a, b] = await pair();
+  await b.put("skills/demo/SKILL.md", "theirs");
+  await b.put("commands/go.md", "theirs");
+  await a.put("commands/go.md/mine.md", "mine");
+  const look = (a.sync as any).look.bind(a.sync);
+  (a.sync as any).look = async (saved: unknown, key: string) => { const found = await look(saved, key); if (key === "skill/demo") await a.put("skills/demo/mine.txt", "mine"); return found; };
+  await a.run();
+  assert.deepEqual([await a.text("commands/go.md/mine.md"), await a.text("skills/demo/mine.txt")], ["mine", "mine"]);
+
+  // The same for a skill that is replaced: what came after its backup isn't in it.
+  const [c, d] = await pair();
+  await c.put("skills/demo/SKILL.md", "old", 5);
+  await c.run();
+  await d.put("skills/demo/SKILL.md", "new");
+  const again = (c.sync as any).look.bind(c.sync);
+  (c.sync as any).look = async (saved: unknown, key: string) => { const found = await again(saved, key); await c.put("skills/demo/late.txt", "mine"); return found; };
+  await c.run();
+  assert.deepEqual([await c.text("skills/demo/SKILL.md"), await c.text("skills/demo/late.txt")], ["new", "mine"]);
+});
+
+test("a file that is back by the time changes are sent isn't deleted over there", async () => {
+  const [a, b] = await pair();
+  await a.put("AGENTS.md", "rules", 5);
+  await a.run();
+  await a.drop("AGENTS.md");
+  const apply = a.sync.apply.bind(a.sync);
+  a.sync.apply = async (...given) => { await a.put("AGENTS.md", "rules"); return apply(...given); };
+  await a.run();
+  assert.equal(await b.text("AGENTS.md"), "rules");
+});
+
+test("a skill switched off during a sync stays off", async () => {
+  const [a, b] = await pair();
+  await a.put("opencode.json", json({ model: "p/old" }), 5);
+  await a.run();
+  await b.put("opencode.jsonc", json({ model: "p/new" }));
+  const write = (a.sync as any).writeConfig.bind(a.sync);
+  let toggled: Promise<unknown> | undefined;
+  (a.sync as any).writeConfig = async (...given: unknown[]) => { toggled = new Skills({ config: a.config, home: a.folder }).toggle({ name: "math", scope: "global", on: false }); await new Promise((resolve) => setTimeout(resolve, 50)); return write(...given); };
+  await a.run();
+  await toggled;
+  const now = await a.settings("opencode.json");
+  assert.deepEqual([now.model, now.policies?.[0]?.resource], ["p/new", "math"]);
 });

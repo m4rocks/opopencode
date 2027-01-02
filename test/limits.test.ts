@@ -243,3 +243,17 @@ test("the sidebar shows what the agent is told, and a reading without a reset do
   assert.equal(await shown(), 100);
   resetClaude();
 });
+
+test("once Claude's last window is over, it is read again at once", async () => {
+  resetClaude();
+  let reads = 0;
+  const reader: any = [["claude", "Claude", async () => { reads++; return claudeWindows(); }]];
+  const resetsAt = Math.floor(Date.now() / 1000) + 2;
+  await rememberClaude({ rateLimitType: "five_hour", resetsAt, utilization: 0.85 });
+  await limits(["claude-agent"], true, reader);
+  await new Promise((resolve) => setTimeout(resolve, resetsAt * 1000 - Date.now() + 50));
+  await rememberClaude({ rateLimitType: "five_hour", resetsAt, utilization: 0.85 });
+  assert.deepEqual((await limits(["claude-agent"], false, reader))[0]!.windows, []);
+  assert.equal(reads, 2);
+  resetClaude();
+});

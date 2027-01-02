@@ -365,6 +365,43 @@ test("a request that was stopped before it began starts nothing, and a deleted c
   await Promise.race([answer, new Promise((_, reject) => setTimeout(() => reject(new Error("still waiting")), 3_000).unref())]);
 });
 
+test("a stopped request leaves the turn that runs alone, and a chat deleted while it starts starts nothing", async (t) => {
+  const host = lend([]);
+  const ask = (sessionID: string, text: string, abortSignal?: AbortSignal) => languageModel(AGY, "default", host).doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text }] }], headers: { "x-opopencode-session": sessionID, "x-opopencode-kind": "primary" }, abortSignal });
+  t.after(() => { endChat("ses_runs"); endChat("ses_early"); });
+  let finish = () => {}, stopped = false, begun = () => {};
+  const began = new Promise<void>((resolve) => { begun = resolve; });
+  host.tools = () => [tool("wait", async (_: unknown, call: { signal: AbortSignal }) => { call.signal.addEventListener("abort", () => { stopped = true; }); begun(); await new Promise<void>((resolve) => { finish = resolve; }); return { content: "" }; }, { reads: true })];
+  const running = ask("ses_runs", '{"call":"wait"}');
+  await began;
+  await ask("ses_runs", "x", AbortSignal.abort());
+  assert.equal(stopped, false);
+  finish();
+  await running;
+
+  const { instructions } = host;
+  let go = () => {}, asked = () => {};
+  const waiting = new Promise<void>((resolve) => { asked = resolve; });
+  host.instructions = async () => { asked(); await new Promise<void>((resolve) => { go = resolve; }); return instructions(); };
+  let looked = 0;
+  const { load } = host;
+  host.load = async (key) => { looked++; return load(key); };
+  const early = ask("ses_early", "x");
+  await waiting;
+  endChat("ses_early");
+  go();
+  await early;
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(looked, 0);
+});
+
+test("a chat of an older version of this plugin can be ended", () => {
+  let stops = 0;
+  (globalThis as any).__opopencode_chats6.set(`${AGY}:ses_older`, { stop: () => { stops++; } });
+  endChat("ses_older");
+  assert.deepEqual([stops, (globalThis as any).__opopencode_chats6.has(`${AGY}:ses_older`)], [1, false]);
+});
+
 test("stopping an agent ends what it started too", { skip: process.platform === "win32" }, async () => {
   const marker = join(folder, "child");
   const agent = new Agent("/bin/sh", ["-c", `sleep 60 & echo $! > '${marker}'; wait`]);

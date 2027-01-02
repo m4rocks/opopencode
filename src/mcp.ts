@@ -75,7 +75,7 @@ class Refused extends Error {
   constructor(code: number, message: string) { super(message); this.code = code; }
 }
 
-interface Job { stop: AbortController; done: Promise<Json> }
+interface Job { stop: AbortController; done: Promise<Json>; /** Until an unfetched result is let go. */ expiry?: NodeJS.Timeout }
 
 export class ToolServer {
   private readonly lender: Lender;
@@ -107,7 +107,8 @@ export class ToolServer {
   offers(name: string): boolean { return [WAIT, ...this.lender.tools()].some((tool) => tool.name === name); }
 
   /** Stops every running tool: the user pressed Stop. */
-  cancel() { for (const job of this.jobs.values()) job.stop.abort(); this.jobs.clear(); }
+  cancel() { for (const [id, job] of this.jobs) { job.stop.abort(); this.drop(id); } }
+  private drop(id: string) { clearTimeout(this.jobs.get(id)?.expiry); this.jobs.delete(id); }
 
   close() { this.cancel(); this.server.close(); this.server.closeAllConnections(); }
 
@@ -179,7 +180,7 @@ export class ToolServer {
     const done = run();
     this.jobs.set(id, { stop, done });
     // An agent that forgot about it would leave its result here for good.
-    void done.then(() => setTimeout(() => this.jobs.delete(id), KEPT).unref());
+    void done.then(() => { const job = this.jobs.get(id); if (job !== undefined) job.expiry = setTimeout(() => this.drop(id), KEPT).unref(); });
     return id;
   }
 
@@ -200,9 +201,9 @@ export class ToolServer {
     job.stop.signal.removeEventListener("abort", leave);
     if (job.stop.signal.aborted) return answered("Stopped", true);
     // Nobody heard the answer. A tool whose own call was cancelled ends; one that is only waited for goes on.
-    if (gone.aborted) { if (first) { job.stop.abort(); this.jobs.delete(id); } return answered("Cancelled", true); }
+    if (gone.aborted) { if (first) { job.stop.abort(); this.drop(id); } return answered("Cancelled", true); }
     if (result === null) return answered(`Not finished yet, and still going: it may be working, or waiting for the user. Call ${WAIT.name} with id "${id}" for its result. Don't start it again.`);
-    this.jobs.delete(id);
+    this.drop(id);
     return result;
   }
 }

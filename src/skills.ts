@@ -577,9 +577,9 @@ export async function matchesInstalled(dir: string, expected: Record<string, str
 
 interface Old { path: string; stamp: string }
 /** One skill is put in place at a time, whichever project's window asked. */
-const placing = queue("skills.placing");
-/** And one switch is written at a time, as all of them are in the same config. */
-const switching = queue("skills.switching");
+const placing = queue("placing");
+/** And OpenCode's config has one writer at a time: a switch, or a sync. */
+export const configuring = queue("config");
 
 export class Skills {
   readonly config: string;
@@ -1013,7 +1013,7 @@ export class Skills {
    * otherwise. OpenCode then leaves it out everywhere: its own tool, its instructions and the list lent to the others.
    */
   toggle(input: { name?: unknown; scope?: string; project?: string | null; on?: unknown } = {}): Promise<{ name: string; off: boolean }> {
-    return switching(() => this.flip(input));
+    return configuring(() => this.flip(input));
   }
 
   private async flip(input: { name?: unknown; scope?: string; project?: string | null; on?: unknown }): Promise<{ name: string; off: boolean }> {

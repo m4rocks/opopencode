@@ -239,6 +239,8 @@ class Chat {
   private spent: Json = null;
   private timer: NodeJS.Timeout | undefined;
   private quiet: NodeJS.Timeout | undefined;
+  /** Deleted, so nothing may start any more. */
+  private over = false;
   opencodeAgent: string | undefined;
   readonly kind: Kind;
   readonly sessionID: string;
@@ -424,6 +426,7 @@ class Chat {
     const spec = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
     this.rules = spec === null ? "" : readFileSync(spec, "utf8");
     const held = spec === null ? { program: this.kind.program, env: {} } : wrap(spec, this.kind.program);
+    if (this.over) throw new Error("This chat was deleted");
     // OpenCode gives its own shells the session's id, which scripts and skills go by.
     const agent = new Agent(held.program, this.kind.args, { cwd: this.host.cwd, env: { ...this.kind.env, ...held.env, ...(this.single ? {} : { OPENCODE_SESSION_ID: this.sessionID }) } });
     // One that was told to stop still says a last thing, which is no news.
@@ -436,6 +439,8 @@ class Chat {
       this.untold = this.instructions !== "" && !this.single && !appends(initialized);
       // Titles and summaries get no tools.
       if (!this.single && initialized?.agentCapabilities?.mcpCapabilities?.http) this.tools = await ToolServer.start({ tools: () => this.offered(), context: (tool) => this.lend(tool), agent: () => this.opencodeAgent, patience: this.kind.patience });
+      // Stopped while the tools started, which are then closed below.
+      if (this.agent !== agent) throw new Error("The agent was stopped");
       const saved = this.session === "" ? await this.host.load(this.key) : { session: this.session, seen: this.seen };
       if (saved?.session && initialized?.agentCapabilities?.sessionCapabilities?.resume) {
         try {
@@ -498,6 +503,8 @@ class Chat {
     return new ReadableStream({
       cancel: () => drop(),
       start: async (controller) => {
+        // No listener hears of a stop that came before it, and a turn that is running has nothing to do with this one.
+        if (options.abortSignal?.aborted) { controller.enqueue({ type: "stream-start", warnings: [] }); controller.close(); return; }
         let over = false;
         const close = () => {
           if (over) return;
@@ -526,8 +533,6 @@ class Chat {
         this.abort = drop = abort;
         options.abortSignal?.addEventListener("abort", abort, { once: true });
         controller.enqueue({ type: "stream-start", warnings: [] });
-        // No listener hears of a stop that came before it.
-        if (options.abortSignal?.aborted) abort();
         const before = this.gate;
         let pass = () => {};
         this.gate = new Promise((resolve) => { pass = resolve; });
@@ -620,7 +625,7 @@ class Chat {
   }
 
   /** For good: whoever still reads its answer is told that there is no more. */
-  end() { this.abort(); this.stop(); }
+  end() { this.over = true; this.abort(); this.stop(); }
 
   stop() { clearTimeout(this.timer); this.agent?.stop(); this.agent = null; this.tools?.close(); this.tools = null; this.prompts = 0; this.cancelled = false; }
 }
@@ -696,7 +701,7 @@ export const interrupt = (sessionID: string, at: number) => { for (const [, chat
 export const left = (sessionID: string, at: number) => { for (const [, chat] of chatsOf(sessionID)) chat.left(at); };
 export const relock = () => { for (const chat of chats.values()) void chat.relock().catch(() => {}); };
 export const remode = () => { for (const chat of chats.values()) void chat.remode().catch(() => {}); };
-export const endChat = (sessionID: string) => { codes.delete(sessionID); for (const [key, chat] of chatsOf(sessionID)) { chat.end(); chats.delete(key); } };
+export const endChat = (sessionID: string) => { codes.delete(sessionID); for (const [key, chat] of chatsOf(sessionID)) { chats.delete(key); if (chat.end) chat.end(); else chat.stop(); } };
 
 export interface Offer { models: { id: string; name: string; efforts: string[]; context: number }[]; commands: { name: string; description: string }[]; version?: string; error?: string }
 const offers: Map<string, Promise<Offer>> = ((globalThis as Json).__opopencode_offers ??= new Map());

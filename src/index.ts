@@ -293,7 +293,7 @@ export default {
       "scheme.set": ({ scheme, time }) => publishScheme(ctx.storage, { scheme, time }),
       "scheme.sync": async (input) => syncScheme(ctx.storage, await computers.list(), input),
       "sync.state": () => sync.state(),
-      "sync.content": ({ keys }) => sync.content(keys),
+      "sync.content": ({ keys, hashes }) => sync.content(keys, hashes),
       "sync.receive": ({ state, contents, more }) => sync.apply(state, contents, more === true),
       "sync.now": async ({ name }) => sync.run(await computers.named(name)),
       "sync.status": async () => sync.status(),
@@ -314,52 +314,56 @@ export default {
     announcers.add(announce);
 
     let live = true;
+    const heard = async (event: Json) => {
+      if (event.type === "project.updated") { syncProjects(); return; }
+      if (event.type === "session.step.ended") {
+        const info = claudeRateLimitOf(event.data?.native);
+        if (info !== undefined) await rememberClaude(info).catch(() => {});
+        return;
+      }
+      if (event.type === "session.step.failed") {
+        const body = event.data?.error?.response?.body;
+        if (typeof body === "string") {
+          try { await rememberClaude(JSON.parse(body)).catch(() => {}); } catch {}
+        }
+        return;
+      }
+      if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") { closeIfEnded(ctx, event.data.sessionID); left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime()); return; }
+      if (event.type === "session.execution.interrupted") {
+        void host.settle(event.data.sessionID).catch(() => {});
+        closeIfEnded(ctx, event.data.sessionID);
+        left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
+        if (event.data.reason === "user" || event.data.reason === "inactivity") interrupt(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
+        return;
+      }
+      if (event.type === "session.inbox.enqueued") {
+        if (event.data.item?.type === "user" && event.data.item.delivery === "steer" && !steered.has(event.data.inboxID)) {
+          // Every open project folder hears this event; the message interrupts once.
+          steered.add(event.data.inboxID);
+          steer(event.data.sessionID, event.data.item.payload?.text ?? "");
+        }
+        if (event.data.item?.type === "user") keepOpen(event.data.sessionID);
+        // Written to from anywhere, such as the phone app: every window gets its tab.
+        if (servesWindows() && event.data.item?.type === "user") void open.add([], [event.data.sessionID]).catch(() => {});
+        return;
+      }
+      if (event.type === "session.archived" || event.type === "session.deleted") void open.remove(event.data?.sessionID).catch(() => {});
+      if (event.type === "session.archived") return;
+      const id = event.data?.id;
+      const answer = event.type === "form.replied" ? event.data.answer?.answer : null;
+      if (event.type.startsWith("form.")) {
+        answers.get(id)?.(event.type === "form.replied" ? event.data.answer : null);
+        answers.delete(id);
+        const question = asked.get(id);
+        asked.delete(id);
+        if (question !== undefined && answer !== null) await question.ctx.session.prompt({ sessionID: event.data.sessionID, text: `> ${question.question}\n\n${answer}`, delivery: "steer" }).catch(() => {});
+      } else { endChat(event.data?.sessionID); await switches.forget(event.data?.sessionID).catch(() => {}); }
+    };
     void (async () => {
       for await (const event of ctx.event.subscribe({ types: ["form.replied", "form.cancelled", "session.deleted", "session.archived", "session.inbox.enqueued", "session.execution.interrupted", "session.execution.succeeded", "session.execution.failed", "session.step.ended", "session.step.failed", "project.updated"] })) {
         if (!live) return;
-        if (event.type === "project.updated") { syncProjects(); continue; }
-        if (event.type === "session.step.ended") {
-          const info = claudeRateLimitOf(event.data?.native);
-          if (info !== undefined) await rememberClaude(info).catch(() => {});
-          continue;
-        }
-        if (event.type === "session.step.failed") {
-          const body = event.data?.error?.response?.body;
-          if (typeof body === "string") {
-            try { await rememberClaude(JSON.parse(body)).catch(() => {}); } catch {}
-          }
-          continue;
-        }
-        if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") { closeIfEnded(ctx, event.data.sessionID); left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime()); continue; }
-        if (event.type === "session.execution.interrupted") {
-          void host.settle(event.data.sessionID).catch(() => {});
-          closeIfEnded(ctx, event.data.sessionID);
-          left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
-          if (event.data.reason === "user" || event.data.reason === "inactivity") interrupt(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
-          continue;
-        }
-        if (event.type === "session.inbox.enqueued") {
-          if (event.data.item?.type === "user" && event.data.item.delivery === "steer" && !steered.has(event.data.inboxID)) {
-            // Every open project folder hears this event; the message interrupts once.
-            steered.add(event.data.inboxID);
-            steer(event.data.sessionID, event.data.item.payload?.text ?? "");
-          }
-          if (event.data.item?.type === "user") keepOpen(event.data.sessionID);
-          // Written to from anywhere, such as the phone app: every window gets its tab.
-          if (servesWindows() && event.data.item?.type === "user") void open.add([], [event.data.sessionID]).catch(() => {});
-          continue;
-        }
-        if (event.type === "session.archived" || event.type === "session.deleted") void open.remove(event.data?.sessionID).catch(() => {});
-        if (event.type === "session.archived") continue;
-        const id = event.data?.id;
-        const answer = event.type === "form.replied" ? event.data.answer?.answer : null;
-        if (event.type.startsWith("form.")) {
-          answers.get(id)?.(event.type === "form.replied" ? event.data.answer : null);
-          answers.delete(id);
-          const question = asked.get(id);
-          asked.delete(id);
-          if (question !== undefined && answer !== null) await question.ctx.session.prompt({ sessionID: event.data.sessionID, text: `> ${question.question}\n\n${answer}`, delivery: "steer" }).catch(() => {});
-        } else { endChat(event.data?.sessionID); await switches.forget(event.data?.sessionID).catch(() => {}); }
+        // One that goes wrong must not end the listening.
+        await heard(event).catch((error) => console.warn("opopencode: an event could not be handled", error));
       }
     })().catch(() => {});
     return () => { if (syncTimer) clearInterval(syncTimer); stopSync(); void stopLsp(cwd); live = false; stopRelock(); stopLimit(); announcers.delete(announce); agents.stop(); };

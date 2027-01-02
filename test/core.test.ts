@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import test from "node:test";
 
+import { queue } from "../src/shared.ts";
+
 import { Turn, unseen } from "../src/acp.ts";
 import { answerOf, callID, formOf, permissionsOf, plainHistory } from "../src/cards.ts";
 import { distill } from "../src/distill.ts";
@@ -198,4 +200,18 @@ test("a limit that is known outlives a bad answer, until it resets", async () =>
   answer = async () => [week(8, at)];
   assert.equal((await read())[0]!.windows[0]!.used, 8);
   assert.equal(reads, 2);
+});
+
+test("a line goes on after a failure, and waits for what an older version of this plugin still writes", async () => {
+  let free = () => {};
+  (globalThis as any).__opopencode_testing = { last: new Promise<void>((resolve) => { free = resolve; }) };
+  const order: number[] = [];
+  const first = queue("testing")(async () => { order.push(1); throw new Error("no"); });
+  const second = queue("testing")(async () => { order.push(2); });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(order, []);
+  free();
+  await assert.rejects(first, /no/);
+  await second;
+  assert.deepEqual(order, [1, 2]);
 });

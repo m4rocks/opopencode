@@ -20,7 +20,7 @@ export function inputFor(tokens: number, limit: { context?: number; input?: numb
   const { context, input } = limit;
   const window = context && input ? Math.min(context, input) : input || context || Infinity;
   if (window !== Infinity && startOf(window, buffer) <= tokens) return undefined;
-  let [low, high] = [tokens, Math.min(window, tokens * 100)];
+  let [low, high] = [tokens, Math.min(window, tokens * 10_000)];
   while (high - low > 1) { const middle = Math.floor((low + high) / 2); if (startOf(middle, buffer) < tokens) low = middle; else high = middle; }
   return high;
 }

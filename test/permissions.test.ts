@@ -225,7 +225,7 @@ test("under the lock only Plan writes its plans, a one-letter machine is another
     assert.equal((await ask("ses_lock", "edit", [plan], "allow", { agent: "build" })).effect, "deny");
     assert.equal((await ask("ses_lock", "edit", [plan], "allow", { agent: "plan" })).effect, "allow");
     if (process.platform !== "win32") assert.equal((await ask("ses_lock", "edit", ["x:/etc/passwd"], "allow")).effect, "deny");
-    assert.equal((await ask("ses_lock", "edit", [join(project, ".git", "worktrees", "by-hand", "commondir")], "allow")).effect, "deny");
+    for (const name of ["commondir", "HEAD", "index"]) assert.equal((await ask("ses_lock", "edit", [join(project, ".git", "worktrees", "by-hand", name)], "allow")).effect, "deny", name);
   } finally { unlockIt("ses_lock"); git("worktree", "remove", "--force", away); }
 });
 

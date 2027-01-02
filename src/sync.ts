@@ -6,8 +6,8 @@ import { basename, dirname, join } from "node:path";
 import { type Computer, configFolder, plugin } from "./computers.ts";
 import { core } from "./core.ts";
 import type { Core } from "./core-types.ts";
-import { ifMissing, plain, queue, said, writeAtomic } from "./shared.ts";
-import { isSafeRelPath, matchesInstalled } from "./skills.ts";
+import { ifMissing, inLine, plain, said, writeAtomic } from "./shared.ts";
+import { configuring, isSafeRelPath, matchesInstalled } from "./skills.ts";
 
 type Json = any;
 /** What a computer has: `skill/<name>`, `file/<path in the config folder>` and `config/<top-level key>`. */
@@ -81,8 +81,9 @@ interface ConfigFile { path: string; text: string; original: string; values: Rec
 /** `seen` is the hash of what is here, when it isn't the item's own because a side keeps a field back. */
 interface Saved { id: string; met: string[]; items: Record<string, Item>; /** Items being written; cut short, they aren't the user's edits. */ pending: string[] }
 
-const running: { timer?: NodeJS.Timeout; owners: Set<() => Promise<void>>; syncs: Map<string, Promise<Report>>; last: Map<string, Json> } =
-  ((globalThis as Json).__opopencode_sync ??= { owners: new Set(), syncs: new Map(), last: new Map() });
+const running: { timer?: NodeJS.Timeout; owners: Set<() => Promise<void>>; syncs: Map<string, Promise<Report>>; last: Map<string, Json>; /** One line per data folder. */ locks: Map<string, Promise<unknown>> } =
+  ((globalThis as Json).__opopencode_sync ??= { owners: new Set(), syncs: new Map(), last: new Map(), locks: new Map() });
+const hashesOf = (state: { items: Record<string, Item> }, keys: string[]) => Object.fromEntries(keys.flatMap((key) => (state.items[key] === undefined ? [] : [[key, state.items[key].hash]])));
 
 /** Whether a skill's record is about the files in `folder`. */
 async function describes(folder: string, record: Buffer | undefined): Promise<boolean> {
@@ -111,12 +112,13 @@ export class Sync {
     });
   }
 
-  content(keys: string[]): Promise<Record<string, Content>> {
+  /** `asked`: the hashes the state gave for them, which another look may have replaced since. 0.1.3 doesn't send them. */
+  content(keys: string[], asked?: Record<string, string>): Promise<Record<string, Content>> {
     return this.alone(async () => {
       const { items } = await this.load();
       const { found } = await this.scan();
       // Changed since the state was asked for, it isn't what that state says. The next round has the new one.
-      const same = (key: string) => found.get(key)?.hash === (items[key]?.seen ?? items[key]?.hash);
+      const same = (key: string) => found.get(key)?.hash === (items[key]?.seen ?? items[key]?.hash) && (asked === undefined || asked[key] === items[key]?.hash);
       return Object.fromEntries(keys.flatMap((key) => (found.has(key) && same(key) ? [[key, found.get(key)!.content()]] : [])));
     });
   }
@@ -190,7 +192,7 @@ export class Sync {
         }
       }
 
-      const written = await this.writeConfig((scan.config ?? []).filter((file) => file.text !== file.original), backup);
+      const written = await configuring(() => this.writeConfig((scan.config ?? []).filter((file) => file.text !== file.original), backup));
       // OpenCode or the user wrote it meanwhile; the next round starts from that.
       if (!written) report.skipped.push({ key: "config", why: "the config changed during the sync" });
       else for (const [key, item] of edits) {
@@ -236,19 +238,20 @@ export class Sync {
   private async both(computer: Computer): Promise<Report> {
     const theirs = core("sync.checked", (await this.ask(computer, "sync.state")) ?? null);
     const mine = await this.state();
+    const before = this.stored;
     const contents: Record<string, Content> = {};
-    for (const keys of core("sync.wanted", { mine, theirs })) Object.assign(contents, await this.ask(computer, "sync.content", { keys }, 60_000));
+    for (const keys of core("sync.wanted", { mine, theirs })) Object.assign(contents, await this.ask(computer, "sync.content", { keys, hashes: hashesOf(theirs, keys) }, 60_000));
     const received = await this.apply(theirs, contents);
 
     // Most rounds change nothing here, and then there is nothing new to read.
-    const now = received.changed.length + received.deleted.length + received.kept.length + received.skipped.length === 0 && mine.met.includes(theirs.id) ? mine : await this.state();
+    const now = this.stored === before && received.changed.length + received.deleted.length + received.kept.length + received.skipped.length === 0 && mine.met.includes(theirs.id) ? mine : await this.state();
     const calls = core("sync.handover", { mine: now, theirs });
     // This computer's own config being unreadable also leaves the link unfinished.
     const unread = now.skipped.filter((each) => each.key === "config");
     const answers: Applied[] = [];
     for (const [at, { keys, full }] of calls.entries()) {
       const state = { ...now, skipped: unread, items: Object.fromEntries(keys.map((key) => [key, now.items[key]])) };
-      answers.push(await this.ask(computer, "sync.receive", { state, contents: full ? await this.content(keys) : {}, more: at < calls.length - 1 }, 60_000));
+      answers.push(await this.ask(computer, "sync.receive", { state, contents: full ? await this.content(keys, hashesOf(now, keys)) : {}, more: at < calls.length - 1 }, 60_000));
     }
     const sent = answers.reduce((all, each) => ({ changed: [...all.changed, ...each.changed], deleted: [...all.deleted, ...each.deleted], kept: [...all.kept, ...each.kept], skipped: [...all.skipped, ...each.skipped], missing: [...new Set([...all.missing, ...each.missing])] }), NONE);
     // One line per thing, whichever side it stayed on.
@@ -263,7 +266,7 @@ export class Sync {
 
   // One at a time per data folder, however many project folders have the plugin open.
   private alone<A>(work: () => Promise<A>): Promise<A> {
-    return queue(`sync ${this.data}`)(work);
+    return inLine(() => running.locks.get(this.data), (next) => void running.locks.set(this.data, next))(work);
   }
 
   private async load(): Promise<Saved> {
@@ -288,7 +291,7 @@ export class Sync {
   }
   /** Backs an item up and rewrites it, unless the user changed it since the round looked. */
   private async replace(saved: Saved, key: string, seen: string | undefined, backup: string, files: Record<string, Buffer>): Promise<boolean> {
-    await this.keep(backup, key);
+    const kept = await this.keep(backup, key);
     const pending = saved.pending.includes(key);
     if (!pending) saved.pending.push(key);
     await this.save(saved);
@@ -297,7 +300,7 @@ export class Sync {
       if (!pending) saved.pending = saved.pending.filter((each) => each !== key);
       return false;
     }
-    const written = await this.writeFiles(key, files, seen === undefined);
+    const written = await this.writeFiles(key, files, seen === undefined, kept);
     if (!written && !pending) saved.pending = saved.pending.filter((each) => each !== key);
     return written;
   }
@@ -455,12 +458,14 @@ export class Sync {
 
   private place(key: string): string { return key.startsWith("skill/") ? `skills/${key.slice(6)}` : key.slice(5); }
 
-  private async keep(backup: string, key: string) {
-    const place = this.place(key);
-    for (const path of await this.files(place)) {
+  /** Copies an item to the backups, and says which files that were. */
+  private async keep(backup: string, key: string): Promise<Set<string>> {
+    const paths = await this.files(this.place(key));
+    for (const path of paths) {
       await mkdir(dirname(join(backup, path)), { recursive: true });
       await copyFile(join(this.config, path), join(backup, path));
     }
+    return new Set(paths);
   }
 
   /** Every file at a place, private ones too. */
@@ -473,25 +478,37 @@ export class Sync {
 
   /**
    * Makes an item hold exactly these files, apart from the private ones, which are this computer's own. `fresh`: there
-   * was none. False, with nothing written, when there is one by now.
+   * was none. False, with nothing left behind, when there is one by now.
    */
-  private async writeFiles(key: string, files: Record<string, Buffer>, fresh: boolean): Promise<boolean> {
+  private async writeFiles(key: string, files: Record<string, Buffer>, fresh: boolean, kept: Set<string>): Promise<boolean> {
     const place = this.place(key);
     const at = (name: string) => (name === "" ? place : `${place}/${name}`);
     const wanted = new Set(Object.keys(files).map(at));
     for (const path of wanted) await guard(this.config, path);
     await guard(this.config, place);
-    for (const path of await this.files(place)) {
-      if (wanted.has(path) || isPrivate(path.slice(place.length + 1) || path)) continue;
+    const there = (await this.files(place)).filter((path) => !isPrivate(path.slice(place.length + 1) || path));
+    // A skill's record can be left without its skill. Anything else is the user's, made since or under a folder by this name.
+    if (fresh && there.some((path) => !isRecord(path))) return false;
+    for (const path of there) {
+      // One without a backup came since, and stays.
+      if (wanted.has(path) || !kept.has(path)) continue;
       await rm(join(this.config, path));
       // The record can be the last thing in its skill's folder, and a folder left there would keep the name taken.
       if (isRecord(path)) await rmdir(join(this.config, dirname(path))).catch(() => {});
       for (let folder = dirname(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname(folder)) if (!(await rmdir(join(this.config, folder)).then(() => true, () => false))) break;
     }
-    for (const [index, [name, bytes]] of Object.entries(files).entries()) {
-      try { await writeAtomic(join(this.config, at(name)), bytes, { fresh }); } catch (error) {
-        if (fresh && index === 0 && (error as NodeJS.ErrnoException).code === "EEXIST") return false;
-        throw error;
+    const made: [string, Buffer][] = [];
+    for (const [name, bytes] of Object.entries(files)) {
+      const path = join(this.config, at(name));
+      try { await writeAtomic(path, bytes, { fresh }); made.push([path, bytes]); } catch (error) {
+        if (!fresh || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        // The user made one of them meanwhile: what came before it goes again, and the item is theirs.
+        for (const [mine, was] of made) {
+          if (!(await readFile(mine).catch(() => null))?.equals(was)) continue;
+          await rm(mine, { force: true });
+          for (let folder = dirname(mine); folder.length >= join(this.config, place).length; folder = dirname(folder)) if (!(await rmdir(folder).then(() => true, () => false))) break;
+        }
+        return false;
       }
     }
     return true;

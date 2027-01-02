@@ -183,10 +183,10 @@ export function rulesFor(directory: string, id: string, agent: { state: string[]
   if (git !== null) inGit.push(
     ...["hooks", "config", "config.lock", "config.worktree"].map((name) => join(git.repository, name)),
     ...(folded(git.gitDir) === folded(git.repository) ? [] : pointers(git.gitDir)),
-    // Git runs there by what these say, and nothing else of them is in this project.
-    ...elsewhere(git.repository, project).flatMap(pointers),
   );
   const made = worktreesOf(project, git);
+  // Another worktree's branch, staged files and hooks are no part of this project, though git keeps them in here.
+  if (git !== null) inGit.push(...elsewhere(git.repository, project).filter((each) => !made.some(({ gitDir }) => folded(real(gitDir)) === folded(real(each)))));
   const worktrees = made.map(({ folder }) => folder);
   inGit.push(...made.flatMap(({ folder, gitDir }) => [join(folder, ".git"), ...pointers(gitDir)]));
   return {
