@@ -345,6 +345,17 @@ function setup(ctx, shared) {
 				disabled: page.busy !== "",
 				onChange: view.Handler(attempt(async (event) => saveSettings("cache-notice", { cacheNotice: event.checked === true }))),
 			})),
+			ui.settingsRow({
+				id: "opopencode-show-left",
+				title: "Show usage as",
+				description: "What the sidebar and /limits on your phone show of each plan.",
+			}, ui.select({
+				key: "show-left",
+				label: "Show usage as",
+				value: page.settings.showLeft ? "left" : "used",
+				options: [{ value: "used", label: "Used" }, { value: "left", label: "Left" }],
+				onChange: view.Handler(attempt(async (event) => saveSettings("show-left", { showLeft: event.value === "left" }))),
+			})),
 			...usageRows(view),
 		]);
 	}
@@ -501,6 +512,7 @@ function setup(ctx, shared) {
 			{ id: "opopencode-compact-at", title: "Auto-compact at", keywords: "compact compaction context limit tokens summarize threshold" },
 			{ id: "opopencode-check-done", title: "Check before done", keywords: "verify test lint typecheck finish agent" },
 			{ id: "opopencode-no-credits", title: "No agent credits in commits", keywords: "co-author coauthor trailer attribution generated with git commit pull request" },
+			{ id: "opopencode-show-left", title: "Show usage as", keywords: "usage limit percent used left remaining sidebar phone" },
 			{ id: "opopencode-on-limit", title: "When a usage limit is reached", keywords: "limit wait stop retry reset" },
 			{ id: "opopencode-limit-nudge", title: "Nudge agents when usage is high", keywords: "nudge usage limit warning concise pace" },
 			{ id: "opopencode-cache-notice", title: "Prompt cache expired notice", keywords: "nudge notice prompt cache expired banner composer" },

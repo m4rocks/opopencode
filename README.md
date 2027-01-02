@@ -16,7 +16,7 @@ OpenCode updates it by itself when there is a new release. `opencode plugin remo
 
 ## What you get
 
-- **Plan limits** at the foot of the sidebar, also those of a linked computer while one of its sessions is open, for Claude, OpenAI, OpenCode Go, Antigravity and Mistral Vibe. Choose which ones to show in Settings, **OPopencode**.
+- **Plan limits** at the foot of the sidebar, also those of a linked computer while one of its sessions is open, for Claude, OpenAI, OpenCode Go, Antigravity and Mistral Vibe. Choose which ones to show, and whether as used or left, in Settings, **OPopencode**.
 - **On your phone**, whose app shows no plugin windows: type `/limits`, `/permissions` or `/move` in a session. They answer with a form and use no model.
 - **GitHub** issues and pull requests in a pane: type `/github`. It needs the [GitHub CLI](https://cli.github.com), signed in.
 - **Antigravity and Mistral Vibe** as providers, through their own CLIs, which you install and sign in to yourself. Connect them in Settings, **Providers** (under "View all providers") or with `/connect`. They get OpenCode's subagents, skills and Code Mode too.

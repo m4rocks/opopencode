@@ -173,7 +173,7 @@ export default {
       const form = await ctx.session.form.create({ sessionID, title, fields, metadata: { kind: "question", opopencode: true } });
       return new Promise((resolve) => answers.set(form.id ?? form.data?.id, resolve));
     };
-    const own = commands({ ask: askUser, limits, switches, computers, moves });
+    const own = commands({ ask: askUser, limits, showLeft: async () => (await settings.read()).showLeft, switches, computers, moves });
     await ctx.command.transform((editor: Json) => { for (const each of own) editor.add(each); });
 
     await ctx.permission.hook("evaluate", (event: Json) => switches.evaluate(event, riskOf));

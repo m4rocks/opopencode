@@ -1,7 +1,7 @@
 // Slash commands that run here and not in a window, for the apps that show no plugin windows: the phone's. They ask with
 // a form, which every app shows, and no model is involved.
 import type { Computers } from "./computers.ts";
-import { clock, type Limits } from "./limits.ts";
+import { duration, type Limits, type Window } from "./limits.ts";
 import type { Moves } from "./move.ts";
 import type { permissions } from "./permissions.ts";
 
@@ -11,6 +11,8 @@ type Answer = Record<string, Json> | null;
 export interface CommandDeps {
   ask(sessionID: string, title: string, fields: Json[]): Promise<Answer>;
   limits(refresh?: boolean): Promise<Limits[]>;
+  /** Whether to show what is left, not what is used. */
+  showLeft(): Promise<boolean>;
   switches: Pick<ReturnType<typeof permissions>, "get" | "set">;
   computers: Pick<Computers, "list">;
   moves: Pick<Moves, "send">;
@@ -19,18 +21,38 @@ export interface CommandDeps {
 const said = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const choice = (key: string, title: string, description: string, options: string[]) => ({ key, type: "string", title, description, required: true, custom: false, options: options.map((value) => ({ value, label: value })) });
 
-/** One line for each window of each plan. */
-export const limitLines = (plans: Limits[], now = Date.now()) => plans.map(({ name, windows, error }) => [
-  name, ...(windows.length > 0 ? windows.map((each) => `  ${each.label}: ${Math.round(each.used)}% used${each.resetsAt === null ? "" : `, resets ${clock(each.resetsAt, now)}`}`) : [`  ${error ?? "Nothing known yet"}`]),
-].join("\n")).join("\n\n") || "No connected plan tells its limits.";
+const BAR = 10;
+/** The phone's app shows a form as plain text, so a limit is drawn with characters. */
+function drawn(name: string, { used, resetsAt }: Window, left: boolean, now: number): string {
+  const share = Math.round(Math.min(Math.max(left ? 100 - used : used, 0), 100));
+  // Only an empty or full one looks it.
+  const filled = share === 0 ? 0 : share === 100 ? BAR : Math.min(Math.max(Math.round((share / 100) * BAR), 1), BAR - 1);
+  return `${name}: ${share}% ${left ? "left" : "used"}\n${"▰".repeat(filled)}${"▱".repeat(BAR - filled)}${resetsAt === null ? "" : ` resets in ${duration(resetsAt - now)}`}`;
+}
+/** "Gemini Models, week" is long for a phone. */
+const short = (label: string) => label.replace(/ models, /i, ", ");
 
-export function commands({ ask, limits, switches, computers, moves }: CommandDeps) {
+/** Each plan's limits: all of them, or only the one that stops the agent first. */
+export const limitLines = (plans: Limits[], { left = false, every = false, now = Date.now() } = {}) => [
+  ...plans.filter((plan) => plan.windows.length > 0).map(({ name, windows }) => {
+    if (every) return [name.toUpperCase(), ...windows.map((each) => drawn(short(each.label), each, left, now))].join("\n");
+    const worst = windows.reduce((one, other) => (other.used > one.used ? other : one));
+    return drawn(`${name}, ${short(worst.label)}`, worst, left, now);
+  }),
+  ...plans.filter((plan) => plan.windows.length === 0).map(({ name, error }) => `${name}: ${error ?? "Nothing known yet"}`),
+].join("\n\n") || "No connected plan tells its limits.";
+
+export function commands({ ask, limits, showLeft, switches, computers, moves }: CommandDeps) {
   const tell = (sessionID: string, title: string, text: string) => ask(sessionID, title, [choice("answer", title, text, ["OK"])]);
 
   async function showLimits(sessionID: string) {
-    for (let refresh = false; ; refresh = true) {
-      const answer = await ask(sessionID, "Plan limits", [choice("answer", "Plan limits", limitLines(await limits(refresh)), ["Close", "Refresh"])]);
-      if (answer?.answer !== "Refresh") return;
+    let plans = await limits();
+    for (let every = false; ;) {
+      const more = plans.some((plan) => plan.windows.length > 1) ? [every ? "Overview" : "Every limit"] : [];
+      const answer = (await ask(sessionID, "Plan limits", [choice("answer", "Plan limits", limitLines(plans, { left: await showLeft(), every }), [...more, "Refresh", "Close"])]))?.answer;
+      if (answer === "Refresh") plans = await limits(true);
+      else if (answer !== undefined && more.includes(answer)) every = !every;
+      else return;
     }
   }
 
@@ -56,7 +78,7 @@ export function commands({ ask, limits, switches, computers, moves }: CommandDep
   }
 
   const all: [name: string, description: string, title: string, run: (sessionID: string, text: string) => Promise<unknown>][] = [
-    ["limits", "Show how much of your plans is used", "Plan limits", showLimits],
+    ["limits", "Show how much of your plans is used or left", "Plan limits", showLimits],
     ["permissions", "Auto-accept, or only write in this project", "Permissions of this session", changePermissions],
     ["move", "Move this session to a linked computer", "Move this session", move],
   ];
