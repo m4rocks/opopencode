@@ -20,6 +20,7 @@ Never do these to the user's own OpenCode:
 - Edit `~/.config/opencode`, `~/.local/share/opencode`, `~/.local/state/opencode` or the desktop app's data folder.
 - Put this checkout's path in its `plugins`. OpenCode watches a local plugin's whole folder, so every write here would reload the plugin in the user's sessions.
 - Copy its sign-ins into `.dev/`. Two copies of one sign-in can sign each other out.
+- Add projects to it. Showing a picture from a folder outside this project adds that folder as a project, so keep the pictures for your reports in `.try/`, which git ignores. If one was added anyway, tell the user and have it removed before you finish.
 
 ## Checks
 

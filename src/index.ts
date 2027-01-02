@@ -2,6 +2,8 @@ import { endChat, type Host, interrupt, KINDS, languageModel, left, offerCode, r
 import { addAgents } from "./agents.ts";
 import { plainHistory } from "./cards.ts";
 import { commands } from "./commands.ts";
+import { backupFor } from "./backup.ts";
+import { checkBeforeDone } from "./check.ts";
 import { lastOf, limitModels, relimit } from "./compact.ts";
 import { Computers } from "./computers.ts";
 import * as remote from "./computers.ts";
@@ -140,15 +142,30 @@ export default {
       event.messages.push({ text: warning, description: "Told the agent about your usage limit" });
     });
 
+    const askCheck = checkBeforeDone(ctx, api, async () => (await settings.read()).checkDone);
+    await ctx.session.hook("experimental.idle", (event: Json) => askCheck(event).catch(() => {}));
+
     await ctx.session.hook("retry", async (event: Json) => {
       const body = event.error?.response?.body;
       if (typeof body === "string") {
         try { await rememberClaude(JSON.parse(body)); } catch {}
       }
-      if ((await settings.read()).onLimit !== "wait" || !isLimitError(event.error.message)) return;
+      const { onLimit, backup } = await settings.read();
+      if (onLimit === "stop" || !isLimitError(event.error.message)) return;
       const now = Date.now();
-      let reset = resetOf(limitsOf(event.model.providerID, await limits(true)), now, event.model.id);
+      const known = await limits(true);
+      let reset = resetOf(limitsOf(event.model.providerID, known), now, event.model.id);
       if (reset === null && event.model.providerID === "claude-agent" && typeof event.error.retryAfterMs === "number") reset = now + event.error.retryAfterMs;
+      if (onLimit === "switch" && backup !== null) {
+        // A model may stand for another one, so the chosen one is looked at too. When this fails, the chat waits.
+        const switched = await (async () => {
+          const [session, models] = (await Promise.all([ctx.session.get({ sessionID: event.sessionID }), ctx.model.list()])).map((found: Json) => found?.data ?? found);
+          const next = backupFor(backup, [event.model, session.model], models, (id) => limitsOf(id, known));
+          if (next !== null) await ctx.session.switchModel({ sessionID: event.sessionID, model: next });
+          return next !== null;
+        })().catch(() => false);
+        if (switched) { event.decision = { retry: true, delay: 0 }; return; }
+      }
       if (reset !== null) event.decision = { retry: true, delay: reset - Date.now() + 60_000 };
     });
 
