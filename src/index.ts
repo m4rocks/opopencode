@@ -9,6 +9,7 @@ import { claudeEnv, claudeRateLimitOf, clock, inWords, isLimitError, knownLimits
 import { lspTools, stopLsp } from "./lsp-tools.ts";
 import { ownScheme, publishScheme, syncScheme } from "./appearance.ts";
 import { OpenSessions, servesWindows } from "./open.ts";
+import { closeSessionTool } from "./more-tools.ts";
 import { moveMethods, Moves, moveTools, ownServer } from "./move.ts";
 import { onChange, permissions } from "./permissions.ts";
 import { savedAccept, savedTabs } from "./snoozed.ts";
@@ -92,7 +93,7 @@ export default {
       return { shell: program, env };
     };
     const moves = new Moves({ computers, store: ctx.storage, own: ownServer(), choice: async (sessionID) => { const { auto, lock } = await switches.get({ sessionID }); return { auto, lock }; }, choose: (sessionID, choice) => switches.set({ sessionID, ...choice }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {}) });
-    const tools = [...baseTools(ctx, computers, limits, held), ...moveTools(ctx, moves), ...lspTools(ctx)];
+    const tools = [...baseTools(ctx, computers, limits, held), closeSessionTool(ctx, computers), ...moveTools(ctx, moves), ...lspTools(ctx)];
     await addTools(ctx, tools);
     await addTodo(ctx);
 

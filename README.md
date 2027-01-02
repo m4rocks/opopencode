@@ -49,6 +49,7 @@ To release, set the new version in `package.json`, `package-lock.json` and `gui/
 | `src/agents.ts`, `gui/agents.js` | Antigravity and Vibe as providers, and their slash commands |
 | `src/acp.ts`, `src/cards.ts` | Antigravity and Vibe through their own ACP modes, unmodified |
 | `src/tools.ts` | Tools the agents get |
+| `src/more-tools.ts` | The `close_session` tool agents get |
 | `src/limits.ts`, `github.ts`, `computers.ts` | Plan limits, GitHub and linked computers (`gui/app.js` adds their sessions to the sidebar) |
 | `src/permissions.ts`, `src/write-block*.ts`, `gui/permissions.js` | The two switches of the shield, and what holds a session's writes to its project |
 | `src/open.ts`, `gui/tabs.js` | Keeps the same sessions open on linked computers |

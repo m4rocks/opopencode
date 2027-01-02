@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 
 import { adminTool, batchArgument, elevator, inner, runElevated, shown, type System, windowsArgument } from "../src/admin.ts";
 import { Computers } from "../src/computers.ts";
-import { closest, moreTools, pickModel, snippet } from "../src/more-tools.ts";
+import { closeSessionTool, closest, moreTools, pickModel, snippet } from "../src/more-tools.ts";
 import { run } from "../src/run.ts";
 import { waiting } from "../src/tools.ts";
 
@@ -191,10 +191,12 @@ test("a model is picked by its exact name, and a wrong one names what is close",
 
 test("closing stops a session first, and never the one that asks", async () => {
   const log: string[] = [];
+  const asks: Json[] = [];
   const parents: Json = { ses_me: "ses_top", ses_top: undefined, ses_other: undefined };
   let idle = () => {};
   let refuse = false;
-  const ctx: Json = { location: { directory: "." }, permission: { assert: async () => {} },
+  let deny = false;
+  const ctx: Json = { location: { directory: "." }, permission: { assert: async (input: Json) => { asks.push(input); if (deny) throw new Error("Permission denied"); } },
     tool: { list: async () => [{ id: "opencode_session_interrupt", execute: async ({ sessionID }: Json) => { if (refuse) throw new Error("Permission denied"); log.push(`stop ${sessionID}`); } }] }, session: {
     get: async ({ sessionID }: Json) => { if (!(sessionID in parents)) throw new Error("404"); return { id: sessionID, title: sessionID, parentID: parents[sessionID] }; },
     update: async ({ sessionID, archived }: Json) => { log.push(`${archived ? "close" : "open"} ${sessionID}`); },
@@ -203,6 +205,7 @@ test("closing stops a session first, and never the one that asks", async () => {
   const tool = moreTools(ctx, new Computers({ get: async () => undefined, set: async () => {} })).find((each) => each.name === "close_session")!;
   await tool.execute({ session: "ses_other" }, call());
   await tool.execute({ session: "ses_other", closed: false }, call());
+  assert.deepEqual(asks.map((each) => each.action), ["opopencode_close_session", "opopencode_reopen_session"]);
   assert.deepEqual(log.splice(0), ["stop ses_other", "close ses_other", "open ses_other"]);
   assert.match((await tool.execute({ session: "ses_top" }, call())).content, /when its turn ends/);
   assert.deepEqual(log, []);
@@ -212,7 +215,47 @@ test("closing stops a session first, and never the one that asks", async () => {
   refuse = true;
   await assert.rejects(tool.execute({ session: "ses_other" }, call()), /denied/);
   assert.equal(log.length, 1);
+  refuse = false;
+  deny = true;
+  await assert.rejects(tool.execute({ session: "ses_other" }, call()), /Permission denied/);
+  assert.equal(log.length, 1);
+  deny = false;
   await assert.rejects(tool.execute({ session: "ses_none" }, call()), /No session here.*name the computer/);
+});
+
+test("reopening a session cancels the close that waits for its turn to end", async () => {
+  const log: string[] = [];
+  let waits: (() => void)[] = [];
+  const ctx: Json = { location: { directory: "." }, permission: { assert: async () => {} }, session: {
+    get: async ({ sessionID }: Json) => ({ id: sessionID, title: sessionID }),
+    update: async ({ sessionID, archived }: Json) => { log.push(`${archived ? "close" : "open"} ${sessionID}`); },
+    wait: () => new Promise<void>((resolve) => { waits.push(resolve); }),
+  } };
+  const tool = closeSessionTool(ctx, new Computers({ get: async () => undefined, set: async () => {} }));
+  const endTurn = async () => { const all = waits; waits = []; for (const resolve of all) resolve(); await new Promise((resolve) => setTimeout(resolve, 10)); };
+  assert.match((await tool.execute({ session: "ses_pending" }, call({ sessionID: "ses_pending" }))).content, /when its turn ends/);
+  await tool.execute({ session: "ses_pending", closed: false }, call({ sessionID: "ses_pending" }));
+  await endTurn();
+  assert.deepEqual(log, ["open ses_pending"]);
+  assert.match((await tool.execute({ session: "ses_pending" }, call({ sessionID: "ses_pending" }))).content, /when its turn ends/);
+  await endTurn();
+  assert.deepEqual(log, ["open ses_pending", "close ses_pending"]);
+});
+
+test("a close that fails after the turn tells the session", async () => {
+  const notes: string[] = [];
+  let wait = () => {};
+  const ctx: Json = { location: { directory: "." }, permission: { assert: async () => {} }, session: {
+    get: async ({ sessionID }: Json) => ({ id: sessionID, title: "Mine" }),
+    wait: () => new Promise<void>((resolve) => { wait = resolve; }),
+    update: async () => { throw new Error("disk full"); },
+    synthetic: async ({ text }: Json) => { notes.push(text); },
+  } };
+  const tool = closeSessionTool(ctx, new Computers({ get: async () => undefined, set: async () => {} }));
+  await tool.execute({ session: "ses_fail" }, call({ sessionID: "ses_fail" }));
+  wait();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.match(notes[0]!, /could not be closed: disk full/);
 });
 
 test("linked computers are searched together, and one that is off doesn't fail the rest", async () => {

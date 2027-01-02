@@ -97,3 +97,43 @@ test("every call the window and other computers make is one the plugin answers",
   assert.ok(asked.has("move.send") && asked.has("move.receive"));
   assert.deepEqual([...asked].filter((name) => !(name in Rpc.methods)), []);
 });
+
+test("the plugin offers close_session to its agents", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { default: plugin } = await import("../src/index.ts");
+  const directory = mkdtempSync(join(tmpdir(), "opopencode-tools-"));
+  const stored = new Map<string, unknown>();
+  const added: any[] = [];
+  const generic = { add: () => {}, update: () => {}, method: { update: () => {} } };
+  const hooked = async () => {};
+  const ctx: any = {
+    location: { directory },
+    storage: { get: async (key: string) => stored.get(key), set: async (key: string, value: unknown) => { stored.set(key, value); } },
+    integration: { transform: async (work: (editor: any) => void) => work(generic), connect: { external: async () => {} }, connection: { active: async () => undefined, status: async () => {} } },
+    provider: { transform: async (work: (editor: any) => void) => work(generic), reload: async () => {} },
+    agent: { list: async () => [] },
+    event: { subscribe: async function* () {} },
+    skill: { list: async () => [] },
+    session: { hook: hooked, list: async () => ({ data: [] }), get: async () => null },
+    permission: { hook: hooked, list: async () => [] },
+    tool: { hook: hooked, transform: async (work: (editor: any) => void) => work({ ...generic, add: (tool: any) => added.push(tool) }), list: async () => [] },
+    shell: { hook: hooked },
+    command: { transform: async (work: (editor: any) => void) => work(generic), list: async () => [] },
+    aisdk: { hook: hooked },
+    rpc: { register: async () => ({ events: { emit: async () => {} } }) },
+  };
+  const moved = (globalThis as any).__opopencode_moved;
+  (globalThis as any).__opopencode_moved = Promise.resolve();
+  let stop: (() => void) | undefined;
+  try {
+    stop = await plugin.setup(ctx);
+    assert.ok(added.some((each) => each.name === "close_session"));
+  } finally {
+    stop?.();
+    if (moved === undefined) delete (globalThis as any).__opopencode_moved;
+    else (globalThis as any).__opopencode_moved = moved;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

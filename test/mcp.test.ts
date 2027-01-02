@@ -7,7 +7,9 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 
 import { AGY, endChat, type Host, interrupt, KINDS, languageModel } from "../src/acp.ts";
+import { Computers } from "../src/computers.ts";
 import { type Offered, ownCall, problemWith, ToolServer } from "../src/mcp.ts";
+import { closeSessionTool } from "../src/more-tools.ts";
 
 type Json = any;
 const folder = mkdtempSync(join(tmpdir(), "opopencode-mcp-"));
@@ -54,6 +56,27 @@ test("an MCP client can start, list and call", async (t) => {
   assert.match((await callTool(entry, "echo", { command: 5 })).content[0].text, /command must be a string/);
   assert.equal((await rpc(entry, "tools/call", { name: "nope" })).error.code, -32602);
   assert.equal((await rpc(entry, "resources/list")).error.code, -32601);
+});
+
+test("close_session is offered and runs through MCP", async (t) => {
+  const log: string[] = [];
+  const asks: Json[] = [];
+  let deny = false;
+  const ctx: Json = { location: { directory: "." }, permission: { assert: async (input: Json) => { asks.push(input); if (deny) throw new Error("Permission denied"); } }, tool: { list: async () => [{ id: "opencode_session_interrupt", execute: async ({ sessionID }: Json) => { log.push(`stop ${sessionID}`); } }] }, session: {
+    get: async ({ sessionID }: Json) => ({ id: sessionID, title: sessionID === "ses_other" ? "Other" : "Caller" }),
+    update: async ({ sessionID, archived }: Json) => { log.push(`${archived ? "close" : "open"} ${sessionID}`); },
+  } };
+  const server = await serve(t, [closeSessionTool(ctx, new Computers({ get: async () => undefined, set: async () => {} }))]);
+  const names = (await rpc(server.entry, "tools/list")).result.tools.map((each: Json) => each.name);
+  assert.ok(names.includes("close_session"));
+  const result = await callTool(server.entry, "close_session", { session: "ses_other" });
+  assert.match(result.content[0].text, /^Closed “Other”\.$/);
+  assert.deepEqual(log, ["stop ses_other", "close ses_other"]);
+  assert.equal(asks[0].action, "opopencode_close_session");
+  deny = true;
+  assert.equal((await callTool(server.entry, "close_session", { session: "ses_other" })).isError, true);
+  assert.deepEqual(log, ["stop ses_other", "close ses_other"]);
+  assert.equal((await callTool(server.entry, "close_session", {})).isError, true);
 });
 
 test("only the agent it was started for gets in", async (t) => {
