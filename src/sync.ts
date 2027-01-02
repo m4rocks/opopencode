@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { type Computer, configFolder, plugin } from "./computers.ts";
+import { matchesInstalled } from "./skills.ts";
 
 type Json = any;
 /** One synced thing: `skill/<name>`, `file/<path in the config folder>` or `config/<top-level key>`. */
@@ -19,6 +20,8 @@ export interface Report { received: Applied; sent: Applied; skipped: Skipped[] }
 type Content = Json;
 type Ask = (computer: Computer, method: string, input?: Json, timeout?: number) => Promise<Json>;
 
+/** The file in a skill's folder that says where it is from and what was installed. Without it a skill can't be updated. */
+export const META = ".opopencode-skill.json";
 const MAX_FILE = 1024 * 1024;
 const MAX_ITEM = 4 * MAX_FILE;
 const MAX_ENTRIES = 300;
@@ -216,13 +219,15 @@ const safeName = (name: string) => name.length <= 200 && !/^\.{1,2}$|[\\/:*?"<>|
 const safePath = (path: string) => path.length <= 400 && path.split("/").every(safeName);
 const PRIVATE_FILE = /^(\.env.*|.*\.(pem|key|p12|pfx)|credentials?(\..*)?|auth\.json|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa).*|\.ds_store|thumbs\.db|\.opopencode-.*)$/i;
 const PRIVATE_FOLDER = /^(\.git|node_modules|__pycache__|\.venv)$/i;
-const isPrivate = (path: string) => { const names = path.split("/"); return PRIVATE_FILE.test(names.pop()!) || names.some((name) => PRIVATE_FOLDER.test(name)); };
-const FILE_KEY = /^(AGENTS\.md|(agents?|commands?)\/.+\.md|skills\/[^/]+\.md)$/;
+/** Where a skill is from, which its updates need. An item of its own: an older OPopencode leaves out a key it doesn't know, but would refuse a skill with this file in it. */
+const RECORD = /^skills\/[^/]+\/\.opopencode-skill\.json$/;
+const isPrivate = (path: string) => { if (RECORD.test(path)) return false; const names = path.split("/"); return PRIVATE_FILE.test(names.pop()!) || names.some((name) => PRIVATE_FOLDER.test(name)); };
+const FILE_KEY = /^(AGENTS\.md|(agents?|commands?)\/.+\.md|skills\/[^/]+\.md|skills\/[^/]+\/\.opopencode-skill\.json)$/;
 
 export function validKey(key: string): boolean {
   const [, kind, name] = /^(skill|file|config)\/([\s\S]+)$/.exec(key) ?? [];
   if (kind === "skill") return safeName(name!) && !name!.startsWith(".") && !PRIVATE_FOLDER.test(name!);
-  if (kind === "file") return FILE_KEY.test(name!) && safePath(name!) && !isPrivate(name!);
+  if (kind === "file") return (!RECORD.test(name!) || validKey(`skill/${name!.split("/")[1]}`)) && FILE_KEY.test(name!) && safePath(name!) && !isPrivate(name!);
   return kind === "config" && name!.length <= 100 && name !== "__proto__";
 }
 
@@ -263,6 +268,11 @@ interface Saved { id: string; met: string[]; items: Record<string, Kept>; /** It
 
 const running: { locks: Map<string, Promise<unknown>>; timer?: NodeJS.Timeout; owners: Set<() => Promise<void>>; syncs: Map<string, Promise<Report>>; last: Map<string, Json> } =
   ((globalThis as Json).__opopencode_sync ??= { locks: new Map(), owners: new Set(), syncs: new Map(), last: new Map() });
+
+/** Whether a skill's record is about the files in `folder`. */
+async function describes(folder: string, record: Buffer | undefined): Promise<boolean> {
+  try { const { files } = JSON.parse(String(record)); return plain(files) && matchesInstalled(folder, files); } catch { return false; }
+}
 
 export class Sync {
   private readonly config: string;
@@ -307,7 +317,8 @@ export class Sync {
       /** Config changes, written together at the end. */
       const edits = new Map<string, Kept>();
 
-      for (const [key, { left = [], ...item }] of Object.entries(theirs.items)) {
+      // A record says what its skill is, so the skill goes first.
+      for (const [key, { left = [], ...item }] of Object.entries(theirs.items).sort(([a], [b]) => Number(RECORD.test(a.slice(5))) - Number(RECORD.test(b.slice(5))))) {
         const mine = saved.items[key];
         const here = scan.found.get(key);
         const name = key.slice(key.indexOf("/") + 1);
@@ -349,6 +360,8 @@ export class Sync {
           }
           const files = decode(key, content);
           if (hashFiles(files) !== item.hash) { skip("it changed on the way"); continue; }
+          // That of another skill by the same name, or of none here, would name the wrong source or keep the name taken.
+          if (RECORD.test(name) && !(await describes(join(this.config, dirname(name)), files[""]))) continue;
           if (await this.replace(saved, key, here?.hash, backup, files)) { this.end(saved, key, item); report.changed.push(key); }
           else skip("it changed during the sync");
         } catch (error) {
@@ -424,7 +437,7 @@ export class Sync {
     const sent = answers.reduce((all, each) => ({ changed: [...all.changed, ...each.changed], deleted: [...all.deleted, ...each.deleted], kept: [...all.kept, ...each.kept], skipped: [...all.skipped, ...each.skipped], missing: [...new Set([...all.missing, ...each.missing])] }), NONE);
     // One line per thing, whichever side it stayed on.
     const stayed = new Map<string, Skipped>();
-    const note = (list: Skipped[], where: string) => { for (const { key, why } of list) if (!stayed.has(key)) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` }); };
+    const note = (list: Skipped[], where: string) => { for (const { key, why } of list) if (!stayed.has(key) && !(RECORD.test(key.slice(5)) && stayed.has(`skill/${key.split("/")[2]}`))) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` }); };
     note(now.skipped, "");
     note(theirs.skipped, `on ${computer.name}`);
     note(received.skipped, "");
@@ -509,8 +522,14 @@ export class Sync {
       const key = `skill/${entry.name}`;
       if (entry.isFile()) { await this.addFile(scan, `skills/${entry.name}`); continue; }
       if (!validKey(key)) continue;
-      if (entry.isSymbolicLink()) { scan.skipped.set(key, "it is a link"); continue; }
+      const record = `skills/${entry.name}/${META}`;
+      if (entry.isSymbolicLink()) { for (const each of [key, `file/${record}`]) scan.skipped.set(each, "it is a link"); continue; }
       await this.addSkill(scan, entry.name);
+      // Without its files it would say the wrong thing about those on the other computer, or take the name there.
+      const why = scan.skipped.get(key);
+      if (scan.found.has(key)) await this.addFile(scan, record);
+      else if (why !== undefined) scan.skipped.set(`file/${record}`, why);
+      else scan.hollow.add(`file/${record}`);
     }
 
     await this.scanConfig(scan, saved);
@@ -658,6 +677,8 @@ export class Sync {
     for (const path of await this.files(place)) {
       if (wanted.has(path) || isPrivate(path.slice(place.length + 1) || path)) continue;
       await rm(join(this.config, path));
+      // The record can be the last thing in its skill's folder, and a folder left there would keep the name taken.
+      if (RECORD.test(path)) await rmdir(join(this.config, dirname(path))).catch(() => {});
       for (let folder = dirname(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname(folder)) if (!(await rmdir(join(this.config, folder)).then(() => true, () => false))) break;
     }
     for (const [name, bytes] of Object.entries(files)) await writeAtomic(join(this.config, at(name)), bytes);

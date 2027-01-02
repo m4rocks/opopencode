@@ -97,7 +97,7 @@ class Win {
   tabsChanged = signal();
   events = signal();
   connected = signal();
-  servers = { Changed: signal(), List: () => [] as any[] };
+  servers = { Changed: signal(), List: () => [] as any[], Health: (_: string): any => null };
   up = true;
   /** The app knows none of the sessions itself. */
   unloaded = false;
@@ -150,7 +150,7 @@ class Win {
       ID: "opopencode", state: { linked: [{ name: this.other.name, url: `http://${this.other.name}:4096/` }] }, home: () => ({ server: "local" }),
       call, callHome: async () => { if (this.home.slow) await world.clock.wait(this.home.slow); return structuredClone(this.home.disk); }, attempt: (work: any) => work, events: () => this.events,
       task: { spawn: (work: () => Promise<unknown>) => void work(), wait: (seconds: number) => this.up ? world.clock.wait(seconds) : new Promise(() => {}) },
-      ui: { row: (_: any, children: any) => children, icon: () => null, text: (text: string) => text },
+      ui: { row: (_: any, children: any) => children, icon: () => null, serverIndicator: ({ health }: any) => (health ? (health.healthy ? "on" : "off") : "unknown"), text: (text: string) => text },
       System: { RandomId: () => String(Math.random()) }, Toast: { Show: (toast: any) => this.toasts.push(toast.title) },
       Server: {
         Connected: this.connected,
@@ -535,7 +535,12 @@ test("6: a linked computer also added by its address is shared with and named", 
   assert.equal(a.has("ses_x"), 1);
   // Never a mark in the title: the user does not want one.
   assert.deepEqual(a.labels, {});
-  assert.deepEqual(a.header.render({}, { sessionId: "ses_x" }), [null, "Runs on b"]);
+  const badge = (more: any = {}) => a.header.render({}, { sessionId: "ses_x", ...more });
+  assert.deepEqual(badge(), ["unknown", "b"]);
+  a.servers.Health = () => ({ healthy: true });
+  assert.deepEqual(badge(), ["on", "b"]);
+  // Where the title needs the room only the dot stays.
+  assert.deepEqual(badge({ compact: true }), ["on", null]);
   assert.equal(a.toasts.length, 0);
 });
 

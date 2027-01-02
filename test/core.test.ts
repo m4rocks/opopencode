@@ -113,6 +113,7 @@ test("the plugin offers close_session to its agents", async () => {
     storage: { get: async (key: string) => stored.get(key), set: async (key: string, value: unknown) => { stored.set(key, value); } },
     integration: { transform: async (work: (editor: any) => void) => work(generic), connect: { external: async () => {} }, connection: { active: async () => undefined, status: async () => {} } },
     provider: { transform: async (work: (editor: any) => void) => work(generic), reload: async () => {} },
+    model: { transform: async () => {}, reload: async () => {} },
     agent: { list: async () => [] },
     event: { subscribe: async function* () {} },
     skill: { list: async () => [] },

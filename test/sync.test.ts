@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
@@ -73,6 +74,42 @@ test("a first link joins both computers, the newer file wins and nothing is dele
     assert.deepEqual([...settings.plugins].sort(), ["a-plugin", "b-plugin"]);
   }
   assert.ok((await a.backups()).some((each) => each.endsWith("/AGENTS.md")), "the losing copy is kept");
+});
+
+test("a skill's record goes along, and with its skill", async () => {
+  const [a, b] = await pair();
+  const record = "skills/one/.opopencode-skill.json";
+  await a.put("skills/one/SKILL.md", "one", 5);
+  await a.put(record, json({ source: "o/r", commit: "a".repeat(40), files: { "SKILL.md": createHash("sha256").update("one").digest("hex") } }), 5);
+  // One that came before records did gets its own.
+  await b.put("skills/one/SKILL.md", "one", 5);
+  await a.run();
+  assert.equal(await b.text(record), await a.text(record));
+  const again = await b.run();
+  assert.deepEqual([again.received.changed, again.sent.changed, again.skipped], [[], [], []]);
+  // An older OPopencode refuses a skill with such a file in it, so it is never part of one.
+  assert.deepEqual(Object.keys((await a.sync.content(["skill/one"]))["skill/one"]), ["SKILL.md"]);
+  await b.drop("skills/one");
+  await a.run();
+  // A folder left behind would keep the name taken.
+  assert.equal(a.has("skills/one"), false);
+  for (const key of ["file/skills/../.opopencode-skill.json", "file/.opopencode-skill.json", "file/skills/one/.opopencode-other", "file/skills/.git/.opopencode-skill.json", "file/skills/.hidden/.opopencode-skill.json", "file/skills/node_modules/.opopencode-skill.json"]) assert.equal(validKey(key), false, key);
+});
+
+test("the record of a skill that can't be shared stays with it", async () => {
+  const [a, b] = await pair();
+  const record = "skills/one/.opopencode-skill.json";
+  await a.put("skills/one/SKILL.md", "one", 5);
+  await a.put("skills/one/big.bin", "x".repeat(1024 * 1024 + 1), 5);
+  await a.put(record, json({ source: "o/r" }), 5);
+  const report = await a.run();
+  assert.equal(b.has("skills/one"), false);
+  assert.deepEqual(report.skipped.map((each) => each.key), ["skill/one"]);
+  // Nor is it replaced by the record of other files.
+  await b.put("skills/one/SKILL.md", "two", 9);
+  await b.put(record, json({ source: "o/other" }), 9);
+  await a.run();
+  assert.match((await a.text(record))!, /o\/r/);
 });
 
 test("syncing again changes nothing, from either side", async () => {

@@ -70,9 +70,13 @@ function pin(folder: string) {
   const path = join(folder, `.opopencode-hold-${process.pid}`);
   held.set(folder, [openSync(path, constants.O_CREAT | constants.O_RDWR | EXCLUSIVE, 0o600), path]);
 }
-export function unpin() {
-  for (const [file, path] of held.values()) try { closeSync(file); rmSync(path, { force: true }); } catch {}
-  held.clear();
+/** Of one folder, or of all. */
+export function unpin(only?: string) {
+  for (const [folder, [file, path]] of held) {
+    if (only !== undefined && folder.toLowerCase() !== only.toLowerCase()) continue;
+    try { closeSync(file); rmSync(path, { force: true }); } catch {}
+    held.delete(folder);
+  }
 }
 
 /** The session's file: lines of `NAME=value` for the program, an empty line, then the MXC policy with three gaps. */
@@ -90,7 +94,7 @@ export function spec(rules: Rules, home = homedir()): string {
   // A cache must be there to be allowed. One is made where the folder it goes in exists.
   for (const path of caches) if (!existsSync(path) && existsSync(dirname(path)) && unholdable(real(path)) === null) mkdirSync(path, { recursive: true });
   for (const path of Object.values(env)) if (unholdable(real(path)) === null) mkdirSync(path, { recursive: true });
-  const needed = [rules.project, ...(rules.repository ? [rules.repository] : []), rules.scratch, ...rules.state];
+  const needed = [rules.project, ...rules.worktrees.filter((path) => unholdable(path) === null), ...(rules.repository ? [rules.repository] : []), rules.scratch, ...rules.state];
   const wanted = [...needed, ...caches.filter((path) => existsSync(path) && unholdable(real(path)) === null)];
   // Where it may write, an earlier command could have put a link in place of a folder that is given next.
   const planted = (path: string) => {

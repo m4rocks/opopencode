@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 
@@ -272,7 +272,7 @@ test("the server database is found where OpenCode keeps it, per channel and over
   assert.equal(databasePath(env, "canary"), join("/data", "opencode", "opencode-canary.db"));
   assert.equal(databasePath(env, "my channel!"), join("/data", "opencode", "opencode-my-channel-.db"));
   assert.equal(databasePath({ ...env, OPENCODE_DISABLE_CHANNEL_DB: "1" }, "canary"), join("/data", "opencode", "opencode.db"));
-  assert.equal(databasePath({ ...env, OPENCODE_DB: "work.db" }, "latest"), join("/data", "opencode", "work.db"));
-  assert.equal(databasePath({ ...env, OPENCODE_DB: "/custom/db.sqlite" }, "latest"), "/custom/db.sqlite");
+  assert.equal(databasePath({ ...env, OPENCODE_DB: "work.db" }, "latest"), resolve("/data", "opencode", "work.db"));
+  assert.equal(databasePath({ ...env, OPENCODE_DB: "/custom/db.sqlite" }, "latest"), resolve("/custom/db.sqlite"));
   assert.throws(() => databasePath({ ...env, OPENCODE_DB: ":memory:" }, "latest"), /in-memory/);
 });
