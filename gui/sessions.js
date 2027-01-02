@@ -119,7 +119,7 @@ function setup(ctx, parts) {
 		const asked = Object.entries(closing.Get()).filter(([id, at]) => mine.has(id) && kept.Get()[id] !== at);
 		if (asked.length > 0) kept.Set(Object.assign({}, kept.Get(), Object.fromEntries(asked)));
 	}
-	/** Closes a session for every computer: off the open list, and archived unless it is at work. Throws when it couldn't. */
+	/** Closes a session for every computer: off the open list, and archived, one at work once it is done. Throws when it couldn't. */
 	async function finish(id, server) {
 		const session = Sessions.Get(id, server);
 		let busy = session && session.busy;
@@ -129,10 +129,13 @@ function setup(ctx, parts) {
 			if (!active.ok) throw new Error(active.error || "Could not tell whether it is at work");
 			busy = id in (active.json.data || active.json);
 		}
-		if (busy) { await call("sessions.close", { id }, { server }); return; }
-		const done = await archive(id, server, true);
-		if (done.ok) closed.Set(Object.assign({}, closed.Get(), { [id]: true }));
-		else if (done.status !== 404) throw new Error(done.error || "Could not archive it");
+		if (busy) await call("sessions.close", { id }, { server });
+		else {
+			const done = await archive(id, server, true);
+			if (done.status === 404) return;
+			if (!done.ok) throw new Error(done.error || "Could not archive it");
+		}
+		closed.Set(Object.assign({}, closed.Get(), { [id]: true }));
 	}
 	async function onClosed(id, server) {
 		const at = Date.now();

@@ -12,7 +12,7 @@ import { claudeEnv, claudeRateLimitOf, clock, inWords, isLimitError, knownLimits
 import { languageTools, stopLsp } from "./lsp-tools.ts";
 import { ownScheme, publishScheme, syncScheme } from "./appearance.ts";
 import { OpenSessions, servesWindows } from "./open.ts";
-import { closeSessionTool } from "./more-tools.ts";
+import { closeAfterTurn, closeIfEnded, closeSessionTool, keepOpen } from "./more-tools.ts";
 import { moveMethods, Moves, moveTools, ownServer } from "./move.ts";
 import { onChange, permissions } from "./permissions.ts";
 import { databasePath, Projects } from "./projects.ts";
@@ -24,6 +24,7 @@ import { wrap } from "./write-block.ts";
 import { subagentTool } from "./subagent.ts";
 import { Sync } from "./sync.ts";
 import { UPDATE_METHODS, updateHandlers } from "./updates.ts";
+import { nameSession, titleOf } from "./title.ts";
 import { addTodo } from "./todo.ts";
 import { addTools, announcers, asked, baseTools, waiting } from "./tools.ts";
 
@@ -124,7 +125,7 @@ export default {
     await addTodo(ctx);
 
     const guidance = async () => ((await settings.read()).noCredits ? GUIDANCE : "");
-    await ctx.session.hook("context", async (event: Json) => { if (event.model.providerID in KINDS) offerCode(event); const text = await guidance(); if (text) event.system.push({ type: "text", text }); });
+    await ctx.session.hook("context", async (event: Json) => { if (event.model.providerID in KINDS) { offerCode(event); void nameSession(ctx, event.sessionID).catch(() => {}); } const text = await guidance(); if (text) event.system.push({ type: "text", text }); });
 
     // Told once per session and window level, so a long turn isn't reminded at every step.
     const told = new Map<string, string>();
@@ -240,8 +241,8 @@ export default {
         const first = event.messages.find((message: Json) => message.role === "user")?.content;
         const text = (typeof first === "string" ? first : (first ?? []).map((part: Json) => part.text ?? "").join(" ")).trim();
         // OpenCode wraps the message in its own request for a title.
-        const said = (/<message>\s*([\s\S]*?)\s*<\/message>/.exec(text)?.[1] ?? text).trim();
-        if (said) event.result = said.replace(/\s+/g, " ").slice(0, 60);
+        const said = titleOf(/<message>\s*([\s\S]*?)\s*<\/message>/.exec(text)?.[1] ?? text);
+        if (said) event.result = said;
       }, { providerID: kind.id });
     }
     // An agent's own session knows what its tools did. One that writes a summary doesn't, so it is told as well.
@@ -268,8 +269,13 @@ export default {
       // With the access tokens, for the window to open their sessions. Whoever may call this already has full access here.
       "computers.servers": () => computers.known(),
       "computers.sessions": async ({ name }) => remote.sessionsOn(await computers.named(name)),
-      "sessions.open": ({ ids, opened }) => open.add(Array.isArray(ids) ? ids : [], Array.isArray(opened) ? opened : []),
-      "sessions.close": ({ id }) => open.remove(id),
+      "sessions.open": ({ ids, opened }) => {
+        const again = Array.isArray(opened) ? opened : [];
+        for (const id of again) keepOpen(id);
+        return open.add(Array.isArray(ids) ? ids : [], again);
+      },
+      // Asked for a session at work, which goes on and is archived when it is done.
+      "sessions.close": ({ id }) => { closeAfterTurn(ctx, id); return open.remove(id); },
       "sessions.snoozed": ({ dir }) => savedTabs(String(dir)),
       "projects.list": async () => { await projects.syncMissing().catch(() => {}); return projects.list(); },
       "projects.archive": ({ id, archived }) => projects.archive(id, archived !== false),
@@ -328,9 +334,10 @@ export default {
           }
           continue;
         }
-        if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") { left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime()); continue; }
+        if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") { closeIfEnded(ctx, event.data.sessionID); left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime()); continue; }
         if (event.type === "session.execution.interrupted") {
           void host.settle(event.data.sessionID).catch(() => {});
+          closeIfEnded(ctx, event.data.sessionID);
           left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
           if (event.data.reason === "user" || event.data.reason === "inactivity") interrupt(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
           continue;
@@ -341,6 +348,7 @@ export default {
             steered.add(event.data.inboxID);
             steer(event.data.sessionID, event.data.item.payload?.text ?? "");
           }
+          if (event.data.item?.type === "user") keepOpen(event.data.sessionID);
           // Written to from anywhere, such as the phone app: every window gets its tab.
           if (servesWindows() && event.data.item?.type === "user") void open.add([], [event.data.sessionID]).catch(() => {});
           continue;

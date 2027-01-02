@@ -77,7 +77,6 @@ test("close_session is offered and runs through MCP", async (t) => {
   deny = true;
   assert.equal((await callTool(server.entry, "close_session", { session: "ses_other" })).isError, true);
   assert.deepEqual(log, ["stop ses_other", "close ses_other"]);
-  assert.equal((await callTool(server.entry, "close_session", {})).isError, true);
 });
 
 test("only the agent it was started for gets in", async (t) => {
@@ -200,6 +199,10 @@ test("an agent's call to a plugin tool runs as its session, and only the tool it
   await say('{"call":"invented"}');
   assert.equal(asked.length, 2);
   assert.equal(calls.length, 1);
+});
+
+test("an agent's own shell knows the OpenCode session it is in", async (t) => {
+  assert.equal(await chat(t, "ses_shell", lend([]))("session"), "ses_shell");
 });
 
 test("in Plan mode only tools that read run", async (t) => {

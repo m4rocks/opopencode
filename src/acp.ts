@@ -423,7 +423,8 @@ class Chat {
     const spec = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
     this.rules = spec === null ? "" : readFileSync(spec, "utf8");
     const held = spec === null ? { program: this.kind.program, env: {} } : wrap(spec, this.kind.program);
-    const agent = new Agent(held.program, this.kind.args, { cwd: this.host.cwd, env: { ...this.kind.env, ...held.env } });
+    // OpenCode gives its own shells the session's id, which scripts and skills go by.
+    const agent = new Agent(held.program, this.kind.args, { cwd: this.host.cwd, env: { ...this.kind.env, ...held.env, ...(this.single ? {} : { OPENCODE_SESSION_ID: this.sessionID }) } });
     // One that was told to stop still says a last thing, which is no news.
     agent.onUpdate = (update) => { if (this.agent === agent) this.follow(update); };
     agent.onRequest = (method, params) => this.answer(method, params);

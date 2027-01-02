@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
+import { closeAfterTurn, keepOpen } from "../src/more-tools.ts";
 import { OpenSessions, servesWindows } from "../src/open.ts";
 import { savedTabs } from "../src/snoozed.ts";
 
@@ -74,6 +75,18 @@ class Computer {
       (state) => { for (const window of this.world.windows()) if (this.up && window.up && !window.deaf) window.events.Fire({ serverId: window.keyOf(this), data: structuredClone(state) }); });
   }
   create(id: string, more: any = {}) { this.sessions[id] = { time: {}, ...more }; }
+  /** Called when a session at work is done. */
+  private ends = new Map<string, Array<() => void>>();
+  /** What `sessions.close` and `sessions.open` of the plugin do here. */
+  close(id: string) {
+    closeAfterTurn({ session: {
+      wait: () => new Promise<void>((resolve) => { if (this.sessions[id].busy) this.ends.set(id, [...(this.ends.get(id) ?? []), resolve]); else resolve(); }),
+      update: async ({ archived }: any) => { if (archived) { this.sessions[id].time.archived = 1; await this.open.remove(id); } },
+    } }, id);
+    return this.open.remove(id);
+  }
+  report(ids: string[], opened: string[]) { for (const id of opened) keepOpen(id); return this.open.add(ids, opened); }
+  finish(id: string) { this.sessions[id].busy = false; for (const end of this.ends.get(id) ?? []) end(); this.ends.delete(id); }
   archived(id: string) { return this.sessions[id].time.archived !== undefined; }
   async listed() { return (await this.open.add([])).ids; }
 }
@@ -132,7 +145,7 @@ class Win {
     const call = async (method: string, input: any, options: any) => {
       const computer = at(options.server);
       if (!this.up || !computer.up) throw new Error("unreachable");
-      const value: any = method === "sessions.open" ? await computer.open.add(input.ids, input.opened) : await computer.open.remove(input.id);
+      const value: any = method === "sessions.open" ? await computer.report(input.ids, input.opened) : await computer.close(input.id);
       if (this.held) await new Promise<void>((resolve) => this.held!.push(resolve));
       if (this.lose > 0) { this.lose--; throw new Error("lost"); }
       return structuredClone(value);
@@ -229,13 +242,32 @@ test("a session opened on one computer shows on the other, and closing it closes
   assert.equal(a.has("ses_x") + b.has("ses_x"), 0);
 });
 
-test("closing a busy session closes its tabs and lets it work on", async () => {
+test("closing a busy session closes its tabs, lets it work on, and archives it once it is done", async () => {
   const { world, a, b } = await pair({ busy: true });
   a.userCloses(world.b, "ses_x");
   await world.run();
   assert.equal(b.has("ses_x"), 0);
   assert.equal(world.b.archived("ses_x"), false);
   assert.deepEqual(await world.b.listed(), []);
+  // The phone app goes by this alone: it has no tabs to close.
+  world.b.finish("ses_x");
+  await world.run();
+  assert.equal(world.b.archived("ses_x"), true);
+  // Opened again where it was closed, it is back for good.
+  a.userOpens(world.b, "ses_x");
+  await world.run();
+  assert.deepEqual([world.b.archived("ses_x"), a.has("ses_x"), b.has("ses_x")], [false, 1, 1]);
+});
+
+test("a busy session closed and opened again before it is done stays open", async () => {
+  const { world, a, b } = await pair({ busy: true });
+  a.userCloses(world.b, "ses_x");
+  await world.run();
+  b.userOpens(world.b, "ses_x");
+  await world.run();
+  world.b.finish("ses_x");
+  await world.run();
+  assert.deepEqual([world.b.archived("ses_x"), a.has("ses_x"), b.has("ses_x")], [false, 1, 1]);
 });
 
 test("1: a late answer doesn't undo a newer one, also after the server restarts", async () => {

@@ -18,6 +18,7 @@ const prompt = async (id, text) => {
     update({ sessionUpdate: "tool_call_update", status: "completed", toolCallId: toolCall.toolCallId, name: toolCall.name, content: [{ content: { text: result } }] });
     said = result;
   } catch (error) { if (text.startsWith("{")) said = "error " + error.message; }
+  if (text === "session") said = String(process.env.OPENCODE_SESSION_ID);
   if (text === "opened") said = JSON.stringify(opened);
   update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: said } });
   write({ id, result: { stopReason: "end_turn" } });

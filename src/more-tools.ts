@@ -87,52 +87,70 @@ async function closeThere(computer: Computer, sessionID: string, closed: boolean
 }
 
 const sessionOf = (ctx: Json) => async (sessionID: string) => {
-  const found = await ctx.session.get({ sessionID }).catch(() => { throw new Error(`No session here has the id ${sessionID}. For one on a linked computer, name the computer`); });
+  const found = await ctx.session.get({ sessionID }).catch(() => { throw new Error(`No session here has the id ${sessionID}. To close the one you are in, leave \`session\` out. For one on a linked computer, name the computer`); });
   return found?.data ?? found;
 };
 
 /** Sessions waiting for their turn to end before closing, shared by every folder on this computer. */
 const closing: Set<string> = ((globalThis as Json).__opopencode_closing ??= new Set());
 
+/** Archives a session that was to be closed, now that its turn is over. Whoever hears of that first does it. */
+async function closeNow(ctx: Json, sessionID: string) {
+  if (!closing.delete(sessionID)) return;
+  try {
+    await ctx.session.update({ sessionID, archived: true });
+  } catch (error: unknown) {
+    await ctx.session.synthetic({ sessionID, text: `[This session could not be closed: ${error instanceof Error ? error.message : String(error)}]`, description: "Could not close" }).catch(() => {});
+  }
+}
+
+/** Called in every folder when a turn ends. The folder that took the close may be gone by then: OpenCode lets go of those nobody uses. */
+export function closeIfEnded(ctx: Json, sessionID: string) {
+  // A message that waits in line starts another turn, and the wait is over only after that one.
+  if (closing.has(sessionID)) void ctx.session.wait({ sessionID }).then(() => closeNow(ctx, sessionID)).catch(() => {});
+}
+
+/** Archives a session once it is done, and at once if it is. Archived is all that other apps, such as the phone's, can see of a close. */
+export function closeAfterTurn(ctx: Json, sessionID: string) { closing.add(sessionID); closeIfEnded(ctx, sessionID); }
+
+/** The user opened it again or wrote to it, so it is not to be closed any more. */
+export const keepOpen = (sessionID: string) => { closing.delete(sessionID); };
+
 /** The one tool agents get for closing a session, here or on a linked computer. */
 export function closeSessionTool(ctx: Json, computers: Computers): Tool {
   const session = sessionOf(ctx);
   return {
     name: "close_session",
-    description: "Close (archive) or reopen a session, here or on a linked computer. Closing stops what it is doing. Only when the user asked for it.",
-    input: object({ session: text("The session's id"), closed: { type: "boolean", description: "false reopens it (default true)" }, computer: text("The linked computer it is on, if not this one") }, ["session"]),
+    description: "Close (archive) or reopen a session, here or on a linked computer. Without `session` it is the one you are in, which closes when your turn ends. Closing another stops what it is doing. Only when the user asked for it.",
+    input: object({ session: text("Another session's id, which begins with ses_ (default: the one you are in)"), closed: { type: "boolean", description: "false reopens it (default true)" }, computer: text("The linked computer it is on, if not this one") }, []),
     async execute(input: Json, call: Json) {
       const closed = input.closed !== false;
       const did = closed ? "Closed" : "Reopened";
+      // Models fill in what they leave out with "".
+      const given = input.session?.trim();
       if (input.computer) {
         const computer = await computers.named(input.computer);
+        if (!given) throw new Error(`Give the id of the session on ${computer.name}`);
         // Not `opopencode_computer`, which is for work there and asks under the project lock.
-        await assert(ctx, call, closed ? "opopencode_close_session" : "opopencode_reopen_session", [`${computer.name}/${input.session}`], { message: `${closed ? "Close" : "Reopen"} session ${input.session} on ${computer.name}` });
-        return { content: `${did} “${await closeThere(computer, input.session, closed)}” on ${computer.name}.` };
+        await assert(ctx, call, closed ? "opopencode_close_session" : "opopencode_reopen_session", [`${computer.name}/${given}`], { message: `${closed ? "Close" : "Reopen"} session ${given} on ${computer.name}` });
+        return { content: `${did} “${await closeThere(computer, given, closed)}” on ${computer.name}.` };
       }
-      const { title } = await session(input.session);
-      if (closed) await assert(ctx, call, "opopencode_close_session", [input.session], { title });
-      else await assert(ctx, call, "opopencode_reopen_session", [input.session], { title });
+      const target: string = given || call.sessionID;
+      const { title } = await session(target);
+      if (closed) await assert(ctx, call, "opopencode_close_session", [target], { title });
+      else await assert(ctx, call, "opopencode_reopen_session", [target], { title });
       if (closed) {
         // Stopping this session, or one it works for, would end this call before it has closed anything.
-        for (let id = call.sessionID; id; id = (await session(id)).parentID) if (id === input.session) {
-          closing.add(id);
-          void ctx.session.wait({ sessionID: id }).then(async () => {
-            if (!closing.delete(id)) return;
-            try {
-              await ctx.session.update({ sessionID: id, archived: true });
-            } catch (error: unknown) {
-              await ctx.session.synthetic({ sessionID: id, text: `[This session could not be closed: ${error instanceof Error ? error.message : String(error)}]`, description: "Could not close" }).catch(() => {});
-            }
-          }).catch(() => { closing.delete(id); });
+        for (let id = call.sessionID; id; id = (await session(id)).parentID) if (id === target) {
+          closeAfterTurn(ctx, id);
           return { content: `“${title}” closes when its turn ends. End yours now: reply in one line and use no more tools.` };
         }
         // OpenCode's own tool also stops subagents and background commands, which plugins can't.
         const interrupt = (await ctx.tool.list()).find((each: Json) => each.id === "opencode_session_interrupt");
         if (interrupt === undefined) throw new Error("OpenCode's tool for interrupting sessions is off, so this one can't be closed safely");
-        await interrupt.execute({ sessionID: input.session }, call);
-      } else closing.delete(input.session);
-      await ctx.session.update({ sessionID: input.session, archived: closed });
+        await interrupt.execute({ sessionID: target }, call);
+      } else keepOpen(target);
+      await ctx.session.update({ sessionID: target, archived: closed });
       return { content: `${did} “${title}”.` };
     },
   };

@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 
 import { adminTool, batchArgument, elevator, inner, runElevated, shown, type System, windowsArgument } from "../src/admin.ts";
 import { Computers } from "../src/computers.ts";
-import { closeSessionTool, closest, moreTools, pickModel, snippet } from "../src/more-tools.ts";
+import { closeAfterTurn, closeIfEnded, closeSessionTool, closest, keepOpen, moreTools, pickModel, snippet } from "../src/more-tools.ts";
 import { run } from "../src/run.ts";
 import { waiting } from "../src/tools.ts";
 
@@ -240,6 +240,48 @@ test("reopening a session cancels the close that waits for its turn to end", asy
   assert.match((await tool.execute({ session: "ses_pending" }, call({ sessionID: "ses_pending" }))).content, /when its turn ends/);
   await endTurn();
   assert.deepEqual(log, ["open ses_pending", "close ses_pending"]);
+});
+
+test("without an id an agent closes the session it is in, and a wrong one is told so", async () => {
+  const log: string[] = [];
+  let idle = () => {};
+  const ctx: Json = { location: { directory: "." }, permission: { assert: async ({ resources }: Json) => { log.push(`ask ${resources}`); } }, session: {
+    get: async ({ sessionID }: Json) => { if (!sessionID.startsWith("ses_")) throw new Error("404"); return { id: sessionID, title: "Mine" }; },
+    update: async ({ sessionID, archived }: Json) => { log.push(`${archived ? "close" : "open"} ${sessionID}`); },
+    wait: () => new Promise<void>((resolve) => { idle = resolve; }),
+  } };
+  const tool = closeSessionTool(ctx, new Computers({ get: async () => [{ name: "mac", url: "http://127.0.0.1:1", token: "t" }], set: async () => {} }));
+  // Models fill in what they leave out with "".
+  for (const input of [{}, { session: " " }]) {
+    assert.match((await tool.execute(input, call({ sessionID: "ses_own" }))).content, /when its turn ends/);
+    idle();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(log.splice(0), ["ask ses_own", "close ses_own"]);
+  }
+  // Antigravity gave the id of its own conversation.
+  await assert.rejects(tool.execute({ session: "754cd193-c2ab-467c-8878-6318d0a573a7" }, call({ sessionID: "ses_own" })), /leave `session` out/);
+  await assert.rejects(tool.execute({ computer: "mac" }, call({ sessionID: "ses_own" })), /id of the session on mac/);
+  assert.deepEqual(log, []);
+});
+
+test("a close outlives the folder that took it, and a new message calls it off", async () => {
+  const closed: string[] = [];
+  const folder = (wait: () => Promise<void>): Json => ({ session: { wait, update: async ({ sessionID }: Json) => { closed.push(sessionID); } } });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+  // OpenCode lets go of a folder nobody uses, and its plugin stops hearing anything.
+  closeAfterTurn(folder(async () => { throw new Error("gone"); }), "ses_away");
+  await settle();
+  assert.deepEqual(closed, []);
+  for (let each = 0; each < 2; each++) closeIfEnded(folder(async () => {}), "ses_away");
+  await settle();
+  assert.deepEqual(closed, ["ses_away"]);
+  let idle = () => {};
+  closeAfterTurn(folder(() => new Promise<void>((resolve) => { idle = resolve; })), "ses_kept");
+  keepOpen("ses_kept");
+  idle();
+  closeIfEnded(folder(async () => {}), "ses_kept");
+  await settle();
+  assert.deepEqual(closed, ["ses_away"]);
 });
 
 test("a close that fails after the turn tells the session", async () => {
