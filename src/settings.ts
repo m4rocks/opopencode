@@ -7,16 +7,21 @@ export interface Store {
   set(key: string, value: Json): Promise<void>;
 }
 
-export type OnLimit = "wait" | "stop";
+const ON_LIMIT = ["wait", "switch", "stop"] as const;
+export type OnLimit = (typeof ON_LIMIT)[number];
 export interface PluginSettings {
   autoHideMissing: boolean;
   onLimit: OnLimit;
+  /** Where "switch" goes on, as provider/model. Until one is chosen it waits. */
+  backup: string | null;
   limitNudge: boolean;
   cacheNotice: boolean;
   /** Thousands of tokens at which a conversation is compacted, or null to leave it to OpenCode. */
   compactAt: number | null;
   /** Tells agents to leave themselves out of commits and pull requests. */
   noCredits: boolean;
+  /** Asks an agent that changed code without checking it to do so before it finishes. */
+  checkDone: boolean;
 }
 
 const KEY = "settings";
@@ -43,30 +48,36 @@ export class Settings {
     const fallback: OnLimit = this.options.onLimit === "stop" ? "stop" : "wait";
     return {
       autoHideMissing: saved.autoHideMissing !== false,
-      onLimit: saved.onLimit === "wait" || saved.onLimit === "stop" ? saved.onLimit : fallback,
+      onLimit: ON_LIMIT.includes(saved.onLimit) ? saved.onLimit : fallback,
+      backup: typeof saved.backup === "string" ? saved.backup : null,
       limitNudge: saved.limitNudge !== false,
       cacheNotice: saved.cacheNotice !== false,
       compactAt: saved.compactAt !== undefined && compactable(saved.compactAt) ? saved.compactAt : COMPACT_K.usual,
       noCredits: saved.noCredits === true,
+      checkDone: saved.checkDone === true,
     };
   }
 
   set(patch: Json): Promise<PluginSettings> {
     if (patch === null || typeof patch !== "object" || Array.isArray(patch)) throw new Error("Settings have to be an object");
     if ("autoHideMissing" in patch && typeof patch.autoHideMissing !== "boolean") throw new Error("autoHideMissing has to be true or false");
-    if ("onLimit" in patch && patch.onLimit !== "wait" && patch.onLimit !== "stop") throw new Error("onLimit has to be wait or stop");
+    if ("onLimit" in patch && !ON_LIMIT.includes(patch.onLimit)) throw new Error("onLimit has to be wait, switch or stop");
+    if ("backup" in patch && patch.backup !== null && !/^[^/\s]+\/\S+$/.test(String(patch.backup))) throw new Error("backup has to be provider/model, or null");
     if ("limitNudge" in patch && typeof patch.limitNudge !== "boolean") throw new Error("limitNudge has to be true or false");
     if ("cacheNotice" in patch && typeof patch.cacheNotice !== "boolean") throw new Error("cacheNotice has to be true or false");
     if ("noCredits" in patch && typeof patch.noCredits !== "boolean") throw new Error("noCredits has to be true or false");
+    if ("checkDone" in patch && typeof patch.checkDone !== "boolean") throw new Error("checkDone has to be true or false");
     if ("compactAt" in patch && !compactable(patch.compactAt)) throw new Error(`The Auto-compact limit has to be a whole number from ${COMPACT_K.least} to ${COMPACT_K.most}, in thousands of tokens`);
     return alone(async () => {
       const saved: Json = (await this.store.get(KEY)) ?? {};
       const next: Json = { ...saved };
       if ("autoHideMissing" in patch) next.autoHideMissing = patch.autoHideMissing;
       if ("onLimit" in patch) next.onLimit = patch.onLimit;
+      if ("backup" in patch) next.backup = patch.backup;
       if ("limitNudge" in patch) next.limitNudge = patch.limitNudge;
       if ("cacheNotice" in patch) next.cacheNotice = patch.cacheNotice;
       if ("noCredits" in patch) next.noCredits = patch.noCredits;
+      if ("checkDone" in patch) next.checkDone = patch.checkDone;
       if ("compactAt" in patch) next.compactAt = patch.compactAt;
       await this.store.set(KEY, next);
       return this.read();

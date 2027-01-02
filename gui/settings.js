@@ -49,6 +49,7 @@ function setup(ctx, shared) {
 			do {
 				page.rerun = false;
 				await Promise.all([
+					callHome("settings.models").then((found) => { page.models = found; }, () => {}),
 					callHome("settings.get").then(
 						(value) => { page.settings = value; state.settings = value; page.settingsError = ""; },
 						(error) => { page.settingsError = errorText(error); },
@@ -248,8 +249,22 @@ function setup(ctx, shared) {
 		}));
 	}
 
+	function checkRow(view) {
+		return ui.settingsRow({
+			id: "opopencode-check-done",
+			title: "Check before done",
+			description: "An agent that changed code without running a check is asked once to do so before it finishes.",
+		}, ui.switch({
+			key: "check-done",
+			label: "Check before done",
+			checked: page.settings.checkDone,
+			disabled: page.busy !== "",
+			onChange: view.Handler(attempt(async (event) => saveSettings("check-done", { checkDone: event.checked === true }))),
+		}));
+	}
+
 	function conversationSection(view) {
-		return page.settings === null ? null : ui.settingsList({ key: "conversation", title: "Conversation" }, [compactRow(view), creditsRow(view)]);
+		return page.settings === null ? null : ui.settingsList({ key: "conversation", title: "Conversation" }, [compactRow(view), checkRow(view), creditsRow(view)]);
 	}
 
 	function usageRows(view) {
@@ -268,6 +283,23 @@ function setup(ctx, shared) {
 		});
 	}
 
+	function backupRow(view) {
+		const at = page.settings.backup;
+		const models = page.models || [];
+		const known = at === null || models.some((model) => model.id === at);
+		return ui.settingsRow({
+			id: "opopencode-backup",
+			title: "Model to continue on",
+			description: at === null ? "Until you choose one, chats wait for the reset." : "The chat stays on it until you switch back. If its own plan is used up too, the chat waits.",
+		}, ui.select({
+			key: "backup",
+			label: "Model to continue on",
+			value: at || "",
+			options: (at === null ? [{ value: "", label: "Choose a model" }] : known ? [] : [{ value: at, label: `${at} (not available)` }]).concat(models.map((model) => ({ value: model.id, label: `${model.name} · ${model.provider}` }))),
+			onChange: view.Handler(attempt(async (event) => saveSettings("backup", { backup: event.value || null }))),
+		}));
+	}
+
 	function usageSection(view) {
 		if (page.settings === null) {
 			return ui.settingsList({ key: "usage", title: "Usage limits" }, [
@@ -282,14 +314,15 @@ function setup(ctx, shared) {
 			ui.settingsRow({
 				id: "opopencode-on-limit",
 				title: "When a usage limit is reached",
-				description: "Wait for the limit to reset and continue, or stop and leave the turn to you.",
+				description: "Wait for the reset and continue, continue at once on another model, or stop and leave the turn to you.",
 			}, ui.select({
 				key: "on-limit",
 				label: "When a usage limit is reached",
 				value: page.settings.onLimit,
-				options: [{ value: "wait", label: "Wait for the reset" }, { value: "stop", label: "Stop and tell me" }],
+				options: [{ value: "wait", label: "Wait for the reset" }, { value: "switch", label: "Continue on another model" }, { value: "stop", label: "Stop and tell me" }],
 				onChange: view.Handler(attempt(async (event) => saveSettings("on-limit", { onLimit: event.value }))),
 			})),
+			...(page.settings.onLimit === "switch" ? [backupRow(view)] : []),
 			ui.settingsRow({
 				id: "opopencode-limit-nudge",
 				title: "Nudge agents when usage is high",
@@ -466,6 +499,7 @@ function setup(ctx, shared) {
 			{ id: "opopencode-default-auto", title: "Auto-accept permissions (new sessions)", keywords: "permissions auto accept approve default new sessions shield" },
 			{ id: "opopencode-default-lock", title: "Only write in this project (new sessions)", keywords: "permissions lock write project sandbox default new sessions" },
 			{ id: "opopencode-compact-at", title: "Auto-compact at", keywords: "compact compaction context limit tokens summarize threshold" },
+			{ id: "opopencode-check-done", title: "Check before done", keywords: "verify test lint typecheck finish agent" },
 			{ id: "opopencode-no-credits", title: "No agent credits in commits", keywords: "co-author coauthor trailer attribution generated with git commit pull request" },
 			{ id: "opopencode-on-limit", title: "When a usage limit is reached", keywords: "limit wait stop retry reset" },
 			{ id: "opopencode-limit-nudge", title: "Nudge agents when usage is high", keywords: "nudge usage limit warning concise pace" },

@@ -22,7 +22,7 @@ OpenCode updates it by itself when there is a new release. `opencode plugin remo
 - **Antigravity and Mistral Vibe** as providers, through their own CLIs, which you install and sign in to yourself. Connect them in Settings, **Providers** (under "View all providers") or with `/connect`. They get OpenCode's subagents, skills and Code Mode too.
 - **Errors right after an edit**, for agents on OpenCode's own models: an edit that breaks types says so in its own result. It uses the language servers a project has.
 - **Permissions** behind the shield beside the model, for each session: **Auto-accept permissions** and **Only write in this project**.
-- **OPopencode** in Settings: configure default permissions for new sessions, choose which plan limits show in the sidebar, whether to wait or stop at a limit, toggle usage-limit agent nudges and prompt-cache notices, keep agents' own credits out of commits, and hide or delete projects from the new-session picker. Projects whose folder no longer exists are hidden automatically and return if the folder comes back; files on disk are never touched. `/projects` opens the page.
+- **OPopencode** in Settings: configure default permissions for new sessions, choose which plan limits show in the sidebar, whether to wait, continue on another model or stop at a limit, toggle usage-limit agent nudges and prompt-cache notices, have agents check changed code before they finish, keep agents' own credits out of commits, and hide or delete projects from the new-session picker. Projects whose folder no longer exists are hidden automatically and return if the folder comes back; files on disk are never touched. `/projects` opens the page.
 - **Linked computers** in Settings, **Server**: the same open sessions, skills and settings on each, and sessions that move between them. Closing a session on one closes it on all.
 
 To link both ways, each computer must be able to reach the other. Run `opencode service set hostname 0.0.0.0` on both, or share OpenCode's port on your tailnet alone with `tailscale serve`.
@@ -53,6 +53,7 @@ To release, set the new version in `package.json`, `package-lock.json` and `gui/
 | `src/tools.ts` | Tools the agents get |
 | `src/more-tools.ts` | The `close_session` tool agents get |
 | `src/lsp-tools.ts`, `src/lsp/` | Tells an agent what its edit broke, and finds definitions and uses, through language servers |
+| `src/backup.ts`, `src/check.ts` | The model a chat continues on at a limit, and asking an agent to check its work before it finishes |
 | `src/compact.ts` | The Auto-compact limit, for OpenCode's providers as well as Antigravity and Vibe |
 | `src/projects.ts` | Project listing, hiding, deletion, and auto-hiding projects whose folder is gone |
 | `src/settings.ts`, `gui/settings.js` | The OPopencode page in Settings (new-session defaults, auto-compact, usage limits, and projects) and its saved options |
