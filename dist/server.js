@@ -1,7 +1,8 @@
 // src/acp.ts
 import { createHash as createHash3, randomUUID as randomUUID3 } from "node:crypto";
+import { readFileSync as readFileSync3 } from "node:fs";
 import { readFile as readFile2 } from "node:fs/promises";
-import { homedir as homedir6 } from "node:os";
+import { homedir as homedir7 } from "node:os";
 import { join as join6 } from "node:path";
 
 // src/acp-client.ts
@@ -62,7 +63,7 @@ var Agent = class {
   request(method, params, timeout) {
     if (this.closed) return Promise.reject(new Error("the agent is not running"));
     const id = ++this.next;
-    return new Promise((resolve10, reject) => {
+    return new Promise((resolve11, reject) => {
       const timer = timeout === void 0 ? void 0 : setTimeout(() => {
         this.waiting.delete(id);
         reject(new Error(`${method} did not answer`));
@@ -70,7 +71,7 @@ var Agent = class {
       this.waiting.set(id, {
         resolve: (value) => {
           clearTimeout(timer);
-          resolve10(value);
+          resolve11(value);
         },
         reject: (error) => {
           clearTimeout(timer);
@@ -114,8 +115,8 @@ function card(update) {
   }
   const pattern = first(raw, "Query", "Pattern", "query", "pattern");
   if (update.kind === "search" && pattern !== void 0) return { name: "grep", input: { pattern, ...path === void 0 ? {} : { path } } };
-  const label = named || String(update.kind ?? "tool");
-  return { name: `agent_${label.replace(/\W/g, "_")}`, input: { title: update.title ?? label, ...raw } };
+  const label2 = named || String(update.kind ?? "tool");
+  return { name: `agent_${label2.replace(/\W/g, "_")}`, input: { title: update.title ?? label2, ...raw } };
 }
 var resultOf = (update) => {
   const shown = (update.content ?? []).map((each) => each.type === "diff" ? "" : each.content?.text ?? "").filter(Boolean).join("\n");
@@ -217,8 +218,9 @@ var WAIT = {
 };
 function ownCall(call) {
   const raw = call?.rawInput ?? call?.args ?? {};
-  if (call?.name === "call_mcp_tool") return raw.ServerName === SERVER && typeof raw.ToolName === "string" ? { name: raw.ToolName, input: raw.Arguments ?? {} } : null;
-  const name = /^(?:mcp_)?opopencode_(\w+)$/.exec(String(call?.name ?? ""))?.[1];
+  const called = call?.name ?? call?._meta?.tool_name;
+  if (called === "call_mcp_tool") return raw.ServerName === SERVER && typeof raw.ToolName === "string" ? { name: raw.ToolName, input: raw.Arguments ?? {} } : null;
+  const name = /^(?:mcp_)?opopencode_(\w+)$/.exec(String(called ?? ""))?.[1];
   const { toolSummary: _, ...input } = raw;
   return name === void 0 ? null : { name, input };
 }
@@ -268,9 +270,9 @@ var ToolServer = class _ToolServer {
   }
   static async start(lender) {
     const own = new _ToolServer(lender);
-    await new Promise((resolve10, reject) => {
+    await new Promise((resolve11, reject) => {
       own.server.once("error", reject);
-      own.server.listen(0, "127.0.0.1", resolve10);
+      own.server.listen(0, "127.0.0.1", resolve11);
     });
     own.port = own.server.address().port;
     return own;
@@ -353,7 +355,7 @@ var ToolServer = class _ToolServer {
   begin(tool, input) {
     const id = randomBytes(4).toString("hex");
     const stop = new AbortController();
-    const run2 = async () => {
+    const run3 = async () => {
       try {
         const call = await this.lender.context(tool);
         if (stop.signal.aborted) throw new Error("Stopped");
@@ -362,7 +364,7 @@ var ToolServer = class _ToolServer {
         return said((error instanceof Error ? error.message : String(error)) || "It failed without saying why", true);
       }
     };
-    this.jobs.set(id, { stop, done: run2() });
+    this.jobs.set(id, { stop, done: run3() });
     return id;
   }
   /**
@@ -374,13 +376,13 @@ var ToolServer = class _ToolServer {
     let leave = () => {
     };
     let timer;
-    const left = new Promise((resolve10) => {
-      leave = () => resolve10(null);
+    const left2 = new Promise((resolve11) => {
+      leave = () => resolve11(null);
       timer = setTimeout(leave, this.lender.patience);
     });
     gone.addEventListener("abort", leave, { once: true });
     job.stop.signal.addEventListener("abort", leave, { once: true });
-    const result = await Promise.race([job.done, left]);
+    const result = await Promise.race([job.done, left2]);
     clearTimeout(timer);
     gone.removeEventListener("abort", leave);
     job.stop.signal.removeEventListener("abort", leave);
@@ -398,146 +400,9 @@ var ToolServer = class _ToolServer {
   }
 };
 
-// src/toolless.ts
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { randomUUID as randomUUID2 } from "node:crypto";
-var windows = process.platform === "win32";
-var DENIED = JSON.stringify({ decision: "deny", reason: "Tools are off while writing a summary." });
-async function publish(path, body) {
-  if (await readFile(path, "utf8").catch(() => null) === body) return;
-  const staged = `${path}.${randomUUID2()}.tmp`;
-  await writeFile(staged, body);
-  if (!windows) await chmod(staged, 493);
-  await rename(staged, path);
-}
-async function toolless(root = join(homedir(), ".local", "share", "opopencode")) {
-  const folder = join(root, "antigravity-no-tools");
-  const config = join(folder, "config");
-  await mkdir(config, { recursive: true });
-  const script = join(config, windows ? "deny.cmd" : "deny.sh");
-  await publish(script, windows ? `@echo off\r
-echo ${DENIED}\r
-` : `#!/bin/sh
-echo '${DENIED}'
-`);
-  await publish(join(config, "hooks.json"), JSON.stringify({ "opopencode": { PreToolUse: [{ matcher: "*", hooks: [{ command: `"${script}"`, timeout: 10 }] }] } }));
-  return folder;
-}
-
-// src/write-block.ts
-import { execFileSync as execFileSync3 } from "node:child_process";
-import { chmodSync, existsSync as existsSync3, lstatSync as lstatSync2, mkdirSync as mkdirSync2, readdirSync as readdirSync2, readFileSync as readFileSync2, readlinkSync, realpathSync, rmSync as rmSync3, writeFileSync as writeFileSync2 } from "node:fs";
-import { homedir as homedir5, tmpdir as tmpdir2 } from "node:os";
-import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join5, resolve as resolve4, sep } from "node:path";
-
-// src/write-block-mac.ts
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { homedir as homedir2, tmpdir } from "node:os";
-import { basename, dirname, join as join2, resolve as resolve2 } from "node:path";
-var SANDBOX = "/usr/bin/sandbox-exec";
-var CACHES = [
-  ".npm",
-  ".bun/install",
-  ".cargo/registry",
-  ".cargo/git",
-  ".gradle/caches",
-  ".m2/repository",
-  ".cache/gh",
-  ".cache/node",
-  ".cache/pip",
-  ".cache/pnpm",
-  ".cache/uv",
-  ".cache/vite-plus",
-  ".local/share/pnpm/store",
-  ".local/share/uv",
-  ".local/state/gh",
-  ".local/state/pnpm",
-  "Library/pnpm/store",
-  "Library/Caches/bun",
-  "Library/Caches/electron",
-  "Library/Caches/electron-builder",
-  "Library/Caches/go-build",
-  "Library/Caches/ms-playwright",
-  "Library/Caches/node-gyp",
-  "Library/Caches/pip",
-  "Library/Caches/pnpm",
-  "Library/Caches/Yarn",
-  "go/pkg"
-];
-var LAUNCHER = `#!/bin/sh
-real=$OPOPENCODE_SHELL
-spec=$OPOPENCODE_SPEC
-sessions='__SESSIONS__'
-[ -z "$spec" ] && [ -n "$OPENCODE_SESSION_ID" ] && spec=$sessions/$OPENCODE_SESSION_ID
-unset OPOPENCODE_SPEC OPOPENCODE_SHELL OPOPENCODE_SESSIONS
-[ -z "$spec" ] && exec "$real" "$@"
-case "$spec" in "$sessions"/*) ;; *) echo "OPopencode couldn't tell whether this command may write outside the project, so it did not run." >&2; exit 126;; esac
-[ -f "$spec" ] || { echo "OPopencode couldn't tell whether this command may write outside the project, so it did not run." >&2; exit 126; }
-read -r first < "$spec"
-[ "$first" = open ] && exec "$real" "$@"
-unset OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
-[ -f "$spec.env" ] && . "$spec.env"
-exec ${SANDBOX} -f "$spec" "$real" "$@"
-`;
-var quoted = (path) => `"${path.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-var lexical = (path) => dirname(resolve2(path)) === resolve2(path) ? resolve2(path) : join2(real(dirname(resolve2(path))), basename(path));
-var subpaths = (paths) => [...new Set(paths.map((path) => `(subpath ${quoted(path)})`))];
-var rule = (what, filters) => filters.length === 0 ? [] : [`(${what} ${filters.join(" ")})`];
-function userCache() {
-  try {
-    return [execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8", timeout: 5e3 }).trim()].filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-function rules({ project, repository, gitDir, scratch, state, kept, secret }, home2 = homedir2()) {
-  const keychains = state.length === 0 ? [] : [join2(home2, "Library", "Keychains", "login.keychain-db"), join2(home2, "Library", "Keychains", ".fl")].map((path) => `(prefix ${quoted(path)})`);
-  const open = [project, ...repository ? [repository] : [], scratch, ...state, ...CACHES.map((path) => join2(home2, path)), ...userCache()].map(real);
-  const pinned = /* @__PURE__ */ new Set([...open, ...gitDir ? [gitDir] : []]);
-  for (const path of [...kept, ...secret]) {
-    for (let at = dirname(lexical(path)); dirname(at) !== at; at = dirname(at)) if (open.some((root) => within(at, root))) pinned.add(at);
-  }
-  const both = (paths) => subpaths(paths.flatMap((path) => [lexical(path), real(path)]));
-  return [
-    "(version 1)",
-    "(allow default)",
-    "(deny file-write*)",
-    ...rule("allow file-write*", ['(subpath "/dev")', ...subpaths(open), ...keychains]),
-    ...rule("deny file-write*", both(kept)),
-    ...rule("deny file-write-unlink", [...pinned].map((path) => `(literal ${quoted(path)})`)),
-    ...rule("deny file-read* file-write*", both(secret)),
-    // Another program could write for it: an app it opens or scripts, or a job it leaves with the system.
-    "(deny lsopen)",
-    "(deny appleevent-send)",
-    "(deny job-creation)"
-  ].join("\n");
-}
-function unavailable() {
-  if (!existsSync(SANDBOX)) return "sandbox-exec is missing";
-  const folder = mkdtempSync(join2(tmpdir(), "opopencode-probe-"));
-  try {
-    execFileSync(SANDBOX, ["-p", `(version 1)(allow default)(deny file-write*)`, "/bin/sh", "-c", `! echo x > '${join2(folder, "x")}'`], { stdio: "ignore", timeout: 1e4 });
-    return existsSync(join2(folder, "x")) ? "macOS did not hold a test write" : null;
-  } catch {
-    return "macOS did not run the test sandbox";
-  } finally {
-    rmSync(folder, { recursive: true, force: true });
-  }
-}
-
-// src/write-block-windows.ts
-import { execFileSync as execFileSync2 } from "node:child_process";
-import { createHash as createHash2 } from "node:crypto";
-import { closeSync, constants, existsSync as existsSync2, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync as rmSync2, writeFileSync } from "node:fs";
-import { homedir as homedir4, release } from "node:os";
-import { dirname as dirname2, join as join4, resolve as resolve3 } from "node:path";
-
 // src/computers.ts
-import { homedir as homedir3, hostname } from "node:os";
-import { join as join3 } from "node:path";
+import { homedir, hostname } from "node:os";
+import { join } from "node:path";
 
 // src/run.ts
 import { spawn as spawn2 } from "node:child_process";
@@ -549,14 +414,40 @@ function runShell(command, options = {}) {
   return start(command, [], options, options.shell ?? true);
 }
 function start(program, args, options, shell) {
-  return new Promise((resolve10, reject) => {
-    const child2 = spawn2(program, args, { cwd: options.cwd, env: options.env ?? process.env, shell, windowsHide: true, stdio: "pipe" });
+  if (options.signal?.aborted) return Promise.resolve({ code: null, stdout: "", stderr: "", timedOut: false });
+  return new Promise((resolve11, reject) => {
+    const child2 = spawn2(program, args, { cwd: options.cwd, env: options.env ?? process.env, shell, windowsHide: true, detached: process.platform !== "win32", stdio: "pipe" });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let stopped = false;
+    let forced;
+    const end = () => {
+      clearTimeout(timer);
+      clearTimeout(forced);
+      options.signal?.removeEventListener("abort", kill);
+    };
+    const finish = (code) => {
+      end();
+      resolve11({ code: stopped ? null : code, stdout, stderr, timedOut });
+    };
     const kill = () => {
-      if (process.platform === "win32" && child2.pid !== void 0) spawn2("taskkill", ["/pid", String(child2.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-      else child2.kill("SIGKILL");
+      if (child2.pid === void 0 || stopped) return;
+      stopped = true;
+      clearTimeout(timer);
+      if (process.platform === "win32") spawn2("taskkill", ["/pid", String(child2.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => child2.kill()).on("close", (code) => {
+        if (code !== 0) child2.kill();
+      });
+      else try {
+        process.kill(-child2.pid, "SIGKILL");
+      } catch {
+        child2.kill("SIGKILL");
+      }
+      forced = setTimeout(() => {
+        child2.stdout.destroy();
+        child2.stderr.destroy();
+        finish(null);
+      }, 2e3);
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -570,14 +461,10 @@ function start(program, args, options, shell) {
       if (stderr.length < KEEP) stderr += text2;
     });
     child2.once("error", (error) => {
-      clearTimeout(timer);
+      end();
       reject(error);
     });
-    child2.once("close", (code) => {
-      clearTimeout(timer);
-      options.signal?.removeEventListener("abort", kill);
-      resolve10({ code, stdout, stderr, timedOut });
-    });
+    child2.once("close", finish);
     child2.stdin.on("error", () => {
     });
     child2.stdin.end(options.input ?? "");
@@ -616,7 +503,7 @@ var Computers = class {
       if (Array.isArray(info?.urls)) found2.set(computer.url, info.urls.filter((url) => typeof url === "string" && URL.canParse(url) && (isTailscale(url) || url.startsWith("https:") && !isLoopback(url) && !isPrivate(url))));
     }));
     if ((await this.list()).some((each) => found2.has(each.url) && found2.get(each.url).join() !== (each.urls ?? []).join())) {
-      await this.change((all) => all.map((each) => found2.has(each.url) ? { ...each, urls: found2.get(each.url) } : each));
+      await this.change((all2) => all2.map((each) => found2.has(each.url) ? { ...each, urls: found2.get(each.url) } : each));
     }
     return this.list();
   }
@@ -651,16 +538,16 @@ var Computers = class {
     if (!answer.ok) throw new Error(answer.status === 401 ? "That link expired or was already used" : `That computer answered ${answer.status}`);
     const { token } = await answer.json();
     const name = called ?? await this.nameOf(url, token);
-    await this.change((all) => [...all.filter((each) => each.url !== url && each.name.toLowerCase() !== name.toLowerCase()), { name, url, token }]);
+    await this.change((all2) => [...all2.filter((each) => each.url !== url && each.name.toLowerCase() !== name.toLowerCase()), { name, url, token }]);
     return name;
   }
   async nameOf(url, token) {
     const info = await ask({ name: "", url, token }, "GET", "/api/info");
-    const told = String(info?.hostname ?? info?.data?.hostname ?? new URL(url).hostname);
-    return isAddress(told) ? await plugin({ name: told, url, token }, "name").catch(() => told) : told.split(".")[0];
+    const told2 = String(info?.hostname ?? info?.data?.hostname ?? new URL(url).hostname);
+    return isAddress(told2) ? await plugin({ name: told2, url, token }, "name").catch(() => told2) : told2.split(".")[0];
   }
   forget(name) {
-    return this.change((all) => all.filter((each) => each.name.toLowerCase() !== name.toLowerCase()));
+    return this.change((all2) => all2.filter((each) => each.name.toLowerCase() !== name.toLowerCase()));
   }
   // One at a time, however many project folders have the plugin open, or two links at once would lose one.
   change(work) {
@@ -677,9 +564,9 @@ var Computers = class {
     });
   }
   async named(name) {
-    const all = await this.list();
-    const found2 = all.find((each) => each.name.toLowerCase() === name.toLowerCase());
-    if (found2 === void 0) throw new Error(all.length === 0 ? "No computer is linked yet" : `No linked computer is called ${name}. Linked: ${all.map((each) => each.name).join(", ")}`);
+    const all2 = await this.list();
+    const found2 = all2.find((each) => each.name.toLowerCase() === name.toLowerCase());
+    if (found2 === void 0) throw new Error(all2.length === 0 ? "No computer is linked yet" : `No linked computer is called ${name}. Linked: ${all2.map((each) => each.name).join(", ")}`);
     return found2;
   }
 };
@@ -736,1060 +623,44 @@ async function plugin(computer, method, input = {}, timeout, patience = 15) {
       if (String(error).includes("rpc.method_not_found")) throw new Error(`${computer.name} runs an older OPopencode. Update it below.`);
       if (!String(error).includes("rpc.unavailable")) throw error;
       if (tries === patience) throw new Error(`${computer.name} doesn't have OPopencode`);
-      await new Promise((resolve10) => setTimeout(resolve10, 1e3));
+      await new Promise((resolve11) => setTimeout(resolve11, 1e3));
     }
   }
 }
-var configFolder = () => process.env.OPENCODE_CONFIG_DIR ?? join3(process.env.XDG_CONFIG_HOME || join3(homedir3(), ".config"), "opencode");
+var configFolder = () => process.env.OPENCODE_CONFIG_DIR ?? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode");
 
-// src/write-block-windows.ts
-function wxcExec() {
-  const named = process.env.OPOPENCODE_WXC;
-  if (named) return existsSync2(named) ? named : null;
-  const installed = join4(dirname2(base), "mxc", "node_modules", "@microsoft", "mxc-sdk", "bin", process.arch === "arm64" ? "arm64" : "x64", "wxc-exec.exe");
-  if (existsSync2(installed)) return installed;
-  return (process.env.PATH ?? "").split(";").map((folder) => join4(folder, "wxc-exec.exe")).find((path) => existsSync2(path)) ?? null;
-}
-function shellProblem(directory) {
-  const named = [directory, join4(directory, ".opencode"), configFolder()].flatMap((folder) => ["opencode.jsonc", "opencode.json"].map((name) => {
-    try {
-      return /^\s*(?:\{\s*)?"shell"\s*:\s*"([^"]+)"/m.exec(readFileSync(join4(folder, name), "utf8"))?.[1];
-    } catch {
-      return void 0;
-    }
-  })).find(Boolean) ?? process.env.SHELL ?? "";
-  return /(?:^|[\\/])(?:ba)?sh(?:\.exe)?$/i.test(named) ? "Git Bash can't run with this on. It needs PowerShell as OpenCode's shell" : null;
-}
-var compiler = () => join4(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", process.arch === "arm64" ? "FrameworkArm64" : "Framework64", "v4.0.30319", "csc.exe");
-function unavailable2() {
-  if (Number(release().split(".")[2]) < 26100) return "Needs Windows 11 24H2 or newer";
-  const exe = wxcExec();
-  if (exe === null) return "Needs Microsoft's MXC, which isn't installed";
-  if (!existsSync2(compiler())) return "Needs the .NET Framework compiler that comes with Windows";
-  try {
-    const found2 = JSON.parse(execFileSync2(exe, ["--probe"], { encoding: "utf8", timeout: 2e4, windowsHide: true }));
-    return found2.tier === "base-container" && found2.probes?.baseContainerSupportsDenyPaths === true && found2.probes.baseContainerSupportsIngressHostLoopbackAllow === true ? null : "This Windows can't enforce it";
-  } catch {
-    return "MXC could not check this computer";
-  }
-}
-var drives = null;
-function fixed() {
-  drives ??= execFileSync2("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[IO.DriveInfo]::GetDrives() | Where-Object IsReady | ForEach-Object { $_.Name + '|' + $_.DriveType + '|' + $_.DriveFormat }"], { encoding: "utf8", timeout: 2e4, windowsHide: true }).split(/\r?\n/).flatMap((line) => {
-    const [root, type, format] = line.split("|");
-    return root && type && format ? [{ root, type, format }] : [];
+// src/distill.ts
+var ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+var BAD = /\b(error|fail(ed|ure)?|fatal|panic|exception|assert\w*|expected|received|cannot|undefined reference)\b|✗|✘|×|❯|^\s*at .+:\d+|:\d+:\d+/i;
+var MAX = 12e3;
+function distill(raw) {
+  const lines = raw.replace(ANSI, "").replaceAll("\r\n", "\n").split("\n");
+  if (lines.length <= 60) return lines.join("\n").trim().slice(-MAX);
+  const keep = /* @__PURE__ */ new Set();
+  lines.forEach((line, index) => {
+    if (BAD.test(line)) for (let near = index - 2; near <= index + 3; near++) keep.add(near);
   });
-  return drives.filter((drive) => drive.type === "Fixed" && (drive.format === "NTFS" || drive.format === "ReFS")).map((drive) => drive.root);
-}
-var unholdable = (path) => !path.startsWith("\\\\") && fixed().some((root) => within(path, root)) ? null : "The project is not on a local NTFS drive";
-var isLink = (path) => {
-  try {
-    return lstatSync(path).isSymbolicLink();
-  } catch {
-    return false;
-  }
-};
-var held = /* @__PURE__ */ new Map();
-var EXCLUSIVE = 268435456;
-function pin(folder) {
-  if (held.has(folder)) return;
-  for (const name of readdirSync(folder)) if (name.startsWith(".opopencode-hold-")) try {
-    rmSync2(join4(folder, name), { force: true });
-  } catch {
-  }
-  const path = join4(folder, `.opopencode-hold-${process.pid}`);
-  held.set(folder, [openSync(path, constants.O_CREAT | constants.O_RDWR | EXCLUSIVE, 384), path]);
-}
-function unpin() {
-  for (const [file, path] of held.values()) try {
-    closeSync(file);
-    rmSync2(path, { force: true });
-  } catch {
-  }
-  held.clear();
-}
-function spec(rules2, home2 = homedir4()) {
-  const exe = wxcExec();
-  const local = process.env.LOCALAPPDATA || join4(home2, "AppData", "Local");
-  const env = { TEMP: rules2.scratch, TMP: rules2.scratch, TMPDIR: rules2.scratch };
-  const caches = CACHES.filter((path) => !path.startsWith("Library/")).map((path) => join4(home2, path));
-  for (const [name, path] of [["npm_config_cache", "npm-cache"], ["PIP_CACHE_DIR", "pip\\Cache"], ["UV_CACHE_DIR", "uv\\cache"], ["GOCACHE", "go-build"], ["YARN_CACHE_FOLDER", "Yarn\\Cache"], ["PLAYWRIGHT_BROWSERS_PATH", "ms-playwright"], ["npm_config_store_dir", "pnpm\\store"], ["pnpm_config_store_dir", "pnpm\\store"]]) {
-    if (process.env[name] === void 0) env[name] = join4(local, path);
-    if (process.env[name] ?? env[name]) caches.push(process.env[name] || env[name]);
-  }
-  caches.push(join4(rules2.project.slice(0, 3), ".pnpm-store"));
-  for (const path of caches) if (!existsSync2(path) && existsSync2(dirname2(path)) && unholdable(real(path)) === null) mkdirSync(path, { recursive: true });
-  for (const path of Object.values(env)) if (unholdable(real(path)) === null) mkdirSync(path, { recursive: true });
-  const needed = [rules2.project, ...rules2.repository ? [rules2.repository] : [], rules2.scratch, ...rules2.state];
-  const wanted2 = [...needed, ...caches.filter((path) => existsSync2(path) && unholdable(real(path)) === null)];
-  const planted = (path) => {
-    for (let at = resolve3(path); dirname2(at) !== at; at = dirname2(at)) if (isLink(at) && wanted2.some((folder) => within(real(dirname2(at)), real(folder)))) return at;
-    return null;
-  };
-  for (const path of needed) {
-    const link = planted(path);
-    if (link !== null) throw new Error(`Writes can't be kept in this project while \u201C${link}\u201D is a link a command could have put there`);
-  }
-  const writable = [...new Set(wanted2.filter((path) => planted(path) === null).map((path) => real(path)))];
-  const protect = (paths) => [...new Set(paths.flatMap((path) => {
-    const link = planted(path);
-    if (link !== null) throw new Error(`Writes can't be kept in this project while \u201C${link}\u201D is a link`);
-    const at = real(path);
-    if (unholdable(at) !== null) return [];
-    mkdirSync(dirname2(at), { recursive: true });
-    return [at];
-  }))];
-  const [kept, secret] = [protect(rules2.kept), protect(rules2.secret)];
-  for (const path of [...kept, ...secret]) if (writable.some((root) => dirname2(path).toLowerCase() !== root.toLowerCase() && within(dirname2(path), root))) pin(dirname2(path));
-  const policy = {
-    version: "1.0.0",
-    containment: "processcontainer",
-    process: { commandLine: "@COMMAND@", cwd: "@CWD@", env: "@ENV@" },
-    filesystem: { readonlyPaths: [.../* @__PURE__ */ new Set(["C:\\", ...fixed(), ...kept])], readwritePaths: writable, deniedPaths: secret },
-    // The block is about writes.
-    network: { egress: { default: "allow" }, ingress: { default: "allow", hostLoopback: "allow" } },
-    ui: { disable: false, clipboard: "none", injection: false }
-  };
-  return [`@wxc=${exe}`, ...Object.entries(env).map(([name, value]) => `${name}=${value}`), "", JSON.stringify(policy)].join("\n");
-}
-var LAUNCHER2 = String.raw`
-using System; using System.Collections; using System.Collections.Generic; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices; using System.Text;
-static class Launcher {
-  [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr security, string name);
-  [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, byte[] info, int length);
-  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-  // If this program is killed, Windows closes the job and ends all it started. On a normal end the limit is lifted
-  // first, so what a command left running stays, as without the launcher.
-  static void KillWithMe(IntPtr job, bool kill) {
-    var info = new byte[IntPtr.Size == 8 ? 144 : 112];
-    if (kill) info[17] = 0x20;
-    SetInformationJobObject(job, 9, info, info.Length);
-  }
-  static string Env(string name) { var value = Environment.GetEnvironmentVariable(name); return string.IsNullOrEmpty(value) ? null : value; }
-  static string Json(string text) {
-    var all = new StringBuilder("\"");
-    foreach (var c in text) { if (c == '"' || c == '\\') all.Append('\\').Append(c); else if (c < ' ') all.AppendFormat("\\u{0:x4}", (int)c); else all.Append(c); }
-    return all.Append('"').ToString();
-  }
-  static int Run(string program, string arguments) {
-    var start = new ProcessStartInfo(program, arguments) { UseShellExecute = false };
-    using (var child = Process.Start(start)) { child.WaitForExit(); return child.ExitCode; }
-  }
-  static int Main() {
-    var job = CreateJobObject(IntPtr.Zero, null);
-    KillWithMe(job, true); AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle);
-    try { return Start(); } finally { KillWithMe(job, false); }
-  }
-  static int Start() {
-    var real = Env("OPOPENCODE_SHELL"); var spec = Env("OPOPENCODE_SPEC");
-    // "__SESSIONS__" is replaced with the sessions folder when this launcher is built. A spec anywhere else —
-    // including one a held command wrote in the project — is not trusted and runs nothing. OpenCode names the session
-    // of every agent's command, so one without is the user's own ("!" in the message box) and runs as it is.
-    var sessions = "__SESSIONS__";
-    if (spec == null && Env("OPENCODE_SESSION_ID") != null) spec = Path.Combine(sessions, Env("OPENCODE_SESSION_ID"));
-    foreach (var name in new[] { "OPOPENCODE_SHELL", "OPOPENCODE_SPEC", "OPOPENCODE_SESSIONS" }) Environment.SetEnvironmentVariable(name, null);
-    // The arguments exactly as they came: cmd.exe and other shells have quoting rules of their own.
-    var line = Environment.CommandLine;
-    var end = line.StartsWith("\"") ? line.IndexOf('"', 1) + 1 : line.IndexOf(' ');
-    var tail = end <= 0 || end >= line.Length ? "" : line.Substring(end).TrimStart();
-    if (real != null && spec == null) return Run(real, tail);
-    if (real == null || !string.Equals(Path.GetDirectoryName(Path.GetFullPath(spec)), Path.GetFullPath(sessions), StringComparison.OrdinalIgnoreCase)) { Console.Error.WriteLine("OPopencode couldn't tell whether this command may write outside the project, so it did not run."); return 126; }
-    if (!File.Exists(spec)) { Console.Error.WriteLine("OPopencode couldn't tell whether this command may write outside the project, so it did not run."); return 126; }
-    var lines = File.ReadAllText(spec).Split('\n');
-    if (lines[0] == "open") return Run(real, tail);
-    // MSYS needs named objects the container doesn't give it, and fails with a wall of text.
-    var shell = Path.GetFileName(real).ToLowerInvariant();
-    if (shell == "bash.exe" || shell == "sh.exe") { Console.Error.WriteLine("Git Bash can't run while writes are kept in the project. Set OpenCode's shell to PowerShell, or turn off Only write in this project."); return 126; }
-    var env = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-    foreach (DictionaryEntry each in Environment.GetEnvironmentVariables()) env[(string)each.Key] = (string)each.Value;
-    env.Remove("OPENCODE_SERVER_PASSWORD"); env.Remove("OPENCODE_PASSWORD");
-    var at = 1;
-    for (; lines[at] != ""; at++) { var cut = lines[at].IndexOf('='); env[lines[at].Substring(0, cut)] = lines[at].Substring(cut + 1); }
-    var all = new List<string>();
-    foreach (var each in env) if (each.Key.Length > 0 && each.Key.IndexOf('=') < 0) all.Add(Json(each.Key + "=" + each.Value));
-    var policy = lines[at + 1]
-      .Replace("\"@ENV@\"", "[" + string.Join(",", all.ToArray()) + "]")
-      .Replace("\"@CWD@\"", Json(Environment.CurrentDirectory))
-      .Replace("\"@COMMAND@\"", Json("\"" + real + "\" " + tail));
-    var folder = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(spec)), "run");
-    Directory.CreateDirectory(folder);
-    var config = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".json");
-    File.WriteAllText(config, policy, new UTF8Encoding(false));
-    try { return Run(lines[0].Substring(5), "--config \"" + config + "\""); }
-    finally { try { File.Delete(config); } catch {} }
-  }
-}
-`;
-function launcher(folder, name) {
-  const text2 = LAUNCHER2.replaceAll("__SESSIONS__", join4(base, "sessions").replaceAll("\\", "\\\\").replaceAll('"', '\\"'));
-  const own = join4(folder, createHash2("sha256").update(text2).digest("hex").slice(0, 12));
-  const path = join4(own, name);
-  if (existsSync2(path)) return path;
-  mkdirSync(own, { recursive: true });
-  rmSync2(join4(base, "run"), { recursive: true, force: true });
-  const source = join4(own, "launcher.cs");
-  writeFileSync(source, text2);
-  execFileSync2(compiler(), ["/nologo", "/optimize", `/out:${path}`, source], { windowsHide: true, timeout: 6e4, stdio: "ignore" });
-  return path;
-}
-
-// src/write-block.ts
-var home = homedir5();
-var base = join5(process.env.XDG_DATA_HOME || join5(home, ".local", "share"), "opopencode", "block");
-var sessions = join5(base, "sessions");
-function real(path, depth = 0) {
-  const full = resolve4(path);
-  try {
-    return realpathSync.native(full);
-  } catch {
-    try {
-      if (depth < 20 && lstatSync2(full).isSymbolicLink()) return real(resolve4(dirname3(full), readlinkSync(full)), depth + 1);
-    } catch {
-    }
-    const parent = dirname3(full);
-    return parent === full ? full : join5(real(parent, depth), basename2(full));
-  }
-}
-var folded = (path) => {
-  const whole = path.endsWith(sep) ? path : path + sep;
-  return process.platform === "linux" ? whole : whole.toLowerCase();
-};
-var within = (path, folder) => folded(path).startsWith(folded(folder));
-var repositories = /* @__PURE__ */ new Map();
-function repositoryOf(project) {
-  if (!repositories.has(project)) {
-    try {
-      const [common, own] = execFileSync3("git", ["rev-parse", "--git-common-dir", "--git-dir"], { cwd: project, encoding: "utf8", windowsHide: true, timeout: 1e4, stdio: ["ignore", "pipe", "ignore"] }).trim().split(/\r?\n/);
-      repositories.set(project, { repository: real(resolve4(project, common)), gitDir: real(resolve4(project, own)) });
-    } catch {
-      return null;
-    }
-  }
-  return repositories.get(project);
-}
-function secrets() {
-  const data = join5(process.env.XDG_DATA_HOME || join5(home, ".local", "share"), "opencode");
-  const state = join5(process.env.XDG_STATE_HOME || join5(home, ".local", "state"), "opencode");
-  const named = (folder, name) => {
-    try {
-      return readdirSync2(folder).filter((each) => name.test(each)).map((each) => join5(folder, each));
-    } catch {
-      return [];
-    }
-  };
-  const apps = process.platform === "win32" ? process.env.APPDATA || join5(home, "AppData", "Roaming") : join5(home, "Library", "Application Support");
-  return [join5(data, "auth.json"), ...named(data, /\.db(-wal|-shm|-journal)?$/), join5(state, "service.json"), ...named(state, /^service.*\.json$/), ...named(apps, /^(rune-opencode|ai\.opencode\.desktop)(\.|$)/), join5(base, "run")];
-}
-function rulesFor(directory, id, agent = { state: [], settings: [] }) {
-  const project = real(directory);
-  if (dirname3(project) === project) throw new Error("The project is a whole drive");
-  const git2 = repositoryOf(project);
-  const scratch = join5(real(tmpdir2()), `opopencode-${id.replace(/\W/g, "_")}`);
-  mkdirSync2(scratch, { recursive: true });
-  const inGit = git2 === null ? [] : [
-    ...["hooks", "config", "config.lock", "config.worktree"].map((name) => join5(git2.repository, name)),
-    ...folded(git2.gitDir) === folded(git2.repository) ? [] : [...["config", "config.lock", "config.worktree", "commondir", "gitdir"].map((name) => join5(git2.gitDir, name)), join5(project, ".git")]
-  ];
-  return {
-    project,
-    scratch,
-    repository: git2?.repository ?? null,
-    gitDir: git2?.gitDir ?? null,
-    state: agent.state.map((path) => {
-      mkdirSync2(path, { recursive: true });
-      return real(path);
-    }),
-    // A project's own OpenCode config can add plugins, which the server would run with no limit.
-    kept: [...inGit, ...["opencode.json", "opencode.jsonc", ".opencode"].map((name) => join5(project, name)), ...agent.settings.filter((path) => folded(real(path)) !== folded(project))],
-    secret: secrets()
-  };
-}
-function outsideRules(rules2, path, extra = []) {
-  const at = real(path);
-  if (![rules2.project, rules2.repository, rules2.scratch, ...extra.map((each) => real(each))].some((root) => root !== null && within(at, root))) return `${path} is outside this project`;
-  if ([...rules2.kept, ...rules2.secret].some((kept) => within(at, real(kept)))) return `${path} could change what runs outside this project`;
-  return null;
-}
-var found = null;
-function unavailable3() {
-  return (found ??= { reason: process.platform === "win32" ? unavailable2() : process.platform === "darwin" ? unavailable() : "Not supported on Linux yet" }).reason;
-}
-var recheck = () => {
-  found = null;
-};
-function problem(directory) {
-  const reason = unavailable3();
-  if (reason !== null) return reason;
-  const project = real(directory);
-  if (dirname3(project) === project) return "The project is a whole drive";
-  return process.platform === "win32" ? unholdable(project) : null;
-}
-var useless = (directory) => problem(directory) ?? (process.platform === "win32" ? shellProblem(real(directory)) : null);
-function write(id, directory, agent) {
-  mkdirSync2(sessions, { recursive: true });
-  const file = join5(sessions, id.replace(/[^\w-]/g, "_"));
-  let body = "open";
-  if (directory !== null) {
-    const reason = problem(directory);
-    if (reason !== null) throw new Error(`Writes can't be kept in this project: ${reason}`);
-    const rules2 = rulesFor(directory, id, agent);
-    if (process.platform === "win32") body = spec(rules2);
-    else {
-      body = rules(rules2);
-      writeFileSync2(`${file}.env`, `export TMPDIR='${rules2.scratch.replaceAll("'", "'\\''")}'
-`, { mode: 384 });
-    }
-  }
-  if (!existsSync3(file) || readFileSync2(file, "utf8") !== body) writeFileSync2(file, body, { mode: 384 });
-  return file;
-}
-var launchers = /* @__PURE__ */ new Map();
-function launcher2(program) {
-  const name = basename2(program);
-  let path = launchers.get(name);
-  if (path === void 0 || !existsSync3(path)) {
-    const folder = join5(base, "bin");
-    mkdirSync2(folder, { recursive: true });
-    if (process.platform === "win32") path = launcher(folder, name);
-    else {
-      path = join5(folder, name);
-      writeFileSync2(path, LAUNCHER.replaceAll("__SESSIONS__", sessions.replaceAll("'", "'\\''")), { mode: 448 });
-      chmodSync(path, 448);
-    }
-    launchers.set(name, path);
-  }
-  return path;
-}
-function wrapShell(event) {
-  mkdirSync2(sessions, { recursive: true });
-  delete event.env.OPOPENCODE_SPEC;
-  Object.assign(event.env, { OPOPENCODE_SHELL: event.shell, OPOPENCODE_SESSIONS: sessions });
-  event.shell = launcher2(event.shell);
-}
-function wrap(spec2, program) {
-  const path = isAbsolute2(program) ? program : which(program);
-  return { program: launcher2(process.platform === "win32" && !/\.exe$/i.test(path) ? `${path}.exe` : path), env: { OPOPENCODE_SPEC: spec2, OPOPENCODE_SHELL: path } };
-}
-function which(program) {
-  for (const folder of (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":")) {
-    for (const name of process.platform === "win32" ? [`${program}.exe`] : [program]) if (folder && existsSync3(join5(folder, name))) return join5(folder, name);
-  }
-  throw new Error(`${program} was not found`);
-}
-function release2() {
-  unpin();
-  for (const name of existsSync3(sessions) ? readdirSync2(sessions) : []) {
-    if (name.endsWith(".env")) rmSync3(join5(sessions, name), { force: true });
-    else writeFileSync2(join5(sessions, name), "open", { mode: 384 });
-  }
-}
-
-// src/acp.ts
-var under = (folder, names) => names.map((name) => join6(folder, name));
-var AGY = "google-antigravity";
-var VIA = "via ACP (OPopencode)";
-var KINDS = {
-  [AGY]: {
-    id: AGY,
-    name: "Antigravity",
-    program: "agy",
-    args: ["acp"],
-    env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
-    // It gives up on an MCP tool after 3 minutes, and progress notices don't extend that.
-    patience: 15e4,
-    files: () => {
-      const folder = join6(homedir6(), ".gemini");
-      return { state: [folder], settings: under(folder, ["config/config.json", "config/hooks.json", "config/mcp_config.json", "config/plugins", "config/rules", "config/skills", "antigravity-cli/settings.json", "GEMINI.md"]) };
-    },
-    // An eager server's tools are in front of the model. It has to look up and read about the others first.
-    meta: (initialized, append) => ({ antigravity: { eagerMcpServers: [SERVER], ...initialized?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append ? { systemPrompt: { append } } : {} } })
-  },
-  "mistral-vibe": { id: "mistral-vibe", name: "Mistral Vibe", program: "vibe-acp", args: [], env: { VIBE_ENABLE_UPDATE_CHECKS: "false", VIBE_SESSION_LOGGING__GENERATE_TITLES: "false" }, patience: 45e3, files: () => {
-    const folder = process.env.VIBE_HOME || join6(homedir6(), ".vibe");
-    return { state: [folder], settings: under(folder, ["config.toml", "agents", "hooks.toml", "prompts", "skills", "tools"]) };
-  } }
-};
-var STARTUP = 9e4;
-var NO_USAGE = { inputTokens: { total: void 0, noCache: void 0, cacheRead: void 0, cacheWrite: void 0 }, outputTokens: { total: void 0, text: void 0, reasoning: void 0 } };
-var IDLE = 15 * 6e4;
-var QUIET = 6e3;
-var textOf = (content) => typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => part.type === "text" ? part.text : part.type === "file" ? `[attached ${part.filename ?? "file"}]` : "").filter(Boolean).join("\n") : "";
-var fingerprint = (texts) => createHash3("sha256").update(JSON.stringify(texts)).digest("hex");
-var markOf = (entry) => {
-  if (entry.part?.type !== "file") return entry.text;
-  const data = entry.part.data;
-  return `${entry.text} ${createHash3("sha256").update(data instanceof URL ? data.href : data ?? "").digest("hex")}`;
-};
-var entriesOf = (prompt) => prompt.flatMap((message2) => {
-  if (message2.role === "assistant") return [{ role: "assistant", text: textOf(message2.content), part: null }];
-  if (message2.role !== "user") return [];
-  const parts = typeof message2.content === "string" ? [{ type: "text", text: message2.content }] : message2.content;
-  return parts.map((part) => ({ role: "user", text: textOf([part]), part })).filter((entry) => entry.text !== "");
-});
-var seenOf = (prompt) => {
-  const texts = entriesOf(prompt).filter((entry) => entry.role === "user").map(markOf);
-  return { count: texts.length, hash: fingerprint(texts) };
-};
-function unseen(prompt, seen) {
-  const entries = entriesOf(prompt);
-  const users = entries.flatMap((entry, index) => entry.role === "user" ? [{ index, text: markOf(entry) }] : []);
-  if (users.length < seen.count || fingerprint(users.slice(0, seen.count).map((user) => user.text)) !== seen.hash) return null;
-  const from = users[seen.count]?.index;
-  if (from === void 0) return { before: "", parts: [] };
-  const rest = entries.slice(seen.count === 0 ? 0 : from);
-  const answered = rest.findLastIndex((entry) => entry.role === "assistant" && entry.text !== "");
-  return {
-    before: rest.slice(0, answered + 1).filter((entry) => entry.text !== "").map((entry) => `${entry.role}: ${entry.text}`).join("\n\n").slice(-6e4),
-    parts: rest.slice(answered + 1).filter((entry) => entry.role === "user").map((entry) => entry.part)
-  };
-}
-var Turn = class {
-  block = null;
-  tools = /* @__PURE__ */ new Map();
-  parts = 0;
-  emit;
-  constructor(emit) {
-    this.emit = emit;
-  }
-  get busy() {
-    return [...this.tools.values()].some((name) => name !== null);
-  }
-  update(update) {
-    const kind = update?.sessionUpdate;
-    if (kind === "agent_message_chunk" && update.content?.text) this.say("text", update.content.text);
-    else if (kind === "agent_thought_chunk" && update.content?.text) this.say("reasoning", update.content.text);
-    else if (kind === "tool_call" || kind === "tool_call_update") this.tool(update);
-  }
-  say(type, delta) {
-    if (this.block?.type !== type) {
-      this.endBlock();
-      this.block = { id: `p${++this.parts}`, type };
-      this.emit({ type: `${type}-start`, id: this.block.id });
-    }
-    this.emit({ type: `${type}-delta`, id: this.block.id, delta });
-  }
-  tool(update) {
-    const id = callID(update.toolCallId);
-    if (!this.tools.has(id)) {
-      const { name: name2, input } = card(update);
-      this.endBlock();
-      this.tools.set(id, name2);
-      this.emit({ type: "tool-call", toolCallId: id, toolName: name2, input: JSON.stringify(input), providerExecuted: true });
-    }
-    const name = this.tools.get(id);
-    if (name == null || update.status !== "completed" && update.status !== "failed") return;
-    this.tools.set(id, null);
-    this.emit({ type: "tool-result", toolCallId: id, toolName: name, result: resultOf(update), isError: update.status === "failed", providerExecuted: true });
-  }
-  endBlock() {
-    if (this.block !== null) this.emit({ type: `${this.block.type}-end`, id: this.block.id });
-    this.block = null;
-  }
-  end(reason, usage) {
-    this.endBlock();
-    for (const [id, name] of this.tools) if (name !== null) this.emit({ type: "tool-result", toolCallId: id, toolName: name, result: "The agent didn't say how this ended.", isError: true, providerExecuted: true });
-    this.emit({ type: "finish", finishReason: { unified: reason === "max_tokens" ? "length" : "stop", raw: reason }, usage });
-  }
-};
-var Chat = class {
-  agent = null;
-  /** The folder the running process is locked to. */
-  lock = null;
-  initialized;
-  tools = null;
-  /** Calls to the plugin's tools that the agent announced and hasn't ended, oldest first. MCP doesn't say which one it is. */
-  calls = [];
-  session = "";
-  settings = /* @__PURE__ */ new Map();
-  seen = { count: 0, hash: fingerprint([]) };
-  prompts = 0;
-  stopReason = "end_turn";
-  step = null;
-  /** Updates that came while no step was open to show them. */
-  missed = [];
-  waking = false;
-  wantsSplit = false;
-  cancelled = false;
-  /** Stops the newest step, and when it began: news of an older stop can arrive late. */
-  abort = () => {
-  };
-  began = 0;
-  /** For one request only, such as a summary: its process ends with it. */
-  single;
-  /** Messages reach the agent one at a time: starting it takes seconds, and the user may stop and send again meanwhile. */
-  gate = Promise.resolve();
-  /** The user messages the newest step was given. */
-  told = [];
-  used = 0;
-  spent = null;
-  timer;
-  quiet;
-  opencodeAgent;
-  kind;
-  sessionID;
-  host;
-  constructor(kind, sessionID, host, single = false) {
-    this.single = single;
-    this.kind = kind;
-    this.sessionID = sessionID;
-    this.host = host;
-  }
-  get key() {
-    return `acp:${this.kind.id}:${this.sessionID}`;
-  }
-  usage() {
-    if (this.used === 0) return NO_USAGE;
-    const output = this.spent?.outputTokens ?? 0;
-    return { inputTokens: { total: this.used, noCache: this.used, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: output, text: void 0, reasoning: this.spent?.thoughtTokens } };
-  }
-  follow(update) {
-    const own = ownCall(update);
-    if (own !== null) {
-      const id = callID(update.toolCallId);
-      const ended = update.status === "completed" || update.status === "failed";
-      if (ended) this.calls = this.calls.filter((call) => call.id !== id);
-      else if (update.sessionUpdate === "tool_call") this.calls.push({ id, name: own.name });
-    }
-    if (update?.sessionUpdate === "usage_update") {
-      this.used = update.used ?? this.used;
+  for (let index = lines.length - 15; index < lines.length; index++) keep.add(index);
+  const shown = [];
+  let skipped = 0;
+  lines.forEach((line, index) => {
+    if (!keep.has(index)) {
+      skipped++;
       return;
     }
-    const shown = ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(update?.sessionUpdate);
-    if (!shown || this.cancelled) return;
-    if (this.step === null) {
-      this.missed.push(update);
-      if (this.prompts === 0 && !this.waking) {
-        this.waking = true;
-        void this.host.wake(this.sessionID, this.kind.name).catch(() => {
-          this.waking = false;
-        });
-      }
-      return;
-    }
-    this.step.turn.update(update);
-    this.settle();
-  }
-  /** Ends the step once the agent is done, or when a message the user sent meanwhile should reach it now. */
-  settle() {
-    const step = this.step;
-    if (step === null) return;
-    clearTimeout(this.quiet);
-    if (this.wantsSplit && !step.turn.busy) {
-      this.wantsSplit = false;
-      step.end("steered");
-      return;
-    }
-    if (this.prompts > 0) return;
-    if (!step.listening) {
-      step.end(this.stopReason);
-      return;
-    }
-    this.quiet = setTimeout(() => {
-      if (this.step === step && !step.turn.busy) step.end("end_turn");
-    }, QUIET);
-  }
-  /** The user sent a message while the agent works. It can take it mid-turn, so the running step makes room. */
-  steer(text2) {
-    if (this.step === null || this.prompts === 0 || this.told.includes(text2)) return;
-    this.wantsSplit = true;
-    this.settle();
-  }
-  /** The lock was switched: a process under the old one ends now, and the next message resumes its session. */
-  async relock() {
-    const running2 = this.agent;
-    if (running2 === null || await this.host.locked(this.sessionID) === this.lock || this.agent !== running2) return;
-    this.abort();
-    this.stop();
-  }
-  /** Auto-approve was switched: Antigravity's own mode follows it now, not at the next message. What it would ask
-   *  still goes through OpenCode's rules in `default` mode, so a deny stays a deny either way. */
-  async remode() {
-    if (this.agent === null || this.session === "" || this.kind.id !== AGY || this.opencodeAgent === "plan") return;
-    await this.askOrNot();
-  }
-  /** Puts Antigravity in the mode the switches call for. With the project lock on it always asks OpenCode, since what
-   *  runs outside the lock is the user's to allow. An agent that won't stop approving by itself is ended. */
-  async askOrNot() {
-    const auto = await Promise.all([this.host.auto(this.sessionID), this.host.locked(this.sessionID)]).then(([on, lock3]) => on && lock3 === null, () => false);
-    try {
-      await this.set("mode", auto ? "auto" : "default");
-    } catch (error) {
-      if (this.settings.get("mode") !== "auto") return;
-      this.stop();
-      throw error;
-    }
-  }
-  /** The user pressed Stop. OpenCode only closes the step's stream, which a silent agent would never notice. */
-  interrupt(at) {
-    if (this.began <= at) this.abort();
-  }
-  /** What one of the plugin's tools runs with, or why it may not run now. */
-  async lend(tool) {
-    const at = this.calls.findIndex((call) => call.name === tool.name);
-    const id = at < 0 ? callID(randomUUID3()) : this.calls.splice(at, 1)[0].id;
-    if (this.cancelled) throw new Error("Stopped");
-    if (this.opencodeAgent === "plan" && !tool.reads) throw new Error(`${tool.name} can change things, so it is off in Plan mode.`);
-    const metadata = { opopencode: true, ...this.settings.get("mode") === "default" ? { askFirst: true } : {} };
-    return { sessionID: this.sessionID, agent: this.opencodeAgent, messageID: await this.host.messageOf(this.sessionID), id, metadata };
-  }
-  /** What the agent's session is opened with. The tools' address and secret are new with every process. */
-  get shared() {
-    return { cwd: this.host.cwd, mcpServers: this.tools === null ? [] : [this.tools.entry], _meta: this.kind.meta?.(this.initialized, this.host.instructions) };
-  }
-  async start() {
-    this.tools?.close();
-    this.tools = null;
-    this.calls = [];
-    this.lock = await this.host.locked(this.sessionID);
-    const spec2 = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
-    const held2 = spec2 === null ? { program: this.kind.program, env: {} } : wrap(spec2, this.kind.program);
-    const agent = new Agent(held2.program, this.kind.args, { cwd: this.host.cwd, env: { ...this.kind.env, ...held2.env } });
-    agent.onUpdate = (update) => this.follow(update);
-    agent.onRequest = (method, params) => this.answer(method, params);
-    this.agent = agent;
-    this.settings.clear();
-    try {
-      const initialized = this.initialized = await agent.request("initialize", initialize, STARTUP);
-      if (!this.single && initialized?.agentCapabilities?.mcpCapabilities?.http) this.tools = await ToolServer.start({ tools: () => this.host.tools(), context: (tool) => this.lend(tool), agent: () => this.opencodeAgent, patience: this.kind.patience });
-      const saved = this.session === "" ? await this.host.load(this.key) : { session: this.session, seen: this.seen };
-      if (saved?.session && initialized?.agentCapabilities?.sessionCapabilities?.resume) {
-        try {
-          await agent.request("session/resume", { sessionId: saved.session, ...this.shared }, 6e4);
-          this.session = saved.session;
-          this.seen = saved.seen;
-          return;
-        } catch {
-        }
-      }
-      await this.renew();
-    } catch (error) {
-      this.stop();
-      throw error;
-    }
-  }
-  async renew() {
-    this.session = (await this.agent.request("session/new", this.shared, 6e4)).sessionId;
-    this.settings.clear();
-    this.seen = { count: 0, hash: fingerprint([]) };
-  }
-  async answer(method, params) {
-    if (method === "session/request_permission") {
-      const options = params.options ?? [];
-      const pick = (kind) => options.find((option) => option.kind === kind);
-      try {
-        const own = ownCall(params.toolCall);
-        const asks = own !== null && this.tools?.offers(own.name) ? [] : permissionsOf(params.toolCall, this.host.cwd);
-        if (this.settings.get("mode") === "default" && asks.length > 0) asks.at(-1).metadata.askFirst = true;
-        for (const ask2 of asks) await this.host.permit(this.sessionID, this.opencodeAgent, ask2);
-        if (this.cancelled) return { outcome: { outcome: "cancelled" } };
-        const allowed = pick("allow_once") ?? pick("allow_always");
-        return { outcome: allowed === void 0 ? { outcome: "cancelled" } : { outcome: "selected", optionId: allowed.optionId } };
-      } catch {
-        if (this.cancelled) return { outcome: { outcome: "cancelled" } };
-        const denied2 = pick("reject_once") ?? pick("reject_always");
-        return { outcome: denied2 === void 0 ? { outcome: "cancelled" } : { outcome: "selected", optionId: denied2.optionId } };
-      }
-    }
-    if (method === "elicitation/create") {
-      const fields = formOf(params);
-      if (fields.length === 0) return { action: "decline" };
-      const answer = await this.host.ask(this.sessionID, `${this.kind.name} asks`, fields);
-      return answer === null ? { action: "cancel" } : { action: "accept", content: answerOf(params, answer) };
-    }
-    throw new Error("not supported");
-  }
-  async set(config, value) {
-    if (value === void 0 || this.agent === null || this.session === "" || this.settings.get(config) === value) return;
-    await this.agent.request("session/set_config_option", { sessionId: this.session, configId: config, value }, 2e4);
-    this.settings.set(config, value);
-  }
-  run(options, want) {
-    clearTimeout(this.timer);
-    this.began = Date.now();
-    return new ReadableStream({
-      cancel: () => this.abort(),
-      start: async (controller) => {
-        let over = false;
-        const close = () => {
-          if (over) return;
-          over = true;
-          options.abortSignal?.removeEventListener("abort", abort);
-          if (this.step === step) this.step = null;
-          clearTimeout(this.timer);
-          if (this.single) this.stop();
-          this.timer = setTimeout(() => {
-            if (this.prompts === 0 && this.step === null) this.stop();
-          }, IDLE);
-          this.timer.unref();
-          try {
-            controller.close();
-          } catch {
-          }
-        };
-        const turn = new Turn((part) => {
-          if (!over) controller.enqueue(part);
-        });
-        const step = {
-          turn,
-          listening: false,
-          end: (reason) => {
-            if (over) return;
-            turn.end(reason, this.usage());
-            close();
-          },
-          fail: (error) => {
-            if (!over) controller.enqueue({ type: "error", error });
-            close();
-          }
-        };
-        const abort = () => {
-          if (over) return;
-          this.tools?.cancel();
-          if (this.prompts > 0) {
-            this.cancelled = true;
-            this.agent?.notify("session/cancel", { sessionId: this.session });
-            void this.host.settle(this.sessionID).catch(() => {
-            });
-          }
-          close();
-        };
-        this.abort = abort;
-        options.abortSignal?.addEventListener("abort", abort, { once: true });
-        controller.enqueue({ type: "stream-start", warnings: [] });
-        const before = this.gate;
-        let pass = () => {
-        };
-        this.gate = new Promise((resolve10) => {
-          pass = resolve10;
-        });
-        await before;
-        try {
-          if (this.cancelled) await this.settled();
-          if (this.agent !== null && this.prompts === 0 && await this.host.locked(this.sessionID) !== this.lock) this.stop();
-          if (this.agent === null || this.agent.closed) await this.start();
-          let news = unseen(options.prompt, this.seen);
-          const own = this.waking && news !== null && news.parts.every((part) => textOf([part]).startsWith(`[${this.kind.name} went on by itself`));
-          this.waking = false;
-          if (news?.parts.length === 0 && !own && this.prompts === 0 && this.seen.answered) news = null;
-          if (news === null) {
-            await this.cancel();
-            if (this.agent === null) await this.start();
-            await this.renew();
-            news = unseen(options.prompt, this.seen);
-          }
-          const heard = () => this.remember({ ...seenOf(options.prompt), answered: false });
-          this.told = news.parts.map((part) => textOf([part]));
-          this.wantsSplit = false;
-          if (over) return;
-          this.step = step;
-          for (const update of this.missed.splice(0)) turn.update(update);
-          if (own || news.parts.length === 0 && this.prompts > 0) {
-            heard();
-            step.listening = own;
-            this.settle();
-            return;
-          }
-          if (this.prompts === 0) {
-            await this.set("model", want.model === "default" ? void 0 : want.model);
-            await this.set("thought_level", want.effort).catch(() => {
-            });
-            if (want.mode === "default") await this.askOrNot();
-            else await this.set("mode", want.mode).catch(() => {
-            });
-          }
-          const blocks = await blocksOf(news.parts, (path) => readFile2(path));
-          for (const text2 of await this.host.refer(news.parts.map((part) => textOf([part])).join("\n"))) blocks.push({ type: "text", text: text2 });
-          if (news.before !== "") blocks.unshift({ type: "text", text: `<conversation_so_far>
-${news.before}
-</conversation_so_far>` });
-          if (blocks.length === 0) blocks.push({ type: "text", text: "Continue." });
-          if (over) return;
-          heard();
-          this.prompts++;
-          const agent = this.agent;
-          agent.request("session/prompt", { sessionId: this.session, prompt: blocks }).then((done) => {
-            if (this.agent !== agent) return;
-            this.prompts--;
-            this.stopReason = done?.stopReason ?? "end_turn";
-            this.spent = done?.usage ?? null;
-            this.remember({ ...this.seen, answered: true });
-            this.settle();
-          }, (error) => {
-            if (this.agent !== agent) return;
-            this.prompts--;
-            if (!this.cancelled) this.step?.fail(error);
-            if (agent.closed) this.stop();
-          });
-        } catch (error) {
-          step.fail(error);
-        } finally {
-          pass();
-        }
-      }
-    });
-  }
-  remember(seen) {
-    this.seen = seen;
-    void this.host.save(this.key, { session: this.session, seen }).catch(() => {
-    });
-  }
-  async cancel() {
-    this.tools?.cancel();
-    if (this.prompts > 0) this.agent?.notify("session/cancel", { sessionId: this.session });
-    await this.settled();
-  }
-  async settled() {
-    for (let waited = 0; this.prompts > 0 && waited < 5e3; waited += 50) await new Promise((resolve10) => setTimeout(resolve10, 50));
-    if (this.prompts > 0) this.stop();
-    this.cancelled = false;
-    this.missed = [];
-  }
-  stop() {
-    clearTimeout(this.timer);
-    this.agent?.stop();
-    this.agent = null;
-    this.tools?.close();
-    this.tools = null;
-    this.prompts = 0;
-    this.cancelled = false;
-  }
-};
-var chats = globalThis.__opopencode_chats5 ??= /* @__PURE__ */ new Map();
-function languageModel(kindID, model, host) {
-  const kind = KINDS[kindID];
-  const doStream = async (options) => {
-    const headers = options.headers ?? {};
-    const sessionID = headers["x-opopencode-session"] || randomUUID3();
-    const want = { model, effort: headers["x-opopencode-effort"] || void 0, mode: headers["x-opopencode-agent"] === "plan" ? "plan" : kindID !== AGY ? void 0 : "default" };
-    if (headers["x-opopencode-kind"] !== "primary") {
-      const quiet = kindID === AGY ? { ...kind, args: [...kind.args, "--gemini-dir", await toolless()] } : kind;
-      const once = new Chat(quiet, `once-${randomUUID3()}`, { ...host, load: async () => void 0, save: async () => {
-      }, wake: async () => {
-      }, settle: async () => {
-      }, refer: async () => [], tools: () => [], auto: async () => false, locked: async () => null, holding: async () => null, messageOf: async () => void 0, permit: async () => {
-        throw new Error("no tools");
-      }, ask: async () => null }, true);
-      return { stream: once.run(options, { ...want, mode: void 0 }) };
-    }
-    const key = `${kindID}:${sessionID}`;
-    let chat = chats.get(key);
-    if (chat === void 0) {
-      chat = new Chat(kind, sessionID, host);
-      chats.set(key, chat);
-    }
-    if (chat.host.cwd !== host.cwd) chat.stop();
-    chat.host = host;
-    chat.opencodeAgent = headers["x-opopencode-agent"] || void 0;
-    return { stream: chat.run(options, want) };
-  };
-  return {
-    specificationVersion: "v3",
-    provider: kindID,
-    modelId: model,
-    supportedUrls: {},
-    doStream,
-    async doGenerate(options) {
-      let text2 = "";
-      let end = { finishReason: { unified: "stop", raw: "stop" }, usage: NO_USAGE };
-      for await (const part of (await doStream(options)).stream) {
-        if (part.type === "text-delta") text2 += part.delta;
-        else if (part.type === "finish") end = part;
-        else if (part.type === "error") throw part.error;
-      }
-      return { content: [{ type: "text", text: text2 }], finishReason: end.finishReason, usage: end.usage, warnings: [] };
-    }
-  };
-}
-var chatsOf = (sessionID) => [...chats].filter(([key]) => key.endsWith(`:${sessionID}`));
-var steer = (sessionID, text2) => {
-  for (const [, chat] of chatsOf(sessionID)) chat.steer(text2);
-};
-var interrupt = (sessionID, at) => {
-  for (const [, chat] of chatsOf(sessionID)) chat.interrupt(at);
-};
-var relock = () => {
-  for (const chat of chats.values()) void chat.relock().catch(() => {
+    if (skipped > 0) shown.push(`\u2026 ${skipped} lines left out \u2026`);
+    skipped = 0;
+    shown.push(line);
   });
-};
-var remode = () => {
-  for (const chat of chats.values()) void chat.remode().catch(() => {
-  });
-};
-var endChat = (sessionID) => {
-  for (const [key, chat] of chatsOf(sessionID)) {
-    chat.stop();
-    chats.delete(key);
-  }
-};
-var offers = globalThis.__opopencode_offers ??= /* @__PURE__ */ new Map();
-function offerOf(kindID, cwd, refresh = false) {
-  if (refresh) offers.delete(kindID);
-  const kind = KINDS[kindID];
-  const known = offers.get(kindID) ?? (async () => {
-    const agent = new Agent(kind.program, kind.args, { cwd, env: kind.env });
-    let commands2 = [];
-    let size = 0;
-    agent.onUpdate = (update) => {
-      if (update?.sessionUpdate === "available_commands_update") commands2 = update.availableCommands ?? [];
-      if (update?.sessionUpdate === "usage_update" && update.size > 0) size = update.size;
-    };
-    try {
-      const about = await agent.request("initialize", initialize, STARTUP);
-      const created = await agent.request("session/new", { cwd, mcpServers: [] }, 3e4);
-      const option = (options, id) => (options ?? []).find((each) => each.id === id);
-      const values = (found2) => (found2?.options ?? []).flatMap((each) => each.options ?? [each]);
-      const models = [];
-      for (const each of values(option(created.configOptions, "model"))) {
-        const chosen = await agent.request("session/set_config_option", { sessionId: created.sessionId, configId: "model", value: each.value }, 1e4).catch(() => null);
-        await new Promise((resolve10) => setTimeout(resolve10, 400));
-        models.push({ id: String(each.value), name: String(each.name), efforts: values(option(chosen?.configOptions, "thought_level")).map((level) => String(level.value)), context: size || 2e5 });
-      }
-      return { models: models.length > 0 ? models : [{ id: "default", name: `${kind.name} default`, efforts: [], context: size || 2e5 }], commands: commands2, version: about?.agentInfo?.version };
-    } catch (error) {
-      offers.delete(kindID);
-      return { models: [], commands: [], error: error instanceof Error ? error.message : String(error) };
-    } finally {
-      agent.stop();
-    }
-  })();
-  offers.set(kindID, known);
-  return known;
-}
-
-// src/agents.ts
-var METHOD = "cli";
-var HELP = {
-  [AGY]: { url: "https://antigravity.google/docs/overview/?tab=cli", signIn: "agy" },
-  "mistral-vibe": { url: "https://docs.mistral.ai/vibe/code/cli", signIn: "vibe --setup" }
-};
-var APP_COMMANDS = ["new", "undo", "redo", "compact", "fork", "export", "cd", "open", "terminal", "mcp", "model", "fast", "speed", "connect", "reload", "agent", "btw", "side", "feedback", "rename", "share", "unshare", "github"];
-var missing = (error) => error?.includes("could not start") === true;
-function problemOf(id, offer) {
-  if (offer.models.length > 0) return void 0;
-  const { name } = KINDS[id];
-  const { url, signIn } = HELP[id];
-  const message2 = missing(offer.error) ? `${name} is not installed. Install it, then run \`${signIn}\` to sign in.` : `${name} offered no models (${offer.error ?? "no answer"}). Run \`${signIn}\` to sign in, then connect again.`;
-  return { status: "needs_auth", message: message2, url };
-}
-async function addAgents(ctx, cwd, read2 = offerOf, retryAfter = 3e4) {
-  const connected = /* @__PURE__ */ new Map();
-  const offers2 = /* @__PURE__ */ new Map();
-  let live = true;
-  await ctx.integration.transform((editor) => {
-    for (const kind of Object.values(KINDS)) {
-      editor.update(kind.id, (integration) => {
-        integration.name = `${kind.name} ${VIA}`;
-      });
-      editor.method.update({ integrationID: kind.id, method: { id: METHOD, type: "external", label: VIA } });
-    }
-  });
-  for (const kind of Object.values(KINDS)) await ctx.provider.transform((editor) => {
-    const { id, name } = kind;
-    if (!connected.has(id)) return;
-    editor.add({
-      // The message box shows this one before the model, so it is the short name. A connected row shows it too, with its account, named `VIA`, beside it.
-      info: { id, name, integrationID: id, activation: "enabled", package: `aisdk:${id}` },
-      models: (offers2.get(id)?.models ?? []).map(({ id: model, name: title, efforts, context }) => ({
-        id: model,
-        modelID: model,
-        providerID: id,
-        type: "chat",
-        family: id,
-        name: title,
-        package: `aisdk:${id}`,
-        settings: {},
-        capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
-        variants: efforts.map((effort) => ({ id: effort })),
-        time: { released: 0 },
-        cost: [],
-        status: "active",
-        enabled: true,
-        limit: { context, output: 64e3 }
-      }))
-    });
-  });
-  const reload = () => ctx.provider.reload();
-  const look2 = async (id, retries = 2) => {
-    const connection = connected.get(id);
-    const offer = await read2(id, cwd);
-    if (!live || connected.get(id) !== connection) return;
-    offers2.set(id, offer);
-    await ctx.integration.connection.status({ integrationID: id, connection, status: problemOf(id, offer) });
-    await reload();
-    if (offer.models.length === 0 && !missing(offer.error) && retries > 0) setTimeout(() => {
-      if (live && connected.get(id) === connection) void look2(id, retries - 1).catch(() => {
-      });
-    }, retryAfter).unref();
-  };
-  let last = Promise.resolve();
-  const follow = () => last = last.then(async () => {
-    for (const id of Object.keys(KINDS)) {
-      const next = await ctx.integration.connection.active(id);
-      if (next?.id === connected.get(id)?.id) continue;
-      if (next) connected.set(id, next);
-      else connected.delete(id);
-      await reload();
-      if (next) void look2(id).catch(() => {
-      });
-    }
-  }).catch((error) => console.warn("opopencode: could not follow the agents' connections", error));
-  void (async () => {
-    for await (const _ of ctx.event.subscribe({ types: ["credential.updated", "credential.switched"] })) {
-      if (!live) return;
-      void follow();
-    }
-  })().catch(() => {
-  });
-  const ready = follow();
-  const move = async () => {
-    if (await ctx.storage.get("agents.moved")) return;
-    const off = new Set(await ctx.storage.get("agents.off") ?? []);
-    const settled = async (id) => await ctx.storage.get("agents.moved") || await ctx.integration.connection.active(id);
-    for (const id of Object.keys(KINDS)) {
-      if (off.has(id) || await settled(id) || missing((await read2(id, cwd)).error)) continue;
-      if (await settled(id)) continue;
-      await ctx.integration.connect.external({ integrationID: id, methodID: METHOD });
-    }
-    await ctx.storage.set("agents.moved", true);
-  };
-  const shared4 = globalThis;
-  shared4.__opopencode_moved ??= move().catch((error) => {
-    delete shared4.__opopencode_moved;
-    console.warn("opopencode: could not connect the agents", error);
-  });
-  void shared4.__opopencode_moved.then(follow);
-  return {
-    ready,
-    on: (id) => connected.has(id),
-    /**
-     * The slash commands of each connected agent, each under its own name unless something else in the menu has it. Two
-     * agents may share a name: only the one whose model is picked shows. One that hasn't answered yet is `pending`, so
-     * that a slow one doesn't hold back the others.
-     */
-    async commands() {
-      await ready;
-      const found2 = await ctx.command.list();
-      const taken = /* @__PURE__ */ new Set([...APP_COMMANDS, ...(found2?.data ?? found2).map((command) => command.name)]);
-      const kinds = Object.values(KINDS).filter((kind) => connected.has(kind.id));
-      return {
-        pending: kinds.some((kind) => !offers2.has(kind.id)),
-        commands: kinds.flatMap((kind) => (offers2.get(kind.id)?.commands ?? []).map(({ name, description }) => ({
-          provider: kind.id,
-          command: name,
-          name: taken.has(name) ? `${kind.program.replace(/-acp$/, "")}-${name}` : name,
-          description: `${kind.name}: ${description}`
-        })))
-      };
-    },
-    stop() {
-      live = false;
-    }
-  };
+  const text2 = shown.join("\n").trim();
+  return text2.length <= MAX ? text2 : `${text2.slice(0, MAX / 2)}
+\u2026 cut \u2026
+${text2.slice(-MAX / 2)}`;
 }
 
 // src/limits.ts
-import { homedir as homedir7, tmpdir as tmpdir3 } from "node:os";
-import { resolve as resolve5 } from "node:path";
+import { homedir as homedir2, tmpdir } from "node:os";
+import { resolve as resolve2 } from "node:path";
 var time = (value) => {
   if (typeof value === "number") return value * 1e3;
   const parsed = typeof value === "string" ? Date.parse(value) : NaN;
@@ -1802,18 +673,20 @@ function aheadOf(used, resetsAt, minutes, now = Date.now()) {
   if (now < start3 || now >= resetsAt) return null;
   return Math.round(used - (now - start3) / length * 100);
 }
-var window = (label, used, resets, minutes) => {
+var window = (label2, used, resets, minutes) => {
   if (typeof used !== "number" || !Number.isFinite(used)) return [];
   const resetsAt = time(resets);
   const percent = Math.round(Math.min(Math.max(used, 0), 100));
-  return [{ label, used: percent, resetsAt, minutes, ahead: aheadOf(percent, resetsAt, minutes) }];
+  return [{ label: label2, used: percent, resetsAt, minutes, ahead: aheadOf(percent, resetsAt, minutes) }];
 };
 function windowsOf(found2, model) {
-  const all = found2?.windows ?? [];
-  if (found2?.id !== "antigravity" || !model) return all;
-  if (!all.some((each) => each.label.includes(", "))) return all;
+  const all2 = found2?.windows ?? [];
+  const family = /opus|sonnet|haiku|fable/i.exec(model ?? "")?.[0].toLowerCase();
+  if (found2?.id === "claude" && family) return all2.filter((each) => !/^(opus|sonnet) /i.test(each.label) || each.label.toLowerCase().startsWith(family));
+  if (found2?.id !== "antigravity" || !model) return all2;
+  if (!all2.some((each) => each.label.includes(", "))) return all2;
   const wantsClaude = /^(?:claude|gpt)/i.test(model);
-  return all.filter((each) => {
+  return all2.filter((each) => {
     const cut = each.label.lastIndexOf(", ");
     const group = cut < 0 ? "" : each.label.slice(0, cut).toLowerCase();
     return wantsClaude ? group.includes("claude") || group.includes("gpt") : group.includes("gemini");
@@ -1980,7 +853,7 @@ function claudeEnv(provider) {
   if (typeof settings.apiKey === "string") env.ANTHROPIC_API_KEY = settings.apiKey;
   if (typeof settings.authToken === "string") env.ANTHROPIC_AUTH_TOKEN = settings.authToken;
   const dirs = (Array.isArray(settings.configDir) ? settings.configDir : [settings.configDir]).filter((each) => typeof each === "string");
-  if (dirs.length > 0) env.CLAUDE_CONFIG_DIR = resolve5(dirs[0].replace(/^~\//, `${homedir7()}/`));
+  if (dirs.length > 0) env.CLAUDE_CONFIG_DIR = resolve2(dirs[0].replace(/^~\//, `${homedir2()}/`));
   if (isObject(provider.headers)) {
     const headers = Object.entries(provider.headers).filter(([, value]) => typeof value === "string").map(([name, value]) => `${name}: ${value}`);
     if (headers.length > 0) env.ANTHROPIC_CUSTOM_HEADERS = headers.join("\n");
@@ -1990,7 +863,7 @@ function claudeEnv(provider) {
 }
 async function claudeUsage(read2 = must, env) {
   const merged = { ...process.env, CLAUDE_CODE_ENTRYPOINT: "opencode", ...env };
-  const answer = await read2(merged.OPENCODE_CLAUDE_PATH || "claude", CLAUDE_ARGS, { cwd: tmpdir3(), env: merged, input: CLAUDE_INPUT, timeout: 2e4 });
+  const answer = await read2(merged.OPENCODE_CLAUDE_PATH || "claude", CLAUDE_ARGS, { cwd: tmpdir(), env: merged, input: CLAUDE_INPUT, timeout: 2e4 });
   let usage;
   for (const line of answer.split("\n")) {
     if (line.trim() === "") continue;
@@ -2029,7 +902,7 @@ async function readClaude(options = {}) {
   throw new Error("Shows after Claude's next answer");
 }
 async function codex() {
-  const agent = new Agent("codex", ["app-server"], { cwd: tmpdir3() });
+  const agent = new Agent("codex", ["app-server"], { cwd: tmpdir() });
   try {
     await agent.request("initialize", { clientInfo: { name: "opopencode", version: "0.0.1" } }, 15e3);
     agent.notify("initialized", {});
@@ -2045,9 +918,9 @@ async function codex() {
 }
 async function antigravity() {
   const env = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
-  if ((await run("agy", ["login", "--status"], { cwd: tmpdir3(), env, timeout: 15e3 })).code !== 0) throw new Error("Not signed in to Antigravity");
-  const { stdout } = await run("agy", ["-p", "/usage", "--output-format", "json"], { cwd: tmpdir3(), env, timeout: 15e3 });
-  const groups = JSON.parse(stdout)?.command?.data?.groups ?? [];
+  if ((await run("agy", ["login", "--status"], { cwd: tmpdir(), env, timeout: 15e3 })).code !== 0) throw new Error("Not signed in to Antigravity");
+  const groups = JSON.parse(await must("agy", ["-p", "/usage", "--output-format", "json"], { cwd: tmpdir(), env, timeout: 15e3 }))?.command?.data?.groups;
+  if (!Array.isArray(groups)) throw new Error("Antigravity did not report its usage");
   return groups.flatMap((group) => (group.buckets ?? []).flatMap((bucket) => window(
     `${group.name}, ${bucket.window === "5h" ? "5 hours" : "week"}`,
     typeof bucket.remaining_fraction === "number" ? (1 - bucket.remaining_fraction) * 100 : void 0,
@@ -2056,10 +929,10 @@ async function antigravity() {
   )));
 }
 async function vibe() {
-  const agent = new Agent("vibe-acp", [], { cwd: tmpdir3(), env: { VIBE_ENABLE_UPDATE_CHECKS: "false" } });
+  const agent = new Agent("vibe-acp", [], { cwd: tmpdir(), env: { VIBE_ENABLE_UPDATE_CHECKS: "false" } });
   try {
     await agent.request("initialize", initialize, 15e3);
-    const { sessionId } = await agent.request("session/new", { cwd: tmpdir3(), mcpServers: [] }, 15e3);
+    const { sessionId } = await agent.request("session/new", { cwd: tmpdir(), mcpServers: [] }, 15e3);
     const account = await agent.request("_account/read", { sessionId }, 15e3);
     await agent.request("session/delete", { sessionId }, 5e3).catch(() => {
     });
@@ -2102,7 +975,7 @@ async function readGo(connections, request = fetch) {
     }
     if (!answer.ok) throw new Error(`OpenCode answered ${answer.status}`);
     const usage = (await answer.json())?.usage;
-    const meter = (label, found2, minutes) => window(label, found2?.status === "rate-limited" ? 100 : found2?.percent, found2?.resetsAt, minutes);
+    const meter = (label2, found2, minutes) => window(label2, found2?.status === "rate-limited" ? 100 : found2?.percent, found2?.resetsAt, minutes);
     const monthEnd = time(usage?.monthly?.resetsAt);
     return [
       ...meter("5 hours", usage?.rolling, 300),
@@ -2126,29 +999,36 @@ function limits(providerIDs, refresh = false, readers = READERS, env) {
   return Promise.all(readers.filter(([id]) => plans.has(id)).map(([id, name, read2]) => {
     const known = shared.get(id);
     const resetPassed = id === "claude" && (known?.last?.windows.some((window2) => window2.resetsAt !== null && window2.resetsAt <= Date.now()) ?? false);
-    if (!refresh && !resetPassed && known !== void 0 && Date.now() - known.at < FRESH) return known.value.then((kept) => ({ ...kept, name }));
+    if (known !== void 0 && (known.pending || !refresh && !resetPassed && Date.now() - known.at < FRESH)) return known.value.then((kept) => ({ ...kept, name }));
     const value = read2(refresh, env).then(
-      (windows2) => windows2.length === 0 ? { id, name, windows: windows2, error: "No plan limits on this account" } : { id, name, windows: windows2 },
-      (error) => ({ id, name, windows: [], error: error instanceof Error ? error.message : String(error) })
-    );
-    const entry = { at: Date.now(), value, ...known?.last ? { last: known.last } : {} };
+      (windows2) => entry.last = windows2.length === 0 ? { id, name, windows: windows2, error: "No plan limits on this account" } : { id, name, windows: windows2 },
+      (error) => {
+        const failed = { id, name, windows: [], error: error instanceof Error ? error.message : String(error) };
+        const kept = entry.last?.windows.filter((window2) => window2.resetsAt !== null && window2.resetsAt > Date.now()) ?? [];
+        entry.last = kept.length > 0 ? { id, name, windows: kept } : failed;
+        return failed;
+      }
+    ).finally(() => {
+      entry.pending = false;
+    });
+    const entry = { at: Date.now(), value, pending: true, ...known?.last ? { last: known.last } : {} };
     shared.set(id, entry);
-    return value.then((found2) => entry.last = found2);
+    return value;
   }));
 }
 var knownLimits = () => [...shared.values()].flatMap((each) => each.last ?? []);
 var PROVIDERS = { "claude-agent": "claude", openai: "codex", "google-antigravity": "antigravity", "mistral-vibe": "vibe", "opencode-go": "go" };
-function limitsOf(providerID, all = knownLimits()) {
-  const found2 = all.find((each) => each.id === PROVIDERS[providerID]);
+function limitsOf(providerID, all2 = knownLimits()) {
+  const found2 = all2.find((each) => each.id === PROVIDERS[providerID]);
   if (found2 === void 0) return void 0;
   const now = Date.now();
   const windows2 = found2.windows.filter((window2) => window2.resetsAt === null || window2.resetsAt > now);
   return windows2.length === found2.windows.length ? found2 : { ...found2, windows: windows2 };
 }
 var inWords = (window2, now = Date.now()) => {
-  const left = window2.resetsAt === null ? "" : `, resets in ${duration(window2.resetsAt - now)}`;
+  const left2 = window2.resetsAt === null ? "" : `, resets in ${duration(window2.resetsAt - now)}`;
   const pace = window2.ahead === null || Math.abs(window2.ahead) <= 5 ? "" : window2.ahead > 0 ? `, ${window2.ahead} points ahead of pace` : `, ${-window2.ahead} points under pace`;
-  return `${window2.label}: ${window2.used}% used${pace}${left}`;
+  return `${window2.label}: ${window2.used}% used${pace}${left2}`;
 };
 function clock(at, now = Date.now()) {
   const date = new Date(at);
@@ -2169,19 +1049,1585 @@ function resetOf(found2, now = Date.now(), model) {
   return full.length === 0 ? null : Math.max(...full.map((window2) => window2.resetsAt));
 }
 
+// src/tools.ts
+var object = (properties, required = Object.keys(properties)) => ({ type: "object", properties, required, additionalProperties: false });
+var text = (description) => ({ type: "string", description });
+var waiting = globalThis.__opopencode_secrets ??= /* @__PURE__ */ new Map();
+var assert = (ctx, call, action, resources, metadata = {}) => ctx.permission.assert({ sessionID: call.sessionID, agent: call.agent, action, resources, metadata: { opopencode: true, ...metadata, ...call.metadata }, source: { type: "tool", messageID: call.messageID, id: call.id } });
+var GROUPS = {
+  computers: "The user's other linked computers: their sessions, and moving this one there.",
+  limits: "How much of the user's plans is used, and when each limit resets.",
+  session: "This session and others on this computer: close or reopen one, or switch its model.",
+  lsp: "The project's language servers: where a name is defined and used, its type, and a file's outline. More exact than a text search."
+};
+function baseTools(ctx, computers, limits2, held2 = async () => null) {
+  const cwd = ctx.location.directory;
+  const shell = async (command, sessionID, options = {}) => {
+    const lock5 = await held2(sessionID);
+    return runShell(command, { ...options, cwd, ...lock5 ? { shell: lock5.shell, env: { ...options.env ?? process.env, ...lock5.env } } : {} });
+  };
+  return [
+    {
+      name: "run_with_secret",
+      description: "Run a command that needs a password or key. The user types it in a private box and you never see it. Refer to it in the command as the environment variable SECRET_INPUT ($SECRET_INPUT in bash, %SECRET_INPUT% in cmd).",
+      input: object({ command: text("The command, using SECRET_INPUT"), reason: text("What the secret is and why it is needed, in one short line") }),
+      async execute(input, call) {
+        await assert(ctx, call, "shell", [input.command], { command: input.command });
+        if (call.signal?.aborted) return { content: "Stopped. The command did not run." };
+        const secret = await new Promise((resolve11) => {
+          const done = (value) => {
+            clearTimeout(timer);
+            waiting.delete(call.id);
+            resolve11(value);
+          };
+          const timer = setTimeout(() => done(null), 5 * 6e4);
+          call.signal?.addEventListener("abort", () => done(null), { once: true });
+          waiting.set(call.id, { id: call.id, sessionID: call.sessionID, title: input.reason, command: input.command, answer: done });
+          for (const announce of announcers) announce({ id: call.id, sessionID: call.sessionID, title: input.reason, command: input.command });
+        });
+        if (!secret) return { content: "The user didn't enter it. The command did not run." };
+        const ran = await shell(input.command, call.sessionID, { env: { ...process.env, SECRET_INPUT: secret }, timeout: 3e5, signal: call.signal });
+        return { content: `Exit code ${ran.code}
+${distill([ran.stdout, ran.stderr].join("\n").replaceAll(secret, "[hidden]"))}` };
+      }
+    },
+    {
+      name: "ask_user_async",
+      description: "Ask the user a question and keep working. Their answer arrives later as a message. Use the question tool instead when you can't go on without the answer.",
+      input: object({ question: text("The question"), options: { type: "array", items: object({ label: text("Short choice"), description: text("What it means") }, ["label"]) } }),
+      async execute(input, call) {
+        const form = await ctx.session.form.create({
+          sessionID: call.sessionID,
+          title: "Question",
+          metadata: { opopencodeAsync: true, question: input.question },
+          fields: [{ key: "answer", type: "string", title: "Question", description: input.question, options: input.options.map((each) => ({ value: each.label, label: each.label, ...each.description ? { description: each.description } : {} })), custom: true }]
+        });
+        asked.set(form.id ?? form.data?.id, { question: input.question, ctx });
+        return { content: "Asked. Go on with other work; the answer will arrive as a message." };
+      }
+    },
+    {
+      name: "limits_used",
+      group: "limits",
+      description: "How much of each of the user's plans is used, whether spending is ahead of pace, and when each limit resets.",
+      input: object({}),
+      async execute() {
+        return { content: (await limits2()).map((each) => `${each.name}: ${each.error ?? each.windows.map((window2) => inWords(window2)).join("; ")}`).join("\n") };
+      }
+    },
+    {
+      name: "computers_list",
+      group: "computers",
+      description: "The user's other linked computers, and their recent sessions. Without `computer`, lists the computers.",
+      input: object({ computer: text("A linked computer's name") }, []),
+      async execute(input) {
+        if (!input.computer) return { content: (await computers.list()).map((each) => each.name).join("\n") || "No computer is linked. The user can link one in Settings, Servers." };
+        return { content: (await sessionsOn(await computers.named(input.computer))).map((each) => `${each.id}  ${each.title}  (${each.directory})`).join("\n") || "No sessions there." };
+      }
+    },
+    {
+      name: "computers_read",
+      group: "computers",
+      description: "Read a session on another linked computer.",
+      input: object({ computer: text("The computer's name"), session: text("The session id, from the list of computers") }),
+      async execute(input) {
+        return { content: await read(await computers.named(input.computer), input.session) };
+      }
+    },
+    {
+      name: "computers_send",
+      group: "computers",
+      description: "Send a message to a session on another linked computer, or start one there. Only when the user asked for it.",
+      input: object({ computer: text("The computer's name"), message: text("What to tell the agent there"), session: text("An existing session's id"), directory: text("For a new session: the folder on that computer"), wait: { type: "boolean", description: "Wait for its reply, up to 10 minutes" } }, ["computer", "message"]),
+      async execute(input, call) {
+        const computer = await computers.named(input.computer);
+        await assert(ctx, call, "opopencode_computer", [computer.name], { message: input.message });
+        if (input.session) return { content: await send(computer, input.session, input.message, input.wait === true) };
+        if (!input.directory) throw new Error("Give a session id, or a directory to start a new session in");
+        return { content: `Started session ${await start2(computer, input.directory, input.message)}` };
+      }
+    }
+  ];
+}
+var addTools = (ctx, tools) => ctx.tool.transform((editor) => {
+  for (const name of new Set(tools.flatMap((tool) => tool.group ?? []))) editor.namespace({ name, description: GROUPS[name] });
+  for (const { group, ...tool } of tools) editor.add(group === void 0 ? { ...tool, options: { codemode: false } } : { ...tool, name: tool.name.slice(group.length + 1), options: { namespace: group, codemode: true } });
+});
+var asked = globalThis.__opopencode_asked ??= /* @__PURE__ */ new Map();
+var announcers = globalThis.__opopencode_announce ??= /* @__PURE__ */ new Set();
+
+// src/toolless.ts
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { homedir as homedir3 } from "node:os";
+import { join as join2 } from "node:path";
+import { randomUUID as randomUUID2 } from "node:crypto";
+var windows = process.platform === "win32";
+var DENIED = JSON.stringify({ decision: "deny", reason: "Tools are off while writing a summary." });
+async function publish(path, body) {
+  if (await readFile(path, "utf8").catch(() => null) === body) return;
+  const staged = `${path}.${randomUUID2()}.tmp`;
+  await writeFile(staged, body);
+  if (!windows) await chmod(staged, 493);
+  await rename(staged, path);
+}
+async function toolless(root = join2(homedir3(), ".local", "share", "opopencode")) {
+  const folder = join2(root, "antigravity-no-tools");
+  const config = join2(folder, "config");
+  await mkdir(config, { recursive: true });
+  const script = join2(config, windows ? "deny.cmd" : "deny.sh");
+  await publish(script, windows ? `@echo off\r
+echo ${DENIED}\r
+` : `#!/bin/sh
+echo '${DENIED}'
+`);
+  await publish(join2(config, "hooks.json"), JSON.stringify({ "opopencode": { PreToolUse: [{ matcher: "*", hooks: [{ command: `"${script}"`, timeout: 10 }] }] } }));
+  return folder;
+}
+
+// src/write-block.ts
+import { execFileSync as execFileSync3 } from "node:child_process";
+import { chmodSync, existsSync as existsSync3, lstatSync as lstatSync2, mkdirSync as mkdirSync2, readdirSync as readdirSync2, readFileSync as readFileSync2, readlinkSync, realpathSync, renameSync, rmSync as rmSync3, writeFileSync as writeFileSync2 } from "node:fs";
+import { homedir as homedir6, tmpdir as tmpdir3 } from "node:os";
+import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute2, join as join5, resolve as resolve5, sep } from "node:path";
+
+// src/write-block-mac.ts
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { homedir as homedir4, tmpdir as tmpdir2 } from "node:os";
+import { basename, dirname, join as join3, resolve as resolve3 } from "node:path";
+var SANDBOX = "/usr/bin/sandbox-exec";
+var CACHES = [
+  ".npm",
+  ".bun/install",
+  ".cargo/registry",
+  ".cargo/git",
+  ".gradle/caches",
+  ".m2/repository",
+  ".cache/gh",
+  ".cache/node",
+  ".cache/pip",
+  ".cache/pnpm",
+  ".cache/uv",
+  ".cache/vite-plus",
+  ".local/share/pnpm/store",
+  ".local/share/uv",
+  ".local/state/gh",
+  ".local/state/pnpm",
+  "Library/pnpm/store",
+  "Library/Caches/bun",
+  "Library/Caches/electron",
+  "Library/Caches/electron-builder",
+  "Library/Caches/go-build",
+  "Library/Caches/ms-playwright",
+  "Library/Caches/node-gyp",
+  "Library/Caches/pip",
+  "Library/Caches/pnpm",
+  "Library/Caches/Yarn",
+  "go/pkg"
+];
+var LAUNCHER = `#!/bin/sh
+real=$OPOPENCODE_SHELL
+spec=$OPOPENCODE_SPEC
+sessions='__SESSIONS__'
+[ -z "$spec" ] && [ -n "$OPENCODE_SESSION_ID" ] && spec=$sessions/$OPENCODE_SESSION_ID
+unset OPOPENCODE_SPEC OPOPENCODE_SHELL OPOPENCODE_SESSIONS
+[ -z "$spec" ] && exec "$real" "$@"
+case "$spec" in "$sessions"/*) ;; *) echo "OPopencode couldn't tell whether this command may write outside the project, so it did not run." >&2; exit 126;; esac
+[ -f "$spec" ] || { echo "OPopencode couldn't tell whether this command may write outside the project, so it did not run." >&2; exit 126; }
+read -r first < "$spec"
+[ "$first" = open ] && exec "$real" "$@"
+unset OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
+[ -f "$spec.env" ] && . "$spec.env"
+exec ${SANDBOX} -f "$spec" "$real" "$@"
+`;
+var RUNNERS = ["/(docker|podman|containerd|buildkitd)[^/]*[.]sock$", "/com[.]docker[.]docker/", "/tmux-[0-9]+/", "/([.]screen|uscreens)/", "/zellij-[0-9]+/"];
+var quoted = (path) => `"${path.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+var lexical = (path) => dirname(resolve3(path)) === resolve3(path) ? resolve3(path) : join3(real(dirname(resolve3(path))), basename(path));
+var subpaths = (paths) => [...new Set(paths.map((path) => `(subpath ${quoted(path)})`))];
+var rule = (what, filters) => filters.length === 0 ? [] : [`(${what} ${filters.join(" ")})`];
+function userCache() {
+  try {
+    return [execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8", timeout: 5e3 }).trim()].filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+function rules({ project, worktrees, repository, gitDir, scratch, state, kept, secret }, home2 = homedir4()) {
+  const keychains = state.length === 0 ? [] : [join3(home2, "Library", "Keychains", "login.keychain-db"), join3(home2, "Library", "Keychains", ".fl")].map((path) => `(prefix ${quoted(path)})`);
+  const open = [project, ...worktrees, ...repository ? [repository] : [], scratch, ...state, ...CACHES.map((path) => join3(home2, path)), ...userCache()].map(real);
+  const pinned = /* @__PURE__ */ new Set([...open, ...gitDir ? [gitDir] : []]);
+  for (const path of [...kept, ...secret]) {
+    for (let at = dirname(lexical(path)); dirname(at) !== at; at = dirname(at)) if (open.some((root) => within(at, root))) pinned.add(at);
+  }
+  const both = (paths) => subpaths(paths.flatMap((path) => [lexical(path), real(path)]));
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-write*)",
+    ...rule("allow file-write*", ['(subpath "/dev")', ...subpaths(open), ...keychains]),
+    ...rule("deny file-write*", both(kept)),
+    ...rule("deny file-write-unlink", [...pinned].map((path) => `(literal ${quoted(path)})`)),
+    ...rule("deny file-read* file-write*", both(secret)),
+    // Another program could write for it: an app it opens or scripts, or a job it leaves with the system.
+    ...RUNNERS.map((name) => `(deny network-outbound (remote unix-socket (path-regex #"${name}")))`),
+    "(deny lsopen)",
+    "(deny appleevent-send)",
+    "(deny job-creation)"
+  ].join("\n");
+}
+function unavailable() {
+  if (!existsSync(SANDBOX)) return "sandbox-exec is missing";
+  const folder = mkdtempSync(join3(tmpdir2(), "opopencode-probe-"));
+  try {
+    execFileSync(SANDBOX, ["-p", `(version 1)(allow default)(deny file-write*)`, "/bin/sh", "-c", `! echo x > '${join3(folder, "x")}'`], { stdio: "ignore", timeout: 1e4 });
+    return existsSync(join3(folder, "x")) ? "macOS did not hold a test write" : null;
+  } catch {
+    return "macOS did not run the test sandbox";
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+// src/write-block-windows.ts
+import { execFileSync as execFileSync2 } from "node:child_process";
+import { createHash as createHash2 } from "node:crypto";
+import { closeSync, constants, existsSync as existsSync2, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync as rmSync2, writeFileSync } from "node:fs";
+import { homedir as homedir5, release } from "node:os";
+import { dirname as dirname2, join as join4, resolve as resolve4 } from "node:path";
+function wxcExec() {
+  const named = process.env.OPOPENCODE_WXC;
+  if (named) return existsSync2(named) ? named : null;
+  const installed = join4(dirname2(base), "mxc", "node_modules", "@microsoft", "mxc-sdk", "bin", process.arch === "arm64" ? "arm64" : "x64", "wxc-exec.exe");
+  if (existsSync2(installed)) return installed;
+  return (process.env.PATH ?? "").split(";").map((folder) => join4(folder, "wxc-exec.exe")).find((path) => existsSync2(path)) ?? null;
+}
+function shellProblem(directory) {
+  const named = [directory, join4(directory, ".opencode"), configFolder()].flatMap((folder) => ["opencode.jsonc", "opencode.json"].map((name) => {
+    try {
+      return /^\s*(?:\{\s*)?"shell"\s*:\s*"([^"]+)"/m.exec(readFileSync(join4(folder, name), "utf8"))?.[1];
+    } catch {
+      return void 0;
+    }
+  })).find(Boolean) ?? process.env.SHELL ?? "";
+  return /(?:^|[\\/])(?:ba)?sh(?:\.exe)?$/i.test(named) ? "Git Bash can't run with this on. It needs PowerShell as OpenCode's shell" : null;
+}
+var compiler = () => join4(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", process.arch === "arm64" ? "FrameworkArm64" : "Framework64", "v4.0.30319", "csc.exe");
+function unavailable2() {
+  if (Number(release().split(".")[2]) < 26100) return "Needs Windows 11 24H2 or newer";
+  const exe = wxcExec();
+  if (exe === null) return "Needs Microsoft's MXC, which isn't installed";
+  if (!existsSync2(compiler())) return "Needs the .NET Framework compiler that comes with Windows";
+  try {
+    const found2 = JSON.parse(execFileSync2(exe, ["--probe"], { encoding: "utf8", timeout: 2e4, windowsHide: true }));
+    return found2.tier === "base-container" && found2.probes?.baseContainerSupportsDenyPaths === true && found2.probes.baseContainerSupportsIngressHostLoopbackAllow === true ? null : "This Windows can't enforce it";
+  } catch {
+    return "MXC could not check this computer";
+  }
+}
+var drives = null;
+function fixed() {
+  drives ??= execFileSync2("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "[IO.DriveInfo]::GetDrives() | Where-Object IsReady | ForEach-Object { $_.Name + '|' + $_.DriveType + '|' + $_.DriveFormat }"], { encoding: "utf8", timeout: 2e4, windowsHide: true }).split(/\r?\n/).flatMap((line) => {
+    const [root, type, format] = line.split("|");
+    return root && type && format ? [{ root, type, format }] : [];
+  });
+  return drives.filter((drive) => drive.type === "Fixed" && (drive.format === "NTFS" || drive.format === "ReFS")).map((drive) => drive.root);
+}
+var unholdable = (path) => !path.startsWith("\\\\") && fixed().some((root) => within(path, root)) ? null : "The project is not on a local NTFS drive";
+var isLink = (path) => {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+var held = /* @__PURE__ */ new Map();
+var EXCLUSIVE = 268435456;
+function pin(folder) {
+  if (held.has(folder)) return;
+  for (const name of readdirSync(folder)) if (name.startsWith(".opopencode-hold-")) try {
+    rmSync2(join4(folder, name), { force: true });
+  } catch {
+  }
+  const path = join4(folder, `.opopencode-hold-${process.pid}`);
+  held.set(folder, [openSync(path, constants.O_CREAT | constants.O_RDWR | EXCLUSIVE, 384), path]);
+}
+function unpin(only) {
+  for (const [folder, [file, path]] of held) {
+    if (only !== void 0 && folder.toLowerCase() !== only.toLowerCase()) continue;
+    try {
+      closeSync(file);
+      rmSync2(path, { force: true });
+    } catch {
+    }
+    held.delete(folder);
+  }
+}
+function spec(rules2, home2 = homedir5()) {
+  const exe = wxcExec();
+  const local = process.env.LOCALAPPDATA || join4(home2, "AppData", "Local");
+  const env = { TEMP: rules2.scratch, TMP: rules2.scratch, TMPDIR: rules2.scratch };
+  const caches = CACHES.filter((path) => !path.startsWith("Library/")).map((path) => join4(home2, path));
+  for (const [name, path] of [["npm_config_cache", "npm-cache"], ["PIP_CACHE_DIR", "pip\\Cache"], ["UV_CACHE_DIR", "uv\\cache"], ["GOCACHE", "go-build"], ["YARN_CACHE_FOLDER", "Yarn\\Cache"], ["PLAYWRIGHT_BROWSERS_PATH", "ms-playwright"], ["npm_config_store_dir", "pnpm\\store"], ["pnpm_config_store_dir", "pnpm\\store"]]) {
+    if (process.env[name] === void 0) env[name] = join4(local, path);
+    if (process.env[name] ?? env[name]) caches.push(process.env[name] || env[name]);
+  }
+  caches.push(join4(rules2.project.slice(0, 3), ".pnpm-store"));
+  for (const path of caches) if (!existsSync2(path) && existsSync2(dirname2(path)) && unholdable(real(path)) === null) mkdirSync(path, { recursive: true });
+  for (const path of Object.values(env)) if (unholdable(real(path)) === null) mkdirSync(path, { recursive: true });
+  const needed = [rules2.project, ...rules2.worktrees.filter((path) => unholdable(path) === null), ...rules2.repository ? [rules2.repository] : [], rules2.scratch, ...rules2.state];
+  const wanted2 = [...needed, ...caches.filter((path) => existsSync2(path) && unholdable(real(path)) === null)];
+  const planted = (path) => {
+    for (let at = resolve4(path); dirname2(at) !== at; at = dirname2(at)) if (isLink(at) && wanted2.some((folder) => within(real(dirname2(at)), real(folder)))) return at;
+    return null;
+  };
+  for (const path of needed) {
+    const link = planted(path);
+    if (link !== null) throw new Error(`Writes can't be kept in this project while \u201C${link}\u201D is a link a command could have put there`);
+  }
+  const writable = [...new Set(wanted2.filter((path) => planted(path) === null).map((path) => real(path)))];
+  const protect = (paths) => [...new Set(paths.flatMap((path) => {
+    const link = planted(path);
+    if (link !== null) throw new Error(`Writes can't be kept in this project while \u201C${link}\u201D is a link`);
+    const at = real(path);
+    if (unholdable(at) !== null) return [];
+    mkdirSync(dirname2(at), { recursive: true });
+    return [at];
+  }))];
+  const [kept, secret] = [protect(rules2.kept), protect(rules2.secret)];
+  for (const path of [...kept, ...secret]) if (writable.some((root) => dirname2(path).toLowerCase() !== root.toLowerCase() && within(dirname2(path), root))) pin(dirname2(path));
+  const policy = {
+    version: "1.0.0",
+    containment: "processcontainer",
+    process: { commandLine: "@COMMAND@", cwd: "@CWD@", env: "@ENV@" },
+    filesystem: { readonlyPaths: [.../* @__PURE__ */ new Set(["C:\\", ...fixed(), ...kept])], readwritePaths: writable, deniedPaths: secret },
+    // The block is about writes.
+    network: { egress: { default: "allow" }, ingress: { default: "allow", hostLoopback: "allow" } },
+    ui: { disable: false, clipboard: "none", injection: false }
+  };
+  return [`@wxc=${exe}`, ...Object.entries(env).map(([name, value]) => `${name}=${value}`), "", JSON.stringify(policy)].join("\n");
+}
+var LAUNCHER2 = String.raw`
+using System; using System.Collections; using System.Collections.Generic; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices; using System.Text;
+static class Launcher {
+  [DllImport("kernel32.dll")] static extern IntPtr CreateJobObject(IntPtr security, string name);
+  [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int kind, byte[] info, int length);
+  [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  // If this program is killed, Windows closes the job and ends all it started. On a normal end the limit is lifted
+  // first, so what a command left running stays, as without the launcher.
+  static void KillWithMe(IntPtr job, bool kill) {
+    var info = new byte[IntPtr.Size == 8 ? 144 : 112];
+    if (kill) info[17] = 0x20;
+    SetInformationJobObject(job, 9, info, info.Length);
+  }
+  static string Env(string name) { var value = Environment.GetEnvironmentVariable(name); return string.IsNullOrEmpty(value) ? null : value; }
+  static string Json(string text) {
+    var all = new StringBuilder("\"");
+    foreach (var c in text) { if (c == '"' || c == '\\') all.Append('\\').Append(c); else if (c < ' ') all.AppendFormat("\\u{0:x4}", (int)c); else all.Append(c); }
+    return all.Append('"').ToString();
+  }
+  static int Run(string program, string arguments) {
+    var start = new ProcessStartInfo(program, arguments) { UseShellExecute = false };
+    using (var child = Process.Start(start)) { child.WaitForExit(); return child.ExitCode; }
+  }
+  static int Main() {
+    var job = CreateJobObject(IntPtr.Zero, null);
+    KillWithMe(job, true); AssignProcessToJobObject(job, Process.GetCurrentProcess().Handle);
+    try { return Start(); } finally { KillWithMe(job, false); }
+  }
+  static int Start() {
+    var real = Env("OPOPENCODE_SHELL"); var spec = Env("OPOPENCODE_SPEC");
+    // "__SESSIONS__" is replaced with the sessions folder when this launcher is built. A spec anywhere else —
+    // including one a held command wrote in the project — is not trusted and runs nothing. OpenCode names the session
+    // of every agent's command, so one without is the user's own ("!" in the message box) and runs as it is.
+    var sessions = "__SESSIONS__";
+    if (spec == null && Env("OPENCODE_SESSION_ID") != null) spec = Path.Combine(sessions, Env("OPENCODE_SESSION_ID"));
+    foreach (var name in new[] { "OPOPENCODE_SHELL", "OPOPENCODE_SPEC", "OPOPENCODE_SESSIONS" }) Environment.SetEnvironmentVariable(name, null);
+    // The arguments exactly as they came: cmd.exe and other shells have quoting rules of their own.
+    var line = Environment.CommandLine;
+    var end = line.StartsWith("\"") ? line.IndexOf('"', 1) + 1 : line.IndexOf(' ');
+    var tail = end <= 0 || end >= line.Length ? "" : line.Substring(end).TrimStart();
+    if (real != null && spec == null) return Run(real, tail);
+    if (real == null || !string.Equals(Path.GetDirectoryName(Path.GetFullPath(spec)), Path.GetFullPath(sessions), StringComparison.OrdinalIgnoreCase)) { Console.Error.WriteLine("OPopencode couldn't tell whether this command may write outside the project, so it did not run."); return 126; }
+    if (!File.Exists(spec)) { Console.Error.WriteLine("OPopencode couldn't tell whether this command may write outside the project, so it did not run."); return 126; }
+    var lines = File.ReadAllText(spec).Split('\n');
+    if (lines[0] == "open") return Run(real, tail);
+    // MSYS needs named objects the container doesn't give it, and fails with a wall of text.
+    var shell = Path.GetFileName(real).ToLowerInvariant();
+    if (shell == "bash.exe" || shell == "sh.exe") { Console.Error.WriteLine("Git Bash can't run while writes are kept in the project. Set OpenCode's shell to PowerShell, or turn off Only write in this project."); return 126; }
+    var env = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    foreach (DictionaryEntry each in Environment.GetEnvironmentVariables()) env[(string)each.Key] = (string)each.Value;
+    env.Remove("OPENCODE_SERVER_PASSWORD"); env.Remove("OPENCODE_PASSWORD");
+    var at = 1;
+    for (; lines[at] != ""; at++) { var cut = lines[at].IndexOf('='); env[lines[at].Substring(0, cut)] = lines[at].Substring(cut + 1); }
+    var all = new List<string>();
+    foreach (var each in env) if (each.Key.Length > 0 && each.Key.IndexOf('=') < 0) all.Add(Json(each.Key + "=" + each.Value));
+    var policy = lines[at + 1]
+      .Replace("\"@ENV@\"", "[" + string.Join(",", all.ToArray()) + "]")
+      .Replace("\"@CWD@\"", Json(Environment.CurrentDirectory))
+      .Replace("\"@COMMAND@\"", Json("\"" + real + "\" " + tail));
+    var folder = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(spec)), "run");
+    Directory.CreateDirectory(folder);
+    var config = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".json");
+    File.WriteAllText(config, policy, new UTF8Encoding(false));
+    try { return Run(lines[0].Substring(5), "--config \"" + config + "\""); }
+    finally { try { File.Delete(config); } catch {} }
+  }
+}
+`;
+function launcher(folder, name) {
+  const text2 = LAUNCHER2.replaceAll("__SESSIONS__", join4(base, "sessions").replaceAll("\\", "\\\\").replaceAll('"', '\\"'));
+  const own = join4(folder, createHash2("sha256").update(text2).digest("hex").slice(0, 12));
+  const path = join4(own, name);
+  if (existsSync2(path)) return path;
+  mkdirSync(own, { recursive: true });
+  rmSync2(join4(base, "run"), { recursive: true, force: true });
+  const source = join4(own, "launcher.cs");
+  writeFileSync(source, text2);
+  execFileSync2(compiler(), ["/nologo", "/optimize", `/out:${path}`, source], { windowsHide: true, timeout: 6e4, stdio: "ignore" });
+  return path;
+}
+
+// src/write-block.ts
+var home = homedir6();
+var base = join5(process.env.XDG_DATA_HOME || join5(home, ".local", "share"), "opopencode", "block");
+var sessions = join5(base, "sessions");
+function real(path, depth = 0) {
+  const full = resolve5(path);
+  try {
+    return realpathSync.native(full);
+  } catch {
+    try {
+      if (depth < 20 && lstatSync2(full).isSymbolicLink()) return real(resolve5(dirname3(full), readlinkSync(full)), depth + 1);
+    } catch {
+    }
+    const parent = dirname3(full);
+    return parent === full ? full : join5(real(parent, depth), basename2(full));
+  }
+}
+var folded = (path) => {
+  const whole = path.endsWith(sep) ? path : path + sep;
+  return process.platform === "linux" ? whole : whole.toLowerCase();
+};
+var within = (path, folder) => folded(path).startsWith(folded(folder));
+function belongs(project, { repository, gitDir }) {
+  const own = join5(project, ".git");
+  if (within(repository, project) || lstatSync2(own, { throwIfNoEntry: false }) === void 0) return true;
+  if (within(gitDir, project)) return false;
+  const named = (file, pattern) => {
+    try {
+      return pattern.exec(readFileSync2(join5(gitDir, file), "utf8"))?.[1]?.trim();
+    } catch {
+      return void 0;
+    }
+  };
+  const back = named("gitdir", /^(.+)$/m), tree = named("config", /^\s*worktree\s*=\s*"?([^"\n]+)"?\s*$/m);
+  return back !== void 0 && folded(real(dirname3(resolve5(gitDir, back)))) === folded(project) || tree !== void 0 && folded(real(resolve5(gitDir, tree))) === folded(project);
+}
+var repositories = /* @__PURE__ */ new Map();
+function repositoryOf(project) {
+  if (!repositories.has(project)) {
+    try {
+      const [common, own] = execFileSync3("git", ["rev-parse", "--git-common-dir", "--git-dir"], { cwd: project, encoding: "utf8", windowsHide: true, timeout: 1e4, stdio: ["ignore", "pipe", "ignore"] }).trim().split(/\r?\n/);
+      const git2 = { repository: real(resolve5(project, common)), gitDir: real(resolve5(project, own)) };
+      if (!belongs(project, git2)) return null;
+      repositories.set(project, git2);
+    } catch {
+      return null;
+    }
+  }
+  return repositories.get(project);
+}
+function worktreesOf(project, git2) {
+  const main = lstatSync2(join5(project, ".git"), { throwIfNoEntry: false })?.isDirectory() && git2 !== null && folded(join5(project, ".git")) === folded(git2.repository);
+  if (!main) return [];
+  const root = real(join5(process.env.XDG_DATA_HOME || join5(home, ".local", "share"), "opencode", "worktree"));
+  const folders = (at) => {
+    try {
+      return readdirSync2(at, { withFileTypes: true }).filter((each) => each.isDirectory()).map((each) => join5(at, each.name));
+    } catch {
+      return [];
+    }
+  };
+  return folders(root).flatMap(folders).flatMap((folder) => {
+    try {
+      const named = /^gitdir: (.+)$/m.exec(readFileSync2(join5(folder, ".git"), "utf8"))?.[1];
+      if (named === void 0) return [];
+      const gitDir = real(resolve5(folder, named.trim()));
+      return lstatSync2(gitDir, { throwIfNoEntry: false })?.isDirectory() && folded(dirname3(gitDir)) === folded(join5(git2.repository, "worktrees")) ? [{ folder, gitDir }] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+function plainWorktrees(project) {
+  const git2 = repositoryOf(real(project));
+  if (git2 === null) return lstatSync2(join5(real(project), ".git"), { throwIfNoEntry: false }) === void 0;
+  return lstatSync2(join5(git2.repository, "worktrees"), { throwIfNoEntry: false })?.isSymbolicLink() !== true;
+}
+function letGo(rules2, path) {
+  if (process.platform !== "win32") return;
+  const at = folded(real(path));
+  const found2 = rules2.worktrees.some((each) => folded(each) === at) ? worktreesOf(rules2.project, repositoryOf(rules2.project)).find((each) => folded(each.folder) === at) : void 0;
+  if (found2) unpin(found2.gitDir);
+}
+var pointers = (gitDir) => ["config", "config.lock", "config.worktree", "commondir", "gitdir"].map((name) => join5(gitDir, name));
+var configs = (folder) => ["opencode.json", "opencode.jsonc", ".opencode"].map((name) => join5(folder, name));
+var ruled = (folder) => [folder, join5(folder, ".opencode")].flatMap((at) => ["opencode.json", "opencode.jsonc"].map((name) => join5(at, name)));
+function copied(path, model) {
+  const [own, other] = [path, model].map((each) => lstatSync2(each, { throwIfNoEntry: false }));
+  if (own === void 0) return true;
+  if (own.isDirectory()) return other?.isDirectory() === true && readdirSync2(path).every((name) => copied(join5(path, name), join5(model, name)));
+  return own.isFile() && other?.isFile() === true && own.size === other.size && readFileSync2(path).equals(readFileSync2(model));
+}
+function movable(rules2, path) {
+  const at = folded(real(path));
+  if (at === folded(rules2.project)) return true;
+  const worktree = rules2.worktrees.find((each) => folded(each) === at);
+  return worktree !== void 0 && configs(worktree).every((each, index) => copied(each, configs(rules2.project)[index])) && ruled(worktree).every((each, index) => existsSync3(each) || !existsSync3(ruled(rules2.project)[index]));
+}
+function secrets() {
+  const data = join5(process.env.XDG_DATA_HOME || join5(home, ".local", "share"), "opencode");
+  const state = join5(process.env.XDG_STATE_HOME || join5(home, ".local", "state"), "opencode");
+  const named = (folder, name) => {
+    try {
+      return readdirSync2(folder).filter((each) => name.test(each)).map((each) => join5(folder, each));
+    } catch {
+      return [];
+    }
+  };
+  const apps = process.platform === "win32" ? process.env.APPDATA || join5(home, "AppData", "Roaming") : join5(home, "Library", "Application Support");
+  return [join5(data, "auth.json"), ...named(data, /\.db(-wal|-shm|-journal)?$/), join5(state, "service.json"), ...named(state, /^service.*\.json$/), ...named(apps, /^(rune-opencode|ai\.opencode\.desktop)(\.|$)/), join5(base, "run")];
+}
+function rulesFor(directory, id, agent = { state: [], settings: [] }) {
+  const project = real(directory);
+  if (dirname3(project) === project) throw new Error("The project is a whole drive");
+  const git2 = repositoryOf(project);
+  const scratch = join5(real(tmpdir3()), `opopencode-${id.replace(/\W/g, "_")}`);
+  mkdirSync2(scratch, { recursive: true });
+  const own = join5(project, ".git");
+  const inGit = git2 !== null && folded(own) === folded(git2.repository) ? [] : [own];
+  if (git2 !== null) inGit.push(
+    ...["hooks", "config", "config.lock", "config.worktree"].map((name) => join5(git2.repository, name)),
+    ...folded(git2.gitDir) === folded(git2.repository) ? [] : pointers(git2.gitDir)
+  );
+  const made = worktreesOf(project, git2);
+  const worktrees = made.map(({ folder }) => folder);
+  inGit.push(...made.flatMap(({ folder, gitDir }) => [join5(folder, ".git"), ...pointers(gitDir)]));
+  return {
+    project,
+    worktrees,
+    scratch,
+    repository: git2?.repository ?? null,
+    gitDir: git2?.gitDir ?? null,
+    state: agent.state.map((path) => {
+      mkdirSync2(path, { recursive: true });
+      return real(path);
+    }),
+    kept: [...inGit, ...[project, ...worktrees].flatMap(configs), ...agent.settings.filter((path) => folded(real(path)) !== folded(project))],
+    secret: secrets()
+  };
+}
+function outsideRules(rules2, path, extra = []) {
+  const at = real(path);
+  if (![rules2.project, ...rules2.worktrees, rules2.repository, rules2.scratch, ...extra.map((each) => real(each))].some((root) => root !== null && within(at, root))) return `${path} is outside this project`;
+  if ([...rules2.kept, ...rules2.secret].some((kept) => within(at, real(kept)))) return `${path} could change what runs outside this project`;
+  return null;
+}
+var found = null;
+function unavailable3() {
+  return (found ??= { reason: process.platform === "win32" ? unavailable2() : process.platform === "darwin" ? unavailable() : "Not supported on Linux yet" }).reason;
+}
+var recheck = () => {
+  found = null;
+};
+function problem(directory) {
+  const reason = unavailable3();
+  if (reason !== null) return reason;
+  const project = real(directory);
+  if (dirname3(project) === project) return "The project is a whole drive";
+  return process.platform === "win32" ? unholdable(project) : null;
+}
+var useless = (directory) => problem(directory) ?? (process.platform === "win32" ? shellProblem(real(directory)) : null);
+function replace(file, body) {
+  if (existsSync3(file) && readFileSync2(file, "utf8") === body) return;
+  const next = `${file}.${process.pid}.new`;
+  writeFileSync2(next, body, { mode: 384 });
+  try {
+    renameSync(next, file);
+  } catch {
+    rmSync3(next, { force: true });
+    writeFileSync2(file, body, { mode: 384 });
+  }
+}
+function write(id, directory, agent) {
+  mkdirSync2(sessions, { recursive: true });
+  const file = join5(sessions, id.replace(/[^\w-]/g, "_"));
+  let body = "open";
+  if (directory !== null) {
+    const reason = problem(directory);
+    if (reason !== null) throw new Error(`Writes can't be kept in this project: ${reason}`);
+    const rules2 = rulesFor(directory, id, agent);
+    if (process.platform === "win32") body = spec(rules2);
+    else {
+      body = rules(rules2);
+      const scratch = rules2.scratch.replaceAll("'", "'\\''");
+      replace(`${file}.env`, `export TMPDIR='${scratch}' TMPPREFIX='${scratch}/zsh'
+`);
+    }
+  }
+  replace(file, body);
+  return file;
+}
+var launchers = /* @__PURE__ */ new Map();
+function launcher2(program) {
+  const name = basename2(program);
+  let path = launchers.get(name);
+  if (path === void 0 || !existsSync3(path)) {
+    const folder = join5(base, "bin");
+    mkdirSync2(folder, { recursive: true });
+    if (process.platform === "win32") path = launcher(folder, name);
+    else {
+      path = join5(folder, name);
+      writeFileSync2(path, LAUNCHER.replaceAll("__SESSIONS__", sessions.replaceAll("'", "'\\''")), { mode: 448 });
+      chmodSync(path, 448);
+    }
+    launchers.set(name, path);
+  }
+  return path;
+}
+function wrapShell(event) {
+  mkdirSync2(sessions, { recursive: true });
+  delete event.env.OPOPENCODE_SPEC;
+  Object.assign(event.env, { OPOPENCODE_SHELL: event.shell, OPOPENCODE_SESSIONS: sessions });
+  event.shell = launcher2(event.shell);
+}
+function wrap(spec2, program) {
+  const path = isAbsolute2(program) ? program : which(program);
+  return { program: launcher2(process.platform === "win32" && !/\.exe$/i.test(path) ? `${path}.exe` : path), env: { OPOPENCODE_SPEC: spec2, OPOPENCODE_SHELL: path } };
+}
+function which(program) {
+  for (const folder of (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":")) {
+    for (const name of process.platform === "win32" ? [`${program}.exe`] : [program]) if (folder && existsSync3(join5(folder, name))) return join5(folder, name);
+  }
+  throw new Error(`${program} was not found`);
+}
+function release2() {
+  unpin();
+  for (const name of existsSync3(sessions) ? readdirSync2(sessions) : []) {
+    if (name.endsWith(".env")) rmSync3(join5(sessions, name), { force: true });
+    else writeFileSync2(join5(sessions, name), "open", { mode: 384 });
+  }
+}
+
+// src/acp.ts
+var under = (folder, names) => names.map((name) => join6(folder, name));
+var AGY = "google-antigravity";
+var VIA = "via ACP (OPopencode)";
+var appends = (initialized) => Boolean(initialized?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append);
+var KINDS = {
+  [AGY]: {
+    id: AGY,
+    name: "Antigravity",
+    program: "agy",
+    args: ["acp"],
+    env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+    // It gives up on an MCP tool after 3 minutes, and progress notices don't extend that.
+    patience: 15e4,
+    files: () => {
+      const folder = join6(homedir7(), ".gemini");
+      return { state: [folder], settings: under(folder, ["config/config.json", "config/hooks.json", "config/mcp_config.json", "config/plugins", "config/rules", "config/skills", "antigravity-cli/settings.json", "GEMINI.md"]) };
+    },
+    // An eager server's tools are in front of the model. It has to look up and read about the others first.
+    meta: (initialized, append) => ({ antigravity: { eagerMcpServers: [SERVER], ...appends(initialized) && append ? { systemPrompt: { append } } : {} } })
+  },
+  "mistral-vibe": { id: "mistral-vibe", name: "Mistral Vibe", program: "vibe-acp", args: [], env: { VIBE_ENABLE_UPDATE_CHECKS: "false", VIBE_SESSION_LOGGING__GENERATE_TITLES: "false" }, patience: 45e3, files: () => {
+    const folder = process.env.VIBE_HOME || join6(homedir7(), ".vibe");
+    return { state: [folder], settings: under(folder, ["config.toml", "agents", "hooks.toml", "prompts", "skills", "tools"]) };
+  } }
+};
+var STARTUP = 9e4;
+var NO_USAGE = { inputTokens: { total: void 0, noCache: void 0, cacheRead: void 0, cacheWrite: void 0 }, outputTokens: { total: void 0, text: void 0, reasoning: void 0 } };
+var IDLE = 15 * 6e4;
+var QUIET = 6e3;
+var textOf = (content) => typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => part.type === "text" ? part.text : part.type === "file" ? `[attached ${part.filename ?? "file"}]` : "").filter(Boolean).join("\n") : "";
+var fingerprint = (texts) => createHash3("sha256").update(JSON.stringify(texts)).digest("hex");
+var markOf = (entry) => {
+  if (entry.part?.type !== "file") return entry.text;
+  const data = entry.part.data;
+  return `${entry.text} ${createHash3("sha256").update(data instanceof URL ? data.href : data ?? "").digest("hex")}`;
+};
+var outcomeOf = ({ output }) => {
+  const { type, value, reason } = output ?? {};
+  const text2 = type === "content" ? value.map((part) => part.type === "text" ? part.text : `[${part.mediaType ?? part.type}, not shown here]`).join("\n") : type === "execution-denied" ? reason ?? "It was not allowed" : typeof value === "string" ? value : JSON.stringify(value ?? null);
+  if (type === "text" && text2.startsWith('{"error":')) {
+    try {
+      const { error, content } = JSON.parse(text2);
+      if (typeof error?.type === "string" && typeof error.message === "string" && Array.isArray(content)) return { text: error.message, failed: true };
+    } catch {
+    }
+  }
+  return { text: text2, failed: /^(error|execution-denied)/.test(String(type)) };
+};
+var entriesOf = (prompt) => prompt.flatMap((message2) => {
+  if (message2.role === "assistant") return [{ role: "assistant", text: textOf(message2.content), part: null }];
+  if (message2.role !== "user") return [];
+  const parts = typeof message2.content === "string" ? [{ type: "text", text: message2.content }] : message2.content;
+  return parts.map((part) => ({ role: "user", text: textOf([part]), part })).filter((entry) => entry.text !== "");
+});
+var seenOf = (prompt) => {
+  const texts = entriesOf(prompt).filter((entry) => entry.role === "user").map(markOf);
+  return { count: texts.length, hash: fingerprint(texts) };
+};
+var told = (entries, whole) => {
+  const all2 = entries.join("\n\n");
+  if (whole || all2.length <= 1e5) return all2;
+  return `${entries[0].slice(0, 4e4)}
+
+[part of the conversation left out]
+
+${all2.slice(-6e4)}`;
+};
+function unseen(prompt, seen, whole = false) {
+  const entries = entriesOf(prompt);
+  const users = entries.flatMap((entry, index) => entry.role === "user" ? [{ index, text: markOf(entry) }] : []);
+  if (users.length < seen.count || fingerprint(users.slice(0, seen.count).map((user) => user.text)) !== seen.hash) return null;
+  const from = users[seen.count]?.index;
+  if (from === void 0) return { before: "", parts: [] };
+  const rest = entries.slice(seen.count === 0 ? 0 : from);
+  const answered = rest.findLastIndex((entry) => entry.role === "assistant" && entry.text !== "");
+  return {
+    before: told(rest.slice(0, answered + 1).filter((entry) => entry.text !== "").map((entry) => `${entry.role}: ${entry.text}`), whole),
+    parts: rest.slice(answered + 1).filter((entry) => entry.role === "user").map((entry) => entry.part)
+  };
+}
+var CALLS = "tool-calls";
+var Turn = class {
+  block = null;
+  tools = /* @__PURE__ */ new Map();
+  parts = 0;
+  emit;
+  constructor(emit) {
+    this.emit = emit;
+  }
+  get busy() {
+    return [...this.tools.values()].some((name) => name !== null);
+  }
+  update(update) {
+    const kind = update?.sessionUpdate;
+    if (kind === "agent_message_chunk" && update.content?.text) this.say("text", update.content.text);
+    else if (kind === "agent_thought_chunk" && update.content?.text) this.say("reasoning", update.content.text);
+    else if (kind === "tool_call" || kind === "tool_call_update") this.tool(update);
+  }
+  say(type, delta) {
+    if (this.block?.type !== type) {
+      this.endBlock();
+      this.block = { id: `p${++this.parts}`, type };
+      this.emit({ type: `${type}-start`, id: this.block.id });
+    }
+    this.emit({ type: `${type}-delta`, id: this.block.id, delta });
+  }
+  tool(update) {
+    const id = callID(update.toolCallId);
+    if (!this.tools.has(id)) {
+      const { name: name2, input } = card(update);
+      this.endBlock();
+      this.tools.set(id, name2);
+      this.emit({ type: "tool-call", toolCallId: id, toolName: name2, input: JSON.stringify(input), providerExecuted: true });
+    }
+    const name = this.tools.get(id);
+    if (name == null || update.status !== "completed" && update.status !== "failed") return;
+    this.tools.set(id, null);
+    this.emit({ type: "tool-result", toolCallId: id, toolName: name, result: resultOf(update), isError: update.status === "failed", providerExecuted: true });
+  }
+  /** Ends the card of a call that turned out to need none. */
+  close(toolCallId) {
+    if (this.tools.get(callID(toolCallId)) != null) this.tool({ toolCallId, status: "completed" });
+  }
+  /** A call OpenCode runs itself, once the step has ended with it. */
+  call(id, name, input) {
+    this.endBlock();
+    this.emit({ type: "tool-call", toolCallId: id, toolName: name, input: JSON.stringify(input) });
+  }
+  endBlock() {
+    if (this.block !== null) this.emit({ type: `${this.block.type}-end`, id: this.block.id });
+    this.block = null;
+  }
+  end(reason, usage) {
+    this.endBlock();
+    for (const [id, name] of this.tools) if (name !== null) this.emit({ type: "tool-result", toolCallId: id, toolName: name, result: "The agent didn't say how this ended.", isError: true, providerExecuted: true });
+    this.emit({ type: "finish", finishReason: { unified: reason === "max_tokens" ? "length" : reason === CALLS ? "tool-calls" : "stop", raw: reason }, usage });
+  }
+};
+var Chat = class {
+  agent = null;
+  /** The folder the running process is locked to. */
+  lock = null;
+  initialized;
+  tools = null;
+  /** Calls to the plugin's tools that the agent announced and hasn't ended, oldest first. MCP doesn't say which one it is. */
+  calls = [];
+  /** Calls of the agent's that OpenCode runs: each ends the step, and the next one brings its result. */
+  handed = /* @__PURE__ */ new Map();
+  /** Those whose result is still to come, also when the agent itself no longer waits for it. */
+  owed = /* @__PURE__ */ new Set();
+  /** Whether the running agent was given Code Mode. It asks for the tools once, when it starts. */
+  scripts = false;
+  /** The agent's calls that get no card. */
+  cardless = /* @__PURE__ */ new Set();
+  /** What the running agent was told on top of its own prompt. */
+  instructions = "";
+  /** It still has to be told them with a message. */
+  untold = false;
+  /** What the running process is held to. */
+  rules = "";
+  session = "";
+  settings = /* @__PURE__ */ new Map();
+  seen = { count: 0, hash: fingerprint([]) };
+  prompts = 0;
+  stopReason = "end_turn";
+  step = null;
+  /** Updates that came while no step was open to show them. */
+  missed = [];
+  waking = false;
+  wantsSplit = false;
+  cancelled = false;
+  /** Stops the newest step, and when it began: news of an older stop can arrive late. */
+  abort = () => {
+  };
+  began = 0;
+  /** For one request only, such as a summary: its process ends with it. */
+  single;
+  /** Messages reach the agent one at a time: starting it takes seconds, and the user may stop and send again meanwhile. */
+  gate = Promise.resolve();
+  /** The user messages the newest step was given. */
+  told = [];
+  used = 0;
+  spent = null;
+  timer;
+  quiet;
+  opencodeAgent;
+  kind;
+  sessionID;
+  host;
+  constructor(kind, sessionID, host, single = false) {
+    this.single = single;
+    this.kind = kind;
+    this.sessionID = sessionID;
+    this.host = host;
+  }
+  get key() {
+    return `acp:${this.kind.id}:${this.sessionID}`;
+  }
+  usage() {
+    if (this.used === 0) return NO_USAGE;
+    const output = this.spent?.outputTokens ?? 0;
+    return { inputTokens: { total: this.used, noCache: this.used, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: output, text: void 0, reasoning: this.spent?.thoughtTokens } };
+  }
+  follow(update) {
+    const own = ownCall(update);
+    if (own !== null && update.toolCallId !== void 0 && (own.name === "execute" && this.scripts || own.name === WAIT.name && this.handed.size > 0) && !this.cardless.has(update.toolCallId)) {
+      this.cardless.add(update.toolCallId);
+      this.step?.turn.close(update.toolCallId);
+    }
+    const hidden = update?.toolCallId !== void 0 && this.cardless.has(update.toolCallId);
+    if (own !== null) {
+      const id = callID(update.toolCallId);
+      const ended = update.status === "completed" || update.status === "failed";
+      if (ended) this.calls = this.calls.filter((call) => call.id !== id);
+      else if (update.sessionUpdate === "tool_call") this.calls.push({ id, name: own.name });
+    }
+    if (update?.sessionUpdate === "usage_update") {
+      this.used = update.used ?? this.used;
+      return;
+    }
+    const shown = ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(update?.sessionUpdate);
+    if (!shown || this.cancelled) return;
+    if (hidden) {
+      this.settle();
+      return;
+    }
+    if (this.step === null) {
+      this.missed.push(update);
+      if (this.prompts === 0 && !this.waking) {
+        this.waking = true;
+        void this.host.wake(this.sessionID, this.kind.name).catch(() => {
+          this.waking = false;
+        });
+      }
+      return;
+    }
+    this.step.turn.update(update);
+    this.settle();
+  }
+  /** Ends the step once the agent is done, or when a message the user sent meanwhile should reach it now. */
+  settle() {
+    const step = this.step;
+    if (step === null) return;
+    clearTimeout(this.quiet);
+    const calls = [...this.handed].filter(([, call]) => call.state === "ready");
+    if (calls.length > 0 && !step.turn.busy) {
+      for (const [id, call] of calls) {
+        call.state = "sent";
+        this.owed.add(id);
+        step.turn.call(id, "execute", call.input);
+      }
+      step.end(CALLS);
+      return;
+    }
+    if (this.wantsSplit && !step.turn.busy) {
+      this.wantsSplit = false;
+      step.end("steered");
+      return;
+    }
+    if (this.prompts > 0) return;
+    if (!step.listening) {
+      step.end(this.stopReason);
+      return;
+    }
+    this.quiet = setTimeout(() => {
+      if (this.step === step && !step.turn.busy) step.end("end_turn");
+    }, QUIET);
+  }
+  /** The user sent a message while the agent works. It can take it mid-turn, so the running step makes room. */
+  steer(text2) {
+    if (this.step === null || this.prompts === 0 || this.told.includes(text2)) return;
+    this.wantsSplit = true;
+    this.settle();
+  }
+  /** The lock was switched: a process under the old one ends now, and the next message resumes its session. */
+  async relock() {
+    const running2 = this.agent;
+    if (running2 === null || await this.host.locked(this.sessionID) === this.lock || this.agent !== running2) return;
+    this.abort();
+    this.stop();
+  }
+  /** Auto-approve was switched: Antigravity's own mode follows it now, not at the next message. What it would ask
+   *  still goes through OpenCode's rules in `default` mode, so a deny stays a deny either way. */
+  async remode() {
+    if (this.agent === null || this.session === "" || this.kind.id !== AGY || this.opencodeAgent === "plan") return;
+    await this.askOrNot();
+  }
+  /** Puts Antigravity in the mode the switches call for. With the project lock on it always asks OpenCode, since what
+   *  runs outside the lock is the user's to allow. An agent that won't stop approving by itself is ended. */
+  async askOrNot() {
+    const auto = await Promise.all([this.host.auto(this.sessionID), this.host.locked(this.sessionID)]).then(([on, lock5]) => on && lock5 === null, () => false);
+    try {
+      await this.set("mode", auto ? "auto" : "default");
+    } catch (error) {
+      if (this.settings.get("mode") !== "auto") return;
+      this.stop();
+      throw error;
+    }
+  }
+  /** The user pressed Stop. OpenCode only closes the step's stream, which a silent agent would never notice. */
+  interrupt(at) {
+    if (this.began <= at) {
+      this.abort();
+      this.left(at);
+    }
+  }
+  /** OpenCode stopped working on the session. What it was still to run for the agent won't come, so its turn ends too. */
+  left(at) {
+    if (this.began > at || this.step !== null || this.handed.size === 0) return;
+    if ([...this.handed.values()].some((call) => call.state === "asking")) void this.host.settle(this.sessionID).catch(() => {
+    });
+    this.tools?.cancel();
+    if (this.prompts > 0) {
+      this.cancelled = true;
+      this.agent?.notify("session/cancel", { sessionId: this.session });
+    }
+  }
+  /** The plugin's tools. Those in Code Mode are reached through it where there is one. */
+  offered() {
+    const all2 = this.host.tools();
+    if (!this.scripts) return all2;
+    const description = codes.get(this.sessionID) ?? "OpenCode's Code Mode, which is off now";
+    return [...all2.filter((tool) => tool.group === void 0), { name: "execute", description, input: object({ code: text("Plain JavaScript") }), execute: (input, call) => this.hand(input, call) }];
+  }
+  /** Has OpenCode run a script of the agent's as it would for its own: with its tools, rules, card and background jobs. */
+  async hand(input, call) {
+    const id = callID(randomUUID3());
+    const result = new Promise((resolve11, reject) => {
+      const fail = (error) => {
+        this.handed.delete(id);
+        reject(error);
+      };
+      if (call.signal.aborted) return fail(new Error("Stopped"));
+      call.signal.addEventListener("abort", () => fail(new Error("Stopped")), { once: true });
+      this.handed.set(id, { input, state: call.metadata.askFirst ? "asking" : "ready", fail, done: (content) => {
+        this.handed.delete(id);
+        resolve11({ content });
+      } });
+    });
+    const waiting2 = this.handed.get(id);
+    if (waiting2?.state === "asking") {
+      this.host.permit(this.sessionID, this.opencodeAgent, { action: "execute", resources: ["*"], metadata: { code: input.code, askFirst: true } }).then(() => {
+        waiting2.state = "ready";
+        this.settle();
+      }, (error) => waiting2.fail(new Error(error?.error?.feedback || error?.feedback || "The user did not allow this script")));
+    } else this.settle();
+    return result;
+  }
+  /** Gives the agent the results OpenCode's next step brought. `missed` are those it no longer waits for, and has to be told. */
+  take(prompt) {
+    const results = new Map(prompt.flatMap((message2) => message2.role === "tool" ? message2.content : []).filter((part) => part.type === "tool-result").map((part) => [part.toolCallId, part]));
+    const missed = [];
+    const ids = [...this.owed];
+    this.owed.clear();
+    for (const id of ids) {
+      const call = this.handed.get(id);
+      const result = results.has(id) ? outcomeOf(results.get(id)) : { text: "OpenCode didn't run it", failed: true };
+      if (results.has(id) && (call === void 0 || this.prompts === 0)) missed.push(result.text);
+      if (result.failed) call?.fail(new Error(result.text));
+      else call?.done(result.text);
+    }
+    return { any: ids.length > 0, missed };
+  }
+  /** What one of the plugin's tools runs with, or why it may not run now. */
+  async lend(tool) {
+    const at = this.calls.findIndex((call) => call.name === tool.name);
+    const id = at < 0 ? callID(randomUUID3()) : this.calls.splice(at, 1)[0].id;
+    if (this.cancelled) throw new Error("Stopped");
+    if (this.opencodeAgent === "plan" && !tool.reads) throw new Error(`${tool.name} can change things, so it is off in Plan mode.`);
+    const metadata = { opopencode: true, ...this.settings.get("mode") === "default" ? { askFirst: true } : {} };
+    return { sessionID: this.sessionID, agent: this.opencodeAgent, messageID: await this.host.messageOf(this.sessionID), id, metadata };
+  }
+  /** What the agent's session is opened with. The tools' address and secret are new with every process. */
+  get shared() {
+    return { cwd: this.host.cwd, mcpServers: this.tools === null ? [] : [this.tools.entry], _meta: this.kind.meta?.(this.initialized, this.instructions) };
+  }
+  /** What it was told or given has changed, the lock was switched, or that covers another worktree since. A running process can't be given any of it. */
+  async outdated() {
+    if (await this.host.locked(this.sessionID) !== this.lock || await this.host.instructions() !== this.instructions || codes.has(this.sessionID) !== this.scripts) return true;
+    const spec2 = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
+    return spec2 !== null && readFileSync3(spec2, "utf8") !== this.rules;
+  }
+  async start() {
+    this.tools?.close();
+    this.tools = null;
+    this.calls = [];
+    this.cardless.clear();
+    this.scripts = codes.has(this.sessionID);
+    this.instructions = await this.host.instructions();
+    this.untold = false;
+    this.lock = await this.host.locked(this.sessionID);
+    const spec2 = this.lock === null ? null : await this.host.holding(this.sessionID, this.kind.files());
+    this.rules = spec2 === null ? "" : readFileSync3(spec2, "utf8");
+    const held2 = spec2 === null ? { program: this.kind.program, env: {} } : wrap(spec2, this.kind.program);
+    const agent = new Agent(held2.program, this.kind.args, { cwd: this.host.cwd, env: { ...this.kind.env, ...held2.env, ...this.single ? {} : { OPENCODE_SESSION_ID: this.sessionID } } });
+    agent.onUpdate = (update) => {
+      if (this.agent === agent) this.follow(update);
+    };
+    agent.onRequest = (method, params) => this.answer(method, params);
+    this.agent = agent;
+    this.settings.clear();
+    try {
+      const initialized = this.initialized = await agent.request("initialize", initialize, STARTUP);
+      this.untold = this.instructions !== "" && !this.single && !appends(initialized);
+      if (!this.single && initialized?.agentCapabilities?.mcpCapabilities?.http) this.tools = await ToolServer.start({ tools: () => this.offered(), context: (tool) => this.lend(tool), agent: () => this.opencodeAgent, patience: this.kind.patience });
+      const saved = this.session === "" ? await this.host.load(this.key) : { session: this.session, seen: this.seen };
+      if (saved?.session && initialized?.agentCapabilities?.sessionCapabilities?.resume) {
+        try {
+          await agent.request("session/resume", { sessionId: saved.session, ...this.shared }, 6e4);
+          this.session = saved.session;
+          this.seen = saved.seen;
+          return;
+        } catch {
+        }
+      }
+      await this.renew();
+    } catch (error) {
+      this.stop();
+      throw error;
+    }
+  }
+  async renew() {
+    this.session = (await this.agent.request("session/new", this.shared, 6e4)).sessionId;
+    this.settings.clear();
+    this.seen = { count: 0, hash: fingerprint([]) };
+  }
+  async answer(method, params) {
+    if (method === "session/request_permission") {
+      const options = params.options ?? [];
+      const pick = (kind) => options.find((option) => option.kind === kind);
+      try {
+        const own = ownCall(params.toolCall);
+        const asks = own !== null && this.tools?.offers(own.name) ? [] : permissionsOf(params.toolCall, this.host.cwd);
+        if (this.settings.get("mode") === "default" && asks.length > 0) asks.at(-1).metadata.askFirst = true;
+        for (const ask2 of asks) await this.host.permit(this.sessionID, this.opencodeAgent, ask2);
+        if (this.cancelled) return { outcome: { outcome: "cancelled" } };
+        const allowed = pick("allow_once") ?? pick("allow_always");
+        return { outcome: allowed === void 0 ? { outcome: "cancelled" } : { outcome: "selected", optionId: allowed.optionId } };
+      } catch {
+        if (this.cancelled) return { outcome: { outcome: "cancelled" } };
+        const denied = pick("reject_once") ?? pick("reject_always");
+        return { outcome: denied === void 0 ? { outcome: "cancelled" } : { outcome: "selected", optionId: denied.optionId } };
+      }
+    }
+    if (method === "elicitation/create") {
+      const fields = formOf(params);
+      if (fields.length === 0) return { action: "decline" };
+      const answer = await this.host.ask(this.sessionID, `${this.kind.name} asks`, fields);
+      return answer === null ? { action: "cancel" } : { action: "accept", content: answerOf(params, answer) };
+    }
+    throw new Error("not supported");
+  }
+  async set(config, value) {
+    if (value === void 0 || this.agent === null || this.session === "" || this.settings.get(config) === value) return;
+    await this.agent.request("session/set_config_option", { sessionId: this.session, configId: config, value }, 2e4);
+    this.settings.set(config, value);
+  }
+  run(options, want) {
+    clearTimeout(this.timer);
+    this.began = Date.now();
+    let drop = () => {
+    };
+    return new ReadableStream({
+      cancel: () => drop(),
+      start: async (controller) => {
+        let over = false;
+        const close = () => {
+          if (over) return;
+          over = true;
+          options.abortSignal?.removeEventListener("abort", abort);
+          if (this.step === step) this.step = null;
+          clearTimeout(this.timer);
+          if (this.single) this.stop();
+          this.timer = setTimeout(() => {
+            if (this.prompts === 0 && this.step === null) this.stop();
+          }, IDLE);
+          this.timer.unref();
+          try {
+            controller.close();
+          } catch {
+          }
+        };
+        const turn = new Turn((part) => {
+          if (!over) controller.enqueue(part);
+        });
+        const step = {
+          turn,
+          listening: false,
+          end: (reason) => {
+            if (over) return;
+            turn.end(reason, this.usage());
+            close();
+          },
+          fail: (error) => {
+            if (!over) controller.enqueue({ type: "error", error });
+            close();
+          }
+        };
+        const abort = () => {
+          if (over) return;
+          this.tools?.cancel();
+          if (this.prompts > 0) {
+            this.cancelled = true;
+            this.agent?.notify("session/cancel", { sessionId: this.session });
+            void this.host.settle(this.sessionID).catch(() => {
+            });
+          }
+          close();
+        };
+        this.abort = drop = abort;
+        options.abortSignal?.addEventListener("abort", abort, { once: true });
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        const before = this.gate;
+        let pass = () => {
+        };
+        this.gate = new Promise((resolve11) => {
+          pass = resolve11;
+        });
+        await before;
+        try {
+          if (this.cancelled) await this.settled();
+          if (this.agent !== null && this.prompts === 0 && await this.outdated()) this.stop();
+          if (this.agent === null || this.agent.closed) await this.start();
+          const { any: resumed, missed } = this.take(options.prompt);
+          let news = unseen(options.prompt, this.seen, this.single);
+          const own = this.waking && news !== null && news.parts.every((part) => textOf([part]).startsWith(`[${this.kind.name} went on by itself`));
+          this.waking = false;
+          if (news?.parts.length === 0 && !own && !resumed && this.prompts === 0 && this.seen.answered) news = null;
+          if (news === null) {
+            await this.cancel();
+            if (this.agent === null) await this.start();
+            await this.renew();
+            news = unseen(options.prompt, this.seen);
+          }
+          const heard = () => this.remember({ ...seenOf(options.prompt), answered: false });
+          this.told = news.parts.map((part) => textOf([part]));
+          this.wantsSplit = false;
+          if (over) return;
+          this.step = step;
+          for (const update of this.missed.splice(0)) turn.update(update);
+          if (own || news.parts.length === 0 && missed.length === 0 && (this.prompts > 0 || resumed)) {
+            heard();
+            step.listening = own;
+            this.settle();
+            return;
+          }
+          if (this.prompts === 0) {
+            await this.set("model", want.model === "default" ? void 0 : want.model);
+            await this.set("thought_level", want.effort).catch(() => {
+            });
+            if (want.mode === "default") await this.askOrNot();
+            else await this.set("mode", want.mode).catch(() => {
+            });
+          }
+          const blocks = await blocksOf(news.parts, (path) => readFile2(path));
+          for (const text2 of await this.host.refer(news.parts.map((part) => textOf([part])).join("\n"))) blocks.push({ type: "text", text: text2 });
+          if (news.before !== "") blocks.unshift({ type: "text", text: `<conversation_so_far>
+${news.before}
+</conversation_so_far>` });
+          if (missed.length > 0) {
+            const text2 = `OpenCode ran your script while you weren't waiting for it. It is done; don't run it again. Its result:
+${missed.join("\n\n")}`;
+            if (options.prompt.at(-1)?.role === "tool") blocks.push({ type: "text", text: `${text2}
+
+Go on with what the user asked.` });
+            else blocks.unshift({ type: "text", text: text2 });
+          }
+          if (blocks.length === 0) blocks.push({ type: "text", text: "Continue." });
+          if (this.untold) blocks.unshift({ type: "text", text: `For this whole conversation: ${this.instructions}` });
+          if (over) return;
+          this.untold = false;
+          heard();
+          this.prompts++;
+          const agent = this.agent;
+          agent.request("session/prompt", { sessionId: this.session, prompt: blocks }).then((done) => {
+            if (this.agent !== agent) return;
+            this.prompts--;
+            this.stopReason = done?.stopReason ?? "end_turn";
+            this.spent = done?.usage ?? null;
+            this.remember({ ...this.seen, answered: true });
+            this.settle();
+          }, (error) => {
+            if (this.agent !== agent) return;
+            this.prompts--;
+            if (!this.cancelled) this.step?.fail(error);
+            if (agent.closed) this.stop();
+          });
+        } catch (error) {
+          step.fail(error);
+        } finally {
+          pass();
+        }
+      }
+    });
+  }
+  remember(seen) {
+    this.seen = seen;
+    void this.host.save(this.key, { session: this.session, seen }).catch(() => {
+    });
+  }
+  async cancel() {
+    this.tools?.cancel();
+    if (this.prompts > 0) this.agent?.notify("session/cancel", { sessionId: this.session });
+    await this.settled();
+  }
+  async settled() {
+    for (let waited = 0; this.prompts > 0 && waited < 5e3; waited += 50) await new Promise((resolve11) => setTimeout(resolve11, 50));
+    if (this.prompts > 0) this.stop();
+    this.cancelled = false;
+    this.missed = [];
+  }
+  stop() {
+    clearTimeout(this.timer);
+    this.agent?.stop();
+    this.agent = null;
+    this.tools?.close();
+    this.tools = null;
+    this.prompts = 0;
+    this.cancelled = false;
+  }
+};
+var chats = globalThis.__opopencode_chats6 ??= /* @__PURE__ */ new Map();
+var codes = globalThis.__opopencode_codes ??= /* @__PURE__ */ new Map();
+function offerCode(event) {
+  const tool = event.tools?.execute;
+  if (tool === void 0) {
+    codes.delete(event.sessionID);
+    return;
+  }
+  const catalog = event.system.flatMap((part) => part.metadata?.experimental?.instructions ?? []).find((each) => each.key === "core/codemode")?.text;
+  codes.set(event.sessionID, catalog ? `${tool.description}
+
+${catalog}` : tool.description);
+}
+function languageModel(kindID, model, host) {
+  const kind = KINDS[kindID];
+  const doStream = async (options) => {
+    const headers = options.headers ?? {};
+    const sessionID = headers["x-opopencode-session"] || randomUUID3();
+    const want = { model, effort: headers["x-opopencode-effort"] || void 0, mode: headers["x-opopencode-agent"] === "plan" ? "plan" : kindID !== AGY ? void 0 : "default" };
+    if (headers["x-opopencode-kind"] === "generate" && textOf(options.prompt.at(-1)?.content) === await host.keepAlive()) {
+      return { stream: new ReadableStream({ start(controller) {
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        const turn = new Turn((part) => controller.enqueue(part));
+        turn.update({ sessionUpdate: "agent_message_chunk", content: { text: "OK" } });
+        turn.end("end_turn", NO_USAGE);
+        controller.close();
+      } }) };
+    }
+    if (headers["x-opopencode-kind"] !== "primary") {
+      const quiet = kindID === AGY ? { ...kind, args: [...kind.args, "--gemini-dir", await toolless()] } : kind;
+      const once = new Chat(quiet, `once-${randomUUID3()}`, { ...host, load: async () => void 0, save: async () => {
+      }, wake: async () => {
+      }, settle: async () => {
+      }, refer: async () => [], tools: () => [], auto: async () => false, locked: async () => null, holding: async () => null, messageOf: async () => void 0, permit: async () => {
+        throw new Error("no tools");
+      }, ask: async () => null }, true);
+      return { stream: once.run(options, { ...want, mode: void 0 }) };
+    }
+    const key = `${kindID}:${sessionID}`;
+    let chat = chats.get(key);
+    if (chat === void 0) {
+      chat = new Chat(kind, sessionID, host);
+      chats.set(key, chat);
+    }
+    if (chat.host.cwd !== host.cwd) chat.stop();
+    chat.host = host;
+    chat.opencodeAgent = headers["x-opopencode-agent"] || void 0;
+    return { stream: chat.run(options, want) };
+  };
+  return {
+    specificationVersion: "v3",
+    provider: kindID,
+    modelId: model,
+    supportedUrls: {},
+    doStream,
+    async doGenerate(options) {
+      let text2 = "";
+      let end = { finishReason: { unified: "stop", raw: "stop" }, usage: NO_USAGE };
+      for await (const part of (await doStream(options)).stream) {
+        if (part.type === "text-delta") text2 += part.delta;
+        else if (part.type === "finish") end = part;
+        else if (part.type === "error") throw part.error;
+      }
+      return { content: [{ type: "text", text: text2 }], finishReason: end.finishReason, usage: end.usage, warnings: [] };
+    }
+  };
+}
+var chatsOf = (sessionID) => [...chats].filter(([key]) => key.endsWith(`:${sessionID}`));
+var steer = (sessionID, text2) => {
+  for (const [, chat] of chatsOf(sessionID)) chat.steer(text2);
+};
+var interrupt = (sessionID, at) => {
+  for (const [, chat] of chatsOf(sessionID)) chat.interrupt(at);
+};
+var left = (sessionID, at) => {
+  for (const [, chat] of chatsOf(sessionID)) chat.left(at);
+};
+var relock = () => {
+  for (const chat of chats.values()) void chat.relock().catch(() => {
+  });
+};
+var remode = () => {
+  for (const chat of chats.values()) void chat.remode().catch(() => {
+  });
+};
+var endChat = (sessionID) => {
+  codes.delete(sessionID);
+  for (const [key, chat] of chatsOf(sessionID)) {
+    chat.stop();
+    chats.delete(key);
+  }
+};
+var offers = globalThis.__opopencode_offers ??= /* @__PURE__ */ new Map();
+function offerOf(kindID, cwd, refresh = false) {
+  if (refresh) offers.delete(kindID);
+  const kind = KINDS[kindID];
+  const known = offers.get(kindID) ?? (async () => {
+    const agent = new Agent(kind.program, kind.args, { cwd, env: kind.env });
+    let commands2 = [];
+    let size = 0;
+    agent.onUpdate = (update) => {
+      if (update?.sessionUpdate === "available_commands_update") commands2 = update.availableCommands ?? [];
+      if (update?.sessionUpdate === "usage_update" && update.size > 0) size = update.size;
+    };
+    try {
+      const about = await agent.request("initialize", initialize, STARTUP);
+      const created = await agent.request("session/new", { cwd, mcpServers: [] }, 3e4);
+      const option = (options, id) => (options ?? []).find((each) => each.id === id);
+      const values = (found2) => (found2?.options ?? []).flatMap((each) => each.options ?? [each]);
+      const models = [];
+      for (const each of values(option(created.configOptions, "model"))) {
+        const chosen = await agent.request("session/set_config_option", { sessionId: created.sessionId, configId: "model", value: each.value }, 1e4).catch(() => null);
+        await new Promise((resolve11) => setTimeout(resolve11, 400));
+        models.push({ id: String(each.value), name: String(each.name), efforts: values(option(chosen?.configOptions, "thought_level")).map((level) => String(level.value)), context: size || 2e5 });
+      }
+      return { models: models.length > 0 ? models : [{ id: "default", name: `${kind.name} default`, efforts: [], context: size || 2e5 }], commands: commands2, version: about?.agentInfo?.version };
+    } catch (error) {
+      offers.delete(kindID);
+      return { models: [], commands: [], error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      agent.stop();
+    }
+  })();
+  offers.set(kindID, known);
+  return known;
+}
+
+// src/agents.ts
+var METHOD = "cli";
+var HELP = {
+  [AGY]: { url: "https://antigravity.google/docs/overview/?tab=cli", signIn: "agy" },
+  "mistral-vibe": { url: "https://docs.mistral.ai/vibe/code/cli", signIn: "vibe --setup" }
+};
+var APP_COMMANDS = ["new", "undo", "redo", "compact", "fork", "export", "cd", "open", "terminal", "mcp", "model", "fast", "speed", "connect", "reload", "agent", "btw", "side", "feedback", "rename", "share", "unshare", "github"];
+var missing = (error) => error?.includes("could not start") === true;
+function problemOf(id, offer) {
+  if (offer.models.length > 0) return void 0;
+  const { name } = KINDS[id];
+  const { url, signIn } = HELP[id];
+  const message2 = missing(offer.error) ? `${name} is not installed. Install it, then run \`${signIn}\` to sign in.` : `${name} offered no models (${offer.error ?? "no answer"}). Run \`${signIn}\` to sign in, then connect again.`;
+  return { status: "needs_auth", message: message2, url };
+}
+async function addAgents(ctx, cwd, read2 = offerOf, retryAfter = 3e4) {
+  const connected = /* @__PURE__ */ new Map();
+  const offers2 = /* @__PURE__ */ new Map();
+  let live = true;
+  await ctx.integration.transform((editor) => {
+    for (const kind of Object.values(KINDS)) {
+      editor.update(kind.id, (integration) => {
+        integration.name = `${kind.name} ${VIA}`;
+      });
+      editor.method.update({ integrationID: kind.id, method: { id: METHOD, type: "external", label: VIA } });
+    }
+  });
+  for (const kind of Object.values(KINDS)) await ctx.provider.transform((editor) => {
+    const { id, name } = kind;
+    if (!connected.has(id)) return;
+    editor.add({
+      // The message box shows this one before the model, so it is the short name. A connected row shows it too, with its account, named `VIA`, beside it.
+      info: { id, name, integrationID: id, activation: "enabled", package: `aisdk:${id}` },
+      models: (offers2.get(id)?.models ?? []).map(({ id: model, name: title, efforts, context }) => ({
+        id: model,
+        modelID: model,
+        providerID: id,
+        type: "chat",
+        family: id,
+        name: title,
+        package: `aisdk:${id}`,
+        settings: {},
+        capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
+        variants: efforts.map((effort) => ({ id: effort })),
+        time: { released: 0 },
+        cost: [],
+        status: "active",
+        enabled: true,
+        limit: { context, output: 64e3 }
+      }))
+    });
+  });
+  const reload = () => ctx.provider.reload();
+  const look2 = async (id, retries = 2) => {
+    const connection = connected.get(id);
+    const offer = await read2(id, cwd);
+    if (!live || connected.get(id) !== connection) return;
+    offers2.set(id, offer);
+    await ctx.integration.connection.status({ integrationID: id, connection, status: problemOf(id, offer) });
+    await reload();
+    if (offer.models.length === 0 && !missing(offer.error) && retries > 0) setTimeout(() => {
+      if (live && connected.get(id) === connection) void look2(id, retries - 1).catch(() => {
+      });
+    }, retryAfter).unref();
+  };
+  let last = Promise.resolve();
+  const follow = () => last = last.then(async () => {
+    for (const id of Object.keys(KINDS)) {
+      const next = await ctx.integration.connection.active(id);
+      if (next?.id === connected.get(id)?.id) continue;
+      if (next) connected.set(id, next);
+      else connected.delete(id);
+      await reload();
+      if (next) void look2(id).catch(() => {
+      });
+    }
+  }).catch((error) => console.warn("opopencode: could not follow the agents' connections", error));
+  void (async () => {
+    for await (const _ of ctx.event.subscribe({ types: ["credential.updated", "credential.switched"] })) {
+      if (!live) return;
+      void follow();
+    }
+  })().catch(() => {
+  });
+  const ready = follow();
+  const move = async () => {
+    if (await ctx.storage.get("agents.moved")) return;
+    const off = new Set(await ctx.storage.get("agents.off") ?? []);
+    const settled = async (id) => await ctx.storage.get("agents.moved") || await ctx.integration.connection.active(id);
+    for (const id of Object.keys(KINDS)) {
+      if (off.has(id) || await settled(id) || missing((await read2(id, cwd)).error)) continue;
+      if (await settled(id)) continue;
+      await ctx.integration.connect.external({ integrationID: id, methodID: METHOD });
+    }
+    await ctx.storage.set("agents.moved", true);
+  };
+  const shared4 = globalThis;
+  shared4.__opopencode_moved ??= move().catch((error) => {
+    delete shared4.__opopencode_moved;
+    console.warn("opopencode: could not connect the agents", error);
+  });
+  void shared4.__opopencode_moved.then(follow);
+  return {
+    ready,
+    on: (id) => connected.has(id),
+    /**
+     * The slash commands of each connected agent, each under its own name unless something else in the menu has it. Two
+     * agents may share a name: only the one whose model is picked shows. One that hasn't answered yet is `pending`, so
+     * that a slow one doesn't hold back the others.
+     */
+    async commands() {
+      await ready;
+      const found2 = await ctx.command.list();
+      const taken = /* @__PURE__ */ new Set([...APP_COMMANDS, ...(found2?.data ?? found2).map((command) => command.name)]);
+      const kinds = Object.values(KINDS).filter((kind) => connected.has(kind.id));
+      return {
+        pending: kinds.some((kind) => !offers2.has(kind.id)),
+        commands: kinds.flatMap((kind) => (offers2.get(kind.id)?.commands ?? []).map(({ name, description }) => ({
+          provider: kind.id,
+          command: name,
+          name: taken.has(name) ? `${kind.program.replace(/-acp$/, "")}-${name}` : name,
+          description: `${kind.name}: ${description}`
+        })))
+      };
+    },
+    stop() {
+      live = false;
+    }
+  };
+}
+
 // src/commands.ts
 var said2 = (error) => error instanceof Error ? error.message : String(error);
 var choice = (key, title, description, options) => ({ key, type: "string", title, description, required: true, custom: false, options: options.map((value) => ({ value, label: value })) });
-var limitLines = (plans, now = Date.now()) => plans.map(({ name, windows: windows2, error }) => [
-  name,
-  ...windows2.length > 0 ? windows2.map((each) => `  ${each.label}: ${Math.round(each.used)}% used${each.resetsAt === null ? "" : `, resets ${clock(each.resetsAt, now)}`}`) : [`  ${error ?? "Nothing known yet"}`]
-].join("\n")).join("\n\n") || "No connected plan tells its limits.";
-function commands({ ask: ask2, limits: limits2, switches, computers, moves }) {
+var BAR = 10;
+function drawn(name, { used, resetsAt }, left2, now) {
+  const share2 = Math.round(Math.min(Math.max(left2 ? 100 - used : used, 0), 100));
+  const filled = share2 === 0 ? 0 : share2 === 100 ? BAR : Math.min(Math.max(Math.round(share2 / 100 * BAR), 1), BAR - 1);
+  return `${name}: ${share2}% ${left2 ? "left" : "used"}
+${"\u25B0".repeat(filled)}${"\u25B1".repeat(BAR - filled)}${resetsAt === null ? "" : ` resets in ${duration(resetsAt - now)}`}`;
+}
+var short = (label2) => label2.replace(/ models, /i, ", ");
+var limitLines = (plans, { left: left2 = false, every = false, now = Date.now() } = {}) => [
+  ...plans.filter((plan) => plan.windows.length > 0).map(({ name, windows: windows2 }) => {
+    if (every) return [name.toUpperCase(), ...windows2.map((each) => drawn(short(each.label), each, left2, now))].join("\n");
+    const worst = windows2.reduce((one, other) => other.used > one.used ? other : one);
+    return drawn(`${name}, ${short(worst.label)}`, worst, left2, now);
+  }),
+  ...plans.filter((plan) => plan.windows.length === 0).map(({ name, error }) => `${name}: ${error ?? "Nothing known yet"}`)
+].join("\n\n") || "No connected plan tells its limits.";
+function commands({ ask: ask2, limits: limits2, showLeft, switches, computers, moves }) {
   const tell = (sessionID, title, text2) => ask2(sessionID, title, [choice("answer", title, text2, ["OK"])]);
   async function showLimits(sessionID) {
-    for (let refresh = false; ; refresh = true) {
-      const answer = await ask2(sessionID, "Plan limits", [choice("answer", "Plan limits", limitLines(await limits2(refresh)), ["Close", "Refresh"])]);
-      if (answer?.answer !== "Refresh") return;
+    let plans = await limits2();
+    for (let every = false; ; ) {
+      const more = plans.some((plan) => plan.windows.length > 1) ? [every ? "Overview" : "Every limit"] : [];
+      const answer = (await ask2(sessionID, "Plan limits", [choice("answer", "Plan limits", limitLines(plans, { left: await showLeft(), every }), [...more, "Refresh", "Close"])]))?.answer;
+      if (answer === "Refresh") plans = await limits2(true);
+      else if (answer !== void 0 && more.includes(answer)) every = !every;
+      else return;
     }
   }
   async function changePermissions(sessionID) {
@@ -2192,8 +2638,8 @@ function commands({ ask: ask2, limits: limits2, switches, computers, moves }) {
     ]);
     if (answer === null) return;
     const auto = typeof answer.auto === "boolean" && answer.auto !== (now.auto === true) ? { auto: answer.auto } : {};
-    const lock3 = typeof answer.lock === "boolean" && answer.lock !== now.lock ? { lock: answer.lock } : {};
-    if ("auto" in auto || "lock" in lock3) await switches.set({ sessionID, ...auto, ...lock3 });
+    const lock5 = typeof answer.lock === "boolean" && answer.lock !== now.lock ? { lock: answer.lock } : {};
+    if ("auto" in auto || "lock" in lock5) await switches.set({ sessionID, ...auto, ...lock5 });
   }
   async function move(sessionID, text2) {
     const names = (await computers.list()).map((each) => each.name);
@@ -2202,20 +2648,157 @@ function commands({ ask: ask2, limits: limits2, switches, computers, moves }) {
     const answer = named ?? (await ask2(sessionID, "Move this session", [choice("answer", "Move this session to", "Its conversation and uncommitted changes go along. Once it has arrived, the session is deleted here. The files stay.", [...names, "Cancel"])]))?.answer;
     if (names.includes(answer)) await moves.send(sessionID, answer);
   }
-  const all = [
-    ["limits", "Show how much of your plans is used", "Plan limits", showLimits],
+  const all2 = [
+    ["limits", "Show how much of your plans is used or left", "Plan limits", showLimits],
     ["permissions", "Auto-accept, or only write in this project", "Permissions of this session", changePermissions],
     ["move", "Move this session to a linked computer", "Move this session", move]
   ];
-  return all.map(([name, description, title, run2]) => ({
+  return all2.map(([name, description, title, run3]) => ({
     name,
     description,
     // Not waited for: the app's request would stay open until the form is answered.
     async execute({ sessionID, prompt }) {
-      void run2(sessionID, prompt?.text ?? "").catch((error) => tell(sessionID, title, `That didn't work: ${said2(error)}`)).catch(() => {
+      void run3(sessionID, prompt?.text ?? "").catch((error) => tell(sessionID, title, `That didn't work: ${said2(error)}`)).catch(() => {
       });
     }
   }));
+}
+
+// src/backup.ts
+function backupFor(wanted2, failed, models, limitsOf2) {
+  if (wanted2 === null) return null;
+  const at = models.find((model) => `${model.providerID}/${model.id}` === wanted2);
+  if (at === void 0 || failed.some((each) => each?.providerID === at.providerID && each.id === at.id)) return null;
+  if (windowsOf(limitsOf2(at.providerID), at.id).some((window2) => window2.used >= 100)) return null;
+  return { providerID: at.providerID, id: at.id };
+}
+
+// src/check.ts
+var EDITS = /* @__PURE__ */ new Set(["edit", "write", "patch"]);
+var THEIRS = /^agent_(?!mcp_).*(edit|write|replace|create|delete|move)/i;
+var PROSE = /\.(md|rst|adoc)$/i;
+var BEFORE = /^(?:["'(]|\w+=\S*\s|(?:npx|bunx|uvx|env|time|sudo|(?:npm|pnpm|yarn|bun) (?:exec|dlx|x)|(?:uv|poetry|pdm|hatch) run|bundle exec|python[\d.]* -m|(?:ba|z)?sh)\s+(?:-\S+\s+)*)\s*/;
+var CHECKER = /^(?:tsc|vue-tsc|vitest|jest|mocha|ava|playwright|pytest|unittest|mypy|pyright|ruff|flake8|pylint|tox|nox|eslint|oxlint|biome|rspec|rubocop|phpunit|phpstan|ctest|shellcheck|golangci-lint|swiftlint)(?:\s|$)/;
+var RUNNER = /^(?:npm|pnpm|yarn|bun|node|deno|cargo|go|make|just|task|turbo|nx|rake|rails|mix|swift|zig|dotnet|composer|bazel|xcodebuild|(?:\S*\/)?(?:gradlew?|mvnw?))\s(?:.*[\s:-])?(?:tests?|check|checks|lint|type-?check|types|tsc|build|vet|clippy|verify)(?=[\s:'")-]|$)/;
+var SCRIPT = /^\S*\/(?:[\w.-]*[_.-])?(?:tests?|check|lint|verify)(?:\.\w+)?(?:\s|$)/;
+var MARK = "opopencode_check";
+var ASK = `You changed code and ran no check since. Before you finish, run the checks this project has for what you changed (its tests, types or lint), as few as cover it, and fix what your change broke. If it has none, read your diff once instead. Then give the user your whole answer again, with what you checked: they see this as one turn, and this note isn't from them.`;
+var checks = (command) => command.split(/&&|\|\|?|[;\n]/).some((part) => {
+  let rest = part.trim();
+  for (let before = ""; before !== rest; ) {
+    before = rest;
+    rest = rest.replace(BEFORE, "");
+  }
+  return CHECKER.test(rest) || RUNNER.test(rest) || SCRIPT.test(rest);
+});
+var isStart = (message2) => message2.type === "user" || message2.type === "idle" && message2.outcome !== void 0 && message2.outcome !== "succeeded";
+function unchecked(messages) {
+  const start3 = messages.findLastIndex(isStart);
+  if (start3 === -1) return false;
+  const turn = messages.slice(start3 + 1);
+  if (turn.some((message2) => message2.metadata?.[MARK])) return false;
+  let changed = false;
+  for (const message2 of turn) {
+    if (message2.type !== "assistant") continue;
+    let checked2 = false;
+    for (const part of message2.content ?? []) {
+      if (part.type !== "tool" || part.state?.status !== "completed") continue;
+      const input = part.state.input ?? {};
+      if (THEIRS.test(part.name)) changed = true;
+      else if (EDITS.has(part.name)) {
+        const files = part.name === "patch" ? [...String(input.patchText ?? "").matchAll(/^\*\*\* (?:\w+ File|Move to): (.+)$/gm)].map((match) => match[1].trim()) : [String(input.path ?? "")];
+        changed ||= files.some((file) => !PROSE.test(file));
+      } else if (/(^|_)run_check$/.test(part.name) || part.name === "shell" && checks(String(input.command ?? ""))) {
+        changed = false;
+        checked2 = true;
+      }
+    }
+    if (!checked2 && message2.snapshot?.files?.some((file) => !PROSE.test(file))) changed = true;
+  }
+  return changed;
+}
+async function sincePrompt(own, sessionID) {
+  const newest = [];
+  let query2 = "order=desc";
+  for (let page = 0; page < 20; page++) {
+    const { data, cursor } = await own("GET", `/api/session/${encodeURIComponent(sessionID)}/message?limit=100&${query2}`);
+    newest.push(...data);
+    if (data.some(isStart) || !cursor?.next) break;
+    query2 = `cursor=${encodeURIComponent(cursor.next)}`;
+  }
+  return newest.reverse();
+}
+var checkBeforeDone = (ctx, own, on) => async ({ sessionID, background }) => {
+  if (!await on() || background.some((job) => job.sessionID === sessionID)) return;
+  const found2 = await ctx.session.get({ sessionID });
+  const session = found2?.data ?? found2;
+  if (session.parentID || session.agent === "plan") return;
+  if (unchecked(await sincePrompt(own, sessionID))) await ctx.session.synthetic({ sessionID, text: ASK, description: "Asked the agent to check its work", metadata: { [MARK]: true } });
+};
+
+// src/compact.ts
+var COMPACT_K = { least: 20, most: 1e4, usual: 400 };
+var ROOM = 16e3;
+function startOf(window2, buffer) {
+  const share2 = typeof buffer === "string" ? Number.parseFloat(buffer) : NaN;
+  if (share2 >= 0 && share2 < 100) return window2 - Math.round(window2 * share2 / 100);
+  if (typeof buffer === "number" && buffer >= 0 && buffer < window2) return window2 - buffer;
+  return window2 - Math.max(Math.floor(window2 * 0.15), window2 >= 2 * ROOM ? ROOM : 0);
+}
+function inputFor(tokens, limit, buffer) {
+  const { context, input } = limit;
+  const window2 = context && input ? Math.min(context, input) : input || context || Infinity;
+  if (window2 !== Infinity && startOf(window2, buffer) <= tokens) return void 0;
+  let [low, high] = [tokens, Math.min(window2, tokens * 100)];
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (startOf(middle, buffer) < tokens) low = middle;
+    else high = middle;
+  }
+  return high;
+}
+var lastOf = (config, pick) => (Array.isArray(config) ? config : []).map((each) => pick(each?.info ?? {})).findLast((each) => each !== void 0);
+var bufferIn = (config) => lastOf(config, (info) => info.compaction?.buffer);
+var listeners = globalThis.__opopencode_compact ??= /* @__PURE__ */ new Set();
+var relimit = async () => {
+  await Promise.allSettled([...listeners].map((each) => each()));
+};
+async function limitModels(ctx, compactAt, config) {
+  let [limit, room] = [await compactAt(), void 0];
+  await ctx.model.transform((editor) => {
+    if (limit === null) return;
+    for (const model of editor.list()) {
+      const input = inputFor(limit * 1e3, model.limit ?? {}, room);
+      if (input !== void 0) editor.update(model.providerID, model.id, (each) => {
+        each.limit = { ...each.limit, input };
+      });
+    }
+  });
+  let turn = 0;
+  let live = true;
+  const follow = async () => {
+    const mine = ++turn;
+    const [at, found2] = [await compactAt(), await config().catch(() => null)];
+    if (mine !== turn || !live) return;
+    limit = at;
+    if (found2 !== null) room = bufferIn(found2);
+    await ctx.model.reload();
+  };
+  listeners.add(follow);
+  void follow().catch(() => {
+  });
+  void (async () => {
+    for await (const _ of ctx.event.subscribe({ types: ["config.updated"] })) {
+      if (!live) return;
+      void follow().catch(() => {
+      });
+    }
+  })().catch(() => {
+  });
+  return () => {
+    live = false;
+    listeners.delete(follow);
+  };
 }
 
 // src/github.ts
@@ -2349,7 +2932,7 @@ function github(cwd, runner = (args, options) => run("gh", args, options)) {
           viewerPermission: repo.viewerPermission ?? "",
           defaultBranch: repo.defaultBranchRef?.name ?? ""
         },
-        labels: (repo.labels?.nodes ?? []).map((label) => ({ name: label.name, color: label.color })),
+        labels: (repo.labels?.nodes ?? []).map((label2) => ({ name: label2.name, color: label2.color })),
         people: (repo.assignableUsers?.nodes ?? []).map((user) => ({ login: user.login })),
         branches: (repo.refs?.nodes ?? []).map((ref) => ref.name)
       };
@@ -2561,16 +3144,16 @@ var comment = (cwd, kind, number, body) => github(cwd).comment(kind, number, bod
 var act = (cwd, kind, number, what) => github(cwd).act(kind, number, what);
 
 // src/lsp-tools.ts
-import { readFileSync as readFileSync5, realpathSync as realpathSync4, statSync as statSync2 } from "node:fs";
+import { readFileSync as readFileSync6, realpathSync as realpathSync4, statSync as statSync2 } from "node:fs";
 import { dirname as dirname5, relative as relative5, resolve as resolve6 } from "node:path";
 
 // src/lsp/format.ts
-import { readFileSync as readFileSync4, realpathSync as realpathSync3 } from "node:fs";
+import { readFileSync as readFileSync5, realpathSync as realpathSync3 } from "node:fs";
 import { relative as relative4 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/lsp/servers.ts
-import { accessSync, constants as constants2, existsSync as existsSync4, readdirSync as readdirSync3, readFileSync as readFileSync3, realpathSync as realpathSync2, statSync } from "node:fs";
+import { accessSync, constants as constants2, existsSync as existsSync4, readdirSync as readdirSync3, readFileSync as readFileSync4, realpathSync as realpathSync2, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir as homedir8 } from "node:os";
 import { basename as basename3, delimiter, dirname as dirname4, extname, join as join7, parse, relative as relative3, sep as sep2 } from "node:path";
@@ -2627,7 +3210,7 @@ function runnable(path) {
     }
   }
   if (!path.toLowerCase().endsWith(".cmd")) return [path];
-  const script = /"%(?:~dp0|dp0%)\\?([^"%]+\.[cm]?js)"/i.exec(readFileSync3(path, "utf8"))?.[1];
+  const script = /"%(?:~dp0|dp0%)\\?([^"%]+\.[cm]?js)"/i.exec(readFileSync4(path, "utf8"))?.[1];
   const node = script === void 0 ? null : onPath("node");
   return node === null ? null : [...node, join7(dirname4(path), script)];
 }
@@ -2715,9 +3298,9 @@ function someFile(language, root) {
 }
 
 // src/lsp/format.ts
-var MAX = 12e3;
-var shorten = (text2) => text2.length <= MAX ? text2 : `${text2.slice(0, MAX)}
-\u2026 [cut at ${MAX} characters]`;
+var MAX2 = 12e3;
+var shorten = (text2) => text2.length <= MAX2 ? text2 : `${text2.slice(0, MAX2)}
+\u2026 [cut at ${MAX2} characters]`;
 function placeOf(project, uri, range) {
   const line = range?.start?.line ?? 0;
   const end = range?.end?.line ?? line;
@@ -2735,8 +3318,8 @@ function placeOf(project, uri, range) {
   return { path: (inside ? relative4(project, file) : file).replaceAll("\\", "/"), file: inside ? file : null, line, end };
 }
 function places(project, answer) {
-  const all = (Array.isArray(answer) ? answer : answer ? [answer] : []).map((each) => placeOf(project, each.targetUri ?? each.uri, each.targetSelectionRange ?? each.range));
-  return [...new Map(all.map((each) => [`${each.path}:${each.line}`, each])).values()];
+  const all2 = (Array.isArray(answer) ? answer : answer ? [answer] : []).map((each) => placeOf(project, each.targetUri ?? each.uri, each.targetSelectionRange ?? each.range));
+  return [...new Map(all2.map((each) => [`${each.path}:${each.line}`, each])).values()];
 }
 function linesOf() {
   const read2 = /* @__PURE__ */ new Map();
@@ -2745,7 +3328,7 @@ function linesOf() {
     if (!read2.has(file)) {
       let text2 = "";
       try {
-        text2 = readFileSync4(file, "utf8");
+        text2 = readFileSync5(file, "utf8");
       } catch {
       }
       read2.set(file, text2.split(/\r?\n/));
@@ -2762,30 +3345,23 @@ function references(found2, total) {
   if (total === 0) return "No references found.";
   return [`${total} references${total > found2.length ? `, the first ${found2.length}` : ""}:`, ...found2.map((place) => `- ${place.path}:${place.line + 1}  ${lines(place)[place.line]?.trim() ?? ""}`.trimEnd())].join("\n");
 }
-var SEVERITY = ["", "error", "warning", "info"];
-function diagnostics(path, all) {
-  const found2 = all.filter((each) => each.severity !== 4).sort((a, b) => (a.severity ?? 1) - (b.severity ?? 1));
-  if (found2.length === 0) return `${path}: no problems.`;
-  const lines = found2.slice(0, 60).map((each) => `- ${path}:${each.range.start.line + 1}:${each.range.start.character + 1} [${SEVERITY[each.severity ?? 1]}] ${String(each.message?.value ?? each.message).replace(/\s*\n\s*/g, " ")}`);
-  return [`${path}: ${found2.length} problem${found2.length === 1 ? "" : "s"}`, ...lines, ...found2.length > 60 ? [`\u2026 and ${found2.length - 60} more`] : []].join("\n");
-}
 var KIND = ["symbol", "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface", "fn", "var", "const", "string", "number", "boolean", "array", "object", "key", "null", "enum_member", "struct", "event", "operator", "type"];
 var kindOf2 = (each) => KIND[each.kind] ?? "symbol";
 var lineOf2 = (each) => (each.selectionRange ?? each.range ?? each.location?.range)?.start.line ?? 0;
-var inOrder = (all) => [...all ?? []].sort((a, b) => lineOf2(a) - lineOf2(b));
-function outline(path, all) {
+var inOrder = (all2) => [...all2 ?? []].sort((a, b) => lineOf2(a) - lineOf2(b));
+function outline(path, all2) {
   const lines = [];
-  let left = 0;
+  let left2 = 0;
   const add = (each, depth) => {
     if (lines.length < 120) lines.push(`${"  ".repeat(depth)}- ${kindOf2(each)} ${each.name} (L${lineOf2(each) + 1})`);
-    else left++;
+    else left2++;
     if (!["fn", "method", "constructor"].includes(kindOf2(each))) for (const child2 of inOrder(each.children)) add(child2, depth + 1);
   };
-  for (const each of inOrder(all)) add(each, 0);
-  return lines.length === 0 ? `${path}: no symbols.` : [`${path}:`, ...lines, ...left > 0 ? [`\u2026 and ${left} more`] : []].join("\n");
+  for (const each of inOrder(all2)) add(each, 0);
+  return lines.length === 0 ? `${path}: no symbols.` : [`${path}:`, ...lines, ...left2 > 0 ? [`\u2026 and ${left2} more`] : []].join("\n");
 }
-function symbols(project, all) {
-  const found2 = all ?? [];
+function symbols(project, all2) {
+  const found2 = all2 ?? [];
   const lines = found2.slice(0, 40).map((each) => {
     const place = placeOf(project, each.location.uri, each.location.range);
     return `- ${kindOf2(each)} ${each.name}  ${place.path}:${place.line + 1}`;
@@ -2822,19 +3398,19 @@ function reader(onMessage) {
     chunks.push(chunk);
     size += chunk.length;
     while (size > 0 && (need === null || size >= need)) {
-      const all = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+      const all2 = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
       let rest;
       if (need === null) {
-        const end = all.indexOf("\r\n\r\n");
-        chunks = [all];
+        const end = all2.indexOf("\r\n\r\n");
+        chunks = [all2];
         if (end < 0 && size <= MAX_HEADER) return;
-        const length = end < 0 ? void 0 : /^content-length: *(\d+) *$/im.exec(all.toString("latin1", 0, end))?.[1];
+        const length = end < 0 ? void 0 : /^content-length: *(\d+) *$/im.exec(all2.toString("latin1", 0, end))?.[1];
         if (length === void 0 || Number(length) > MAX_MESSAGE) throw new Error("not a language server message");
         need = Number(length);
-        rest = all.subarray(end + 4);
+        rest = all2.subarray(end + 4);
       } else {
-        const body = all.toString("utf8", 0, need);
-        rest = all.subarray(need);
+        const body = all2.toString("utf8", 0, need);
+        rest = all2.subarray(need);
         need = null;
         onMessage(JSON.parse(body));
       }
@@ -2973,7 +3549,7 @@ var Server = class {
     this.idle = setTimeout(() => void this.stop(), TIMES.idle + allowed);
     this.idle.unref();
     const id = ++this.ids;
-    return new Promise((resolve10, reject) => {
+    return new Promise((resolve11, reject) => {
       const giveUp = (why) => {
         this.notify("$/cancelRequest", { id });
         done();
@@ -2989,7 +3565,7 @@ var Server = class {
       signal?.addEventListener("abort", abort, { once: true });
       this.waiting.set(id, { resolve: (value) => {
         done();
-        resolve10(value);
+        resolve11(value);
       }, reject: (error) => {
         done();
         reject(error);
@@ -3005,8 +3581,10 @@ var Server = class {
       else waiter?.resolve(message2?.result ?? null);
     } else if (id !== void 0) {
       this.send({ id, result: method === "workspace/configuration" ? (params?.items ?? []).map(() => null) : method === "workspace/workspaceFolders" ? [{ uri: pathToFileURL(this.start.root).href, name: basename4(this.start.root) }] : null });
-    } else if (method === "textDocument/publishDiagnostics") this.found.set(keyOf(params.uri), { at: ++this.published, items: params.diagnostics ?? [] });
-    else if (method === "experimental/serverStatus") this.quiet = params.quiescent === true;
+    } else if (method === "textDocument/publishDiagnostics") {
+      if (params.version < (this.docs.get(keyOf(params.uri))?.version ?? 0)) return;
+      this.found.set(keyOf(params.uri), { at: ++this.published, items: params.diagnostics ?? [] });
+    } else if (method === "experimental/serverStatus") this.quiet = params.quiescent === true;
     else if (method === "$/progress") {
       if (params.value?.kind === "begin") this.loading.add(String(params.token));
       if (params.value?.kind === "end") this.loading.delete(String(params.token));
@@ -3016,16 +3594,16 @@ var Server = class {
     while (!done()) {
       signal?.throwIfAborted();
       if (this.dead || Date.now() >= deadline) return false;
-      await new Promise((resolve10) => setTimeout(resolve10, 25));
+      await new Promise((resolve11) => setTimeout(resolve11, 25));
     }
     return true;
   }
   /** Tells the server what `file`, and every file it was told of before, holds on disk now, then gives it time to load the project. */
   async open(file, signal) {
     const turn = this.syncing.then(async () => {
-      for (const doc2 of this.docs.values()) await this.update(doc2);
       const key = keyOf(pathToFileURL(file).href);
-      if (!this.docs.has(key)) await this.update({ file, uri: pathToFileURL(file).href, languageId: languageID(this.language, file), version: 0, stamp: "", published: 0, edits: 0 });
+      for (const [at, doc2] of this.docs) await this.update(doc2, at === key);
+      if (!this.docs.has(key)) await this.update({ file, uri: pathToFileURL(file).href, languageId: languageID(this.language, file), version: 0, stamp: "", text: "", published: 0, edits: 0 });
       const doc = this.docs.get(key);
       if (doc === void 0) throw new Error(`${file} can't be read, or is over 5 MB`);
       return doc.uri;
@@ -3043,12 +3621,16 @@ var Server = class {
   get hasOpen() {
     return this.docs.size > 0;
   }
-  async update(doc) {
+  async update(doc, sure = false) {
     const key = keyOf(doc.uri);
     const info = await stat(doc.file).catch(() => null);
     const stamp = info === null ? "" : `${info.mtimeMs} ${info.size}`;
-    if (stamp !== "" && stamp === doc.stamp) return;
+    if (!sure && stamp !== "" && stamp === doc.stamp) return;
     const text2 = info === null || info.size > MAX_FILE ? null : await readFile3(doc.file, "utf8").catch(() => null);
+    if (text2 === doc.text && doc.version > 0) {
+      doc.stamp = stamp;
+      return;
+    }
     this.edits++;
     if (text2 === null) {
       if (this.docs.delete(key)) this.notify("textDocument/didClose", { textDocument: { uri: doc.uri } });
@@ -3060,6 +3642,7 @@ var Server = class {
   }
   tell(doc, text2) {
     doc.version++;
+    doc.text = text2;
     doc.published = this.published;
     doc.edits = this.edits;
     if (doc.version === 1) this.notify("textDocument/didOpen", { textDocument: { uri: doc.uri, languageId: doc.languageId, version: 1, text: text2 } });
@@ -3106,145 +3689,6 @@ async function stopLsp(directory) {
   }));
 }
 
-// src/distill.ts
-var ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
-var BAD = /\b(error|fail(ed|ure)?|fatal|panic|exception|assert\w*|expected|received|cannot|undefined reference)\b|✗|✘|×|❯|^\s*at .+:\d+|:\d+:\d+/i;
-var MAX2 = 12e3;
-function distill(raw) {
-  const lines = raw.replace(ANSI, "").replaceAll("\r\n", "\n").split("\n");
-  if (lines.length <= 60) return lines.join("\n").trim().slice(-MAX2);
-  const keep = /* @__PURE__ */ new Set();
-  lines.forEach((line, index) => {
-    if (BAD.test(line)) for (let near = index - 2; near <= index + 3; near++) keep.add(near);
-  });
-  for (let index = lines.length - 15; index < lines.length; index++) keep.add(index);
-  const shown = [];
-  let skipped = 0;
-  lines.forEach((line, index) => {
-    if (!keep.has(index)) {
-      skipped++;
-      return;
-    }
-    if (skipped > 0) shown.push(`\u2026 ${skipped} lines left out \u2026`);
-    skipped = 0;
-    shown.push(line);
-  });
-  const text2 = shown.join("\n").trim();
-  return text2.length <= MAX2 ? text2 : `${text2.slice(0, MAX2 / 2)}
-\u2026 cut \u2026
-${text2.slice(-MAX2 / 2)}`;
-}
-
-// src/tools.ts
-var object = (properties, required = Object.keys(properties)) => ({ type: "object", properties, required, additionalProperties: false });
-var text = (description) => ({ type: "string", description });
-var waiting = globalThis.__opopencode_secrets ??= /* @__PURE__ */ new Map();
-var assert = (ctx, call, action, resources, metadata = {}) => ctx.permission.assert({ sessionID: call.sessionID, agent: call.agent, action, resources, metadata: { opopencode: true, ...metadata, ...call.metadata }, source: { type: "tool", messageID: call.messageID, id: call.id } });
-function baseTools(ctx, computers, limits2, held2 = async () => null) {
-  const cwd = ctx.location.directory;
-  const shell = async (command, sessionID, options = {}) => {
-    const lock3 = await held2(sessionID);
-    return runShell(command, { ...options, cwd, ...lock3 ? { shell: lock3.shell, env: { ...options.env ?? process.env, ...lock3.env } } : {} });
-  };
-  return [
-    {
-      name: "run_check",
-      description: "Run a test, lint or build command. Passing checks return one line; failing ones return only the lines about what failed. Prefer it over the shell tool for checks.",
-      input: object({ command: text("The shell command to run in the project folder"), timeout_seconds: { type: "number", description: "Default 300" } }, ["command"]),
-      async execute(input, call) {
-        await assert(ctx, call, "shell", [input.command], { command: input.command });
-        const ran = await shell(input.command, call.sessionID, { timeout: Math.min(input.timeout_seconds ?? 300, 1800) * 1e3, signal: call.signal });
-        const output = [ran.stdout, ran.stderr].filter(Boolean).join("\n");
-        if (ran.timedOut) return { content: `Timed out.
-${distill(output)}` };
-        return { content: ran.code === 0 ? `Passed (${output.split("\n").length} lines of output left out)` : `Failed with exit code ${ran.code}
-
-${distill(output)}` };
-      }
-    },
-    {
-      name: "run_with_secret",
-      description: "Run a command that needs a password or key. The user types it in a private box and you never see it. Refer to it in the command as the environment variable SECRET_INPUT ($SECRET_INPUT in bash, %SECRET_INPUT% in cmd).",
-      input: object({ command: text("The command, using SECRET_INPUT"), reason: text("What the secret is and why it is needed, in one short line") }),
-      async execute(input, call) {
-        await assert(ctx, call, "shell", [input.command], { command: input.command });
-        const secret = await new Promise((resolve10) => {
-          const done = (value) => {
-            clearTimeout(timer);
-            waiting.delete(call.id);
-            resolve10(value);
-          };
-          const timer = setTimeout(() => done(null), 5 * 6e4);
-          call.signal?.addEventListener("abort", () => done(null), { once: true });
-          waiting.set(call.id, { id: call.id, sessionID: call.sessionID, title: input.reason, command: input.command, answer: done });
-          for (const announce of announcers) announce({ id: call.id, sessionID: call.sessionID, title: input.reason, command: input.command });
-        });
-        if (!secret) return { content: "The user didn't enter it. The command did not run." };
-        const ran = await shell(input.command, call.sessionID, { env: { ...process.env, SECRET_INPUT: secret }, timeout: 3e5, signal: call.signal });
-        return { content: `Exit code ${ran.code}
-${distill([ran.stdout, ran.stderr].join("\n").replaceAll(secret, "[hidden]"))}` };
-      }
-    },
-    {
-      name: "ask_user_async",
-      description: "Ask the user a question and keep working. Their answer arrives later as a message. Use the question tool instead when you can't go on without the answer.",
-      input: object({ question: text("The question"), options: { type: "array", items: object({ label: text("Short choice"), description: text("What it means") }, ["label"]) } }),
-      async execute(input, call) {
-        const form = await ctx.session.form.create({
-          sessionID: call.sessionID,
-          title: "Question",
-          metadata: { opopencodeAsync: true, question: input.question },
-          fields: [{ key: "answer", type: "string", title: "Question", description: input.question, options: input.options.map((each) => ({ value: each.label, label: each.label, ...each.description ? { description: each.description } : {} })), custom: true }]
-        });
-        asked.set(form.id ?? form.data?.id, { question: input.question, ctx });
-        return { content: "Asked. Go on with other work; the answer will arrive as a message." };
-      }
-    },
-    {
-      name: "usage_limits",
-      description: "How much of the user's OpenAI, Antigravity and Vibe plans is used, whether spending is ahead of pace, and when each limit resets.",
-      input: object({}),
-      async execute() {
-        return { content: (await limits2()).map((each) => `${each.name}: ${each.error ?? each.windows.map((window2) => inWords(window2)).join("; ")}`).join("\n") };
-      }
-    },
-    {
-      name: "computers",
-      description: "The user's other linked computers, and their recent sessions. Without `computer`, lists the computers.",
-      input: object({ computer: text("A linked computer's name") }, []),
-      async execute(input) {
-        if (!input.computer) return { content: (await computers.list()).map((each) => each.name).join("\n") || "No computer is linked. The user can link one in Settings, Servers." };
-        return { content: (await sessionsOn(await computers.named(input.computer))).map((each) => `${each.id}  ${each.title}  (${each.directory})`).join("\n") || "No sessions there." };
-      }
-    },
-    {
-      name: "computer_session_read",
-      description: "Read a session on another linked computer.",
-      input: object({ computer: text("The computer's name"), session: text("The session id, from `computers`") }),
-      async execute(input) {
-        return { content: await read(await computers.named(input.computer), input.session) };
-      }
-    },
-    {
-      name: "computer_session_send",
-      description: "Send a message to a session on another linked computer, or start one there. Only when the user asked for it.",
-      input: object({ computer: text("The computer's name"), message: text("What to tell the agent there"), session: text("An existing session's id"), directory: text("For a new session: the folder on that computer"), wait: { type: "boolean", description: "Wait for its reply, up to 10 minutes" } }, ["computer", "message"]),
-      async execute(input, call) {
-        const computer = await computers.named(input.computer);
-        await assert(ctx, call, "opopencode_computer", [computer.name], { message: input.message });
-        if (input.session) return { content: await send(computer, input.session, input.message, input.wait === true) };
-        if (!input.directory) throw new Error("Give a session id, or a directory to start a new session in");
-        return { content: `Started session ${await start2(computer, input.directory, input.message)}` };
-      }
-    }
-  ];
-}
-var addTools = (ctx, tools) => ctx.tool.transform((editor) => {
-  for (const tool of tools) editor.add({ ...tool, options: { codemode: false } });
-});
-var asked = globalThis.__opopencode_asked ??= /* @__PURE__ */ new Map();
-var announcers = globalThis.__opopencode_announce ??= /* @__PURE__ */ new Set();
-
 // src/lsp-tools.ts
 var real2 = (path) => {
   try {
@@ -3253,10 +3697,16 @@ var real2 = (path) => {
     return null;
   }
 };
-function lspTools(ctx) {
+var PATIENCE = { before: 1500, after: 3e3 };
+var EDITS2 = /* @__PURE__ */ new Set(["edit", "write", "patch"]);
+var SHOWN = 10;
+function languageTools(ctx) {
   const cwd = ctx.location.directory;
   const project = real2(cwd);
-  if (project === null || usable(project).length === 0) return [];
+  if (project === null) return { tools: [], before: async () => {
+  }, after: async () => {
+  } };
+  const languages = usable(project);
   const shown = (file) => relative5(project, file).replaceAll("\\", "/");
   const mayRead = (call, files) => files.length === 0 ? void 0 : assert(ctx, call, "read", [...new Set(files.map(shown))]);
   const answer = (server, language, content) => ({
@@ -3275,7 +3725,7 @@ function lspTools(ctx) {
   };
   const at = async (method, input, call, more = {}) => {
     const opened = await open(input, call);
-    const line = readFileSync5(opened.file, "utf8").split(/\r?\n/)[input.line - 1];
+    const line = readFileSync6(opened.file, "utf8").split(/\r?\n/)[input.line - 1];
     if (line === void 0) throw new Error(`${opened.path} has no line ${input.line}`);
     const character = input.symbol ? line.indexOf(input.symbol) : (input.column ?? line.search(/\S|$/) + 1) - 1;
     if (character < 0) throw new Error(`"${input.symbol}" is not on line ${input.line} of ${opened.path}, which reads: ${line.trim().slice(0, 200)}`);
@@ -3288,20 +3738,10 @@ function lspTools(ctx) {
     symbol: text("The name to look at, as written on that line. Simpler than a column"),
     column: { type: "integer", minimum: 1, description: "Column number, from 1" }
   };
-  return [
-    {
-      name: "lsp_diagnostics",
-      description: "Type and compiler errors in one file as it is now, from its language server. Quick to use after an edit; a full build or test run still has the last word.",
-      input: object({ path }),
-      async execute(input, call) {
-        const { server, language, path: path2, uri } = await open(input, call);
-        const found2 = await server.diagnostics(uri, call.signal);
-        if (found2 === null) return { content: `${path2}: ${language.name}'s language server is still looking. Try again shortly, or run a check.` };
-        return answer(server, language, diagnostics(path2, found2) + (language.name === "Rust" ? "\n(Without what only cargo check finds, such as borrow errors.)" : ""));
-      }
-    },
+  const tools = [
     {
       name: "lsp_definition",
+      group: "lsp",
       description: "Where a name is defined, with the code there. Prefer it over searching when you know a place the name is used.",
       input: object(position, ["path", "line"]),
       async execute(input, call) {
@@ -3313,18 +3753,20 @@ function lspTools(ctx) {
     },
     {
       name: "lsp_references",
+      group: "lsp",
       description: "Every use of a name across the project, without the false matches of a text search. Use it before changing or removing something.",
       input: object({ ...position, limit: { type: "integer", minimum: 1, maximum: 100, description: "How many to show. Default 30" } }, ["path", "line"]),
       async execute(input, call) {
         const { server, language, found: found2 } = await at("textDocument/references", input, call, { context: { includeDeclaration: true } });
-        const all = places(project, found2);
-        const places2 = all.slice(0, input.limit ?? 30);
+        const all2 = places(project, found2);
+        const places2 = all2.slice(0, input.limit ?? 30);
         await mayRead(call, places2.flatMap((each) => each.file ?? []));
-        return answer(server, language, references(places2, all.length));
+        return answer(server, language, references(places2, all2.length));
       }
     },
     {
       name: "lsp_symbols",
+      group: "lsp",
       description: "The outline of a file (`path`), or functions, types and variables by name across the project (`query`).",
       input: object({ path, query: text("Part of a name to find in the project"), language: text("With query: typescript, rust, go, python or cpp. Default: the project's first") }, []),
       async execute(input, call) {
@@ -3335,8 +3777,8 @@ function lspTools(ctx) {
         if (!input.query) throw new Error("Give a path for a file's outline, or a query to search the project");
         const wanted2 = input.language ? languageNamed(input.language) : void 0;
         if (input.language && wanted2 === void 0) throw new Error(`No language server here is for ${input.language}`);
-        const here = usable(project);
-        const { language, folder } = here.find((each) => wanted2 === void 0 || each.language === wanted2) ?? { language: wanted2 ?? LANGUAGES[0], folder: project };
+        const here2 = usable(project);
+        const { language, folder } = here2.find((each) => wanted2 === void 0 || each.language === wanted2) ?? { language: wanted2 ?? LANGUAGES[0], folder: project };
         const start3 = startFor(language, folder, project);
         const server = await serverFor(cwd, language, start3);
         const first2 = server.hasOpen ? void 0 : someFile(language, start3.root);
@@ -3347,6 +3789,7 @@ function lspTools(ctx) {
     },
     {
       name: "lsp_hover",
+      group: "lsp",
       description: "The type, signature and documentation of a name at a place in a file.",
       input: object(position, ["path", "line"]),
       async execute(input, call) {
@@ -3355,6 +3798,90 @@ function lspTools(ctx) {
       }
     }
   ];
+  const baselines = /* @__PURE__ */ new Map();
+  const late = /* @__PURE__ */ new Set();
+  const errorsIn = async (file, signal) => {
+    const language = languageOf(file);
+    const server = await serverFor(cwd, language, startFor(language, dirname5(file), project));
+    const found2 = await server.diagnostics(await server.open(file, signal), signal);
+    return server.busy ? null : found2?.filter((each) => (each?.severity ?? 1) === 1 && each?.range?.start !== void 0) ?? null;
+  };
+  const soon = (file, patience) => new Promise((resolve11) => {
+    const stop = new AbortController();
+    const timer = setTimeout(() => {
+      stop.abort();
+      resolve11(null);
+    }, patience);
+    errorsIn(file, stop.signal).catch(() => null).then((found2) => {
+      clearTimeout(timer);
+      resolve11(found2);
+    });
+  });
+  const messageOf2 = (each) => String(each.message?.value ?? each.message);
+  const here = new Set(languages.map((each) => each.language));
+  const served = (language) => {
+    if (language !== void 0 && !here.has(language)) for (const each of usable(project)) here.add(each.language);
+    return here.has(language);
+  };
+  const edited = (event) => {
+    if (!EDITS2.has(event.tool) || event.codemode) return [];
+    const named = [];
+    if (event.tool !== "patch") named.push({ path: event.input?.path, was: event.input?.path });
+    else for (const [, kind, path2] of String(event.input?.patchText ?? "").matchAll(/^\*\*\* (Add File|Update File|Move to): (.+)$/gm)) {
+      if (kind === "Move to" && named.length > 0) named.push({ path: path2.trim(), was: named.at(-1).path });
+      else named.push({ path: path2.trim(), was: path2.trim() });
+    }
+    const files = /* @__PURE__ */ new Map();
+    for (const { path: path2, was } of named) {
+      const file = typeof path2 === "string" ? real2(resolve6(project, path2)) : null;
+      if (file !== null && isInside(file, project) && served(languageOf(file))) files.set(file, resolve6(project, String(was)));
+    }
+    return [...files].map(([file, was]) => ({ file, was }));
+  };
+  const safely = (work) => (event) => work(event).catch(() => {
+  });
+  return {
+    tools: languages.length === 0 ? [] : tools,
+    before: safely(async (event) => {
+      const files = edited(event);
+      if (files.length === 0) return;
+      const found2 = await Promise.all(files.map(async ({ file, was }) => [was, late.has(file) ? null : (await soon(file, PATIENCE.before))?.map(messageOf2) ?? null]));
+      baselines.set(event.id, new Map(found2.flatMap(([was, errors]) => [[was, errors], [real2(was) ?? was, errors]])));
+      if (baselines.size > 100) baselines.delete(baselines.keys().next().value);
+    }),
+    after: safely(async (event) => {
+      const before = baselines.get(event.id);
+      baselines.delete(event.id);
+      if (event.status !== "completed") return;
+      let sure = true;
+      const said4 = (await Promise.all(edited(event).map(async ({ file, was }) => {
+        const found2 = await soon(file, PATIENCE.after);
+        if (found2 === null) {
+          late.add(file);
+          return [];
+        }
+        late.delete(file);
+        const known = before?.has(was) ? before.get(was) : before?.has(file) ? before.get(file) : [];
+        const old = [...known ?? []];
+        const own = found2.filter((each) => {
+          const at2 = old.indexOf(messageOf2(each));
+          if (at2 >= 0) old.splice(at2, 1);
+          return at2 < 0;
+        });
+        if (known === null && own.length > 0) sure = false;
+        return own.map((each) => `- ${shown(file)}:${each.range.start.line + 1}:${each.range.start.character + 1} ${messageOf2(each).replace(/\s*\n\s*/g, " ")}`);
+      }))).flat();
+      if (said4.length === 0) return;
+      const title = sure ? "New errors after this edit:" : "Errors in what was edited, some maybe older than this edit:";
+      const text2 = `${title}
+${said4.slice(0, SHOWN).join("\n")}${said4.length > SHOWN ? `
+\u2026 and ${said4.length - SHOWN} more` : ""}`;
+      const { content } = event.result;
+      event.result = { ...event.result, content: typeof content === "string" ? `${content}
+
+${text2}` : [...content ?? [], { type: "text", text: text2 }] };
+    })
+  };
 }
 
 // src/appearance.ts
@@ -3416,9 +3943,9 @@ var OpenSessions = class {
   store;
   get;
   changed;
-  constructor(store, get, changed) {
+  constructor(store, get2, changed) {
     this.store = store;
-    this.get = get;
+    this.get = get2;
     this.changed = changed;
   }
   /**
@@ -3430,13 +3957,13 @@ var OpenSessions = class {
     const real4 = (list3) => list3.filter((id) => typeof id === "string" && id.startsWith("ses_"));
     return this.update(async (saved) => {
       const closed = saved.closed.filter((id) => !opened.includes(id));
-      const all = [.../* @__PURE__ */ new Set([...saved.ids, ...real4(opened), ...real4(ids).filter((id) => !closed.includes(id))])];
-      const shown = await Promise.all(all.map(async (id) => {
+      const all2 = [.../* @__PURE__ */ new Set([...saved.ids, ...real4(opened), ...real4(ids).filter((id) => !closed.includes(id))])];
+      const shown = await Promise.all(all2.map(async (id) => {
         const found2 = await this.get(id).catch(() => null);
         const session = found2?.data ?? found2;
         return session === null ? saved.ids.includes(id) : session.time?.archived === void 0 && session.parentID === void 0;
       }));
-      return { ids: all.filter((_, index) => shown[index]).slice(0, MOST), closed };
+      return { ids: all2.filter((_, index) => shown[index]).slice(0, MOST), closed };
     }).then((state) => ({ rev: state.rev, ids: state.ids, closed: ids.filter((id) => state.closed.includes(id)) }));
   }
   remove(id) {
@@ -3466,22 +3993,67 @@ var OpenSessions = class {
 var servesWindows = (args = process.argv) => args.includes("serve") && !args.includes("--stdio");
 var lock2 = globalThis.__opopencode_open ??= { last: Promise.resolve() };
 
-// src/admin.ts
-var windowsFolder = process.env.SystemRoot ?? "C:\\Windows";
-var powershell = `${windowsFolder}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
-var REFUSED = "opopencode-refused:";
-var elevator = (encoded) => `[Console]::OutputEncoding = [Text.Encoding]::UTF8; try { $p = Start-Process -FilePath '${powershell.replaceAll("'", "''")}' -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList '-NoLogo -NoProfile -NonInteractive -EncodedCommand ${encoded}' -ErrorAction Stop; $p.WaitForExit() } catch { [Console]::Out.Write('${REFUSED}' + $_.Exception.Message) }`;
-var system = {
-  platform: process.platform,
-  // By its full path: an agent can put a `sudo` of its own in a folder on the PATH.
-  sudo: "/usr/bin/sudo",
-  elevate: (encoded, options) => run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", elevator(encoded)], options)
-};
-var LONGEST = 30 * 6e4;
-var PATIENCE = 5 * 6e4;
-var answers = globalThis.__opopencode_answers2 ??= /* @__PURE__ */ new Map();
-
 // src/more-tools.ts
+var pairs = (word) => {
+  const plain4 = word.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return new Set([...plain4].slice(1).map((letter, index) => plain4[index] + letter));
+};
+function closest(wanted2, names, count = 5) {
+  const own = pairs(wanted2);
+  return names.map((name) => {
+    const its = pairs(name);
+    return { name, score: 2 * [...own].filter((pair) => its.has(pair)).length / (own.size + its.size || 1) };
+  }).filter(({ score }) => score >= 0.35).sort((a, b) => b.score - a.score).slice(0, count).map(({ name }) => name);
+}
+function pickModel(models, current, wanted2, effort) {
+  const name = (model) => `${model.providerID}/${model.id}`;
+  const own = current && name(current);
+  if (wanted2 === void 0 && (effort === void 0 || !own)) throw new Error("Give a model as provider/model, an effort, or both");
+  const found2 = models.find((model) => name(model) === (wanted2 ?? own));
+  if (found2 === void 0) {
+    const near = closest(wanted2 ?? own, models.map(name));
+    throw new Error(`No model is called ${wanted2 ?? own}. ${near.length > 0 ? `Close matches: ${near.join(", ")}` : `Providers here: ${[...new Set(models.map((model) => model.providerID))].join(", ")}`}`);
+  }
+  const efforts = (found2.variants ?? []).map((each) => each.id);
+  if (effort !== void 0 && effort !== "default" && !efforts.includes(effort)) throw new Error(efforts.length > 0 ? `${name(found2)} has these efforts: ${efforts.join(", ")}` : `${name(found2)} has no efforts to choose from`);
+  return { providerID: found2.providerID, id: found2.id, ...effort === void 0 || effort === "default" ? {} : { variant: effort } };
+}
+var SCANNED = 60;
+var SHOWN2 = 15;
+var wordsOf = (query2) => query2.toLowerCase().split(/\s+/).filter(Boolean);
+function snippet(body, words) {
+  const plain4 = body.replace(/\s+/g, " ").trim();
+  const low = plain4.toLowerCase();
+  if (words.length === 0 || !words.every((word) => low.includes(word))) return null;
+  const at = low.indexOf(words[0]);
+  return `${at > 80 ? "\u2026" : ""}${plain4.slice(Math.max(0, at - 80), at + 120)}${at + 120 < plain4.length ? "\u2026" : ""}`;
+}
+async function searchOn(computer, query2, signal) {
+  const words = wordsOf(query2);
+  const longest = words.toSorted((a, b) => b.length - a.length)[0];
+  const list3 = async (more) => (await ask(computer, "GET", `/api/session?parentID=null&order=desc${more}`))?.data ?? [];
+  const [newest, titled] = await Promise.all([list3(`&limit=${SCANNED}`), list3(`&limit=200&search=${encodeURIComponent(longest)}`)]);
+  const hits = /* @__PURE__ */ new Map();
+  for (const session of [...newest, ...titled]) if (snippet(session.title ?? "", words) !== null) hits.set(session.id, { session, lines: [] });
+  let unread = 0;
+  const queue2 = [...newest];
+  await Promise.all(Array.from({ length: 8 }, async () => {
+    for (let session = queue2.shift(); session !== void 0 && !signal?.aborted; session = queue2.shift()) {
+      const page = await ask(computer, "GET", `/api/session/${encodeURIComponent(session.id)}/message?type=user&limit=200&order=desc`).catch(() => {
+        unread++;
+        return null;
+      });
+      const lines = (page?.data ?? []).flatMap((message2) => snippet(message2.text ?? "", words) ?? []).slice(0, 2);
+      if (lines.length > 0) hits.set(session.id, { session, lines });
+    }
+  }));
+  const found2 = [...hits.values()].sort((a, b) => (b.session.time?.updated ?? 0) - (a.session.time?.updated ?? 0));
+  return [
+    ...found2.slice(0, SHOWN2).map(({ session, lines }) => [`${session.id}  ${session.title}  (${session.location?.directory})${session.time?.archived ? "  closed" : ""}`, ...lines.map((line) => `    ${line}`)].join("\n")),
+    ...found2.length > SHOWN2 ? [`${found2.length - SHOWN2} more; use more words to narrow it`] : [],
+    ...unread > 0 ? [`${unread} sessions could not be read`] : []
+  ];
+}
 async function closeThere(computer, sessionID, closed) {
   const path = `/api/session/${encodeURIComponent(sessionID)}`;
   const session = (await ask(computer, "GET", path)).data;
@@ -3499,52 +4071,111 @@ async function closeThere(computer, sessionID, closed) {
 }
 var sessionOf = (ctx) => async (sessionID) => {
   const found2 = await ctx.session.get({ sessionID }).catch(() => {
-    throw new Error(`No session here has the id ${sessionID}. For one on a linked computer, name the computer`);
+    throw new Error(`No session here has the id ${sessionID}. To close the one you are in, leave \`session\` out. For one on a linked computer, name the computer`);
   });
   return found2?.data ?? found2;
 };
 var closing = globalThis.__opopencode_closing ??= /* @__PURE__ */ new Set();
+async function closeNow(ctx, sessionID) {
+  if (!closing.delete(sessionID)) return;
+  try {
+    await ctx.session.update({ sessionID, archived: true });
+  } catch (error) {
+    await ctx.session.synthetic({ sessionID, text: `[This session could not be closed: ${error instanceof Error ? error.message : String(error)}]`, description: "Could not close" }).catch(() => {
+    });
+  }
+}
+function closeIfEnded(ctx, sessionID) {
+  if (closing.has(sessionID)) void ctx.session.wait({ sessionID }).then(() => closeNow(ctx, sessionID)).catch(() => {
+  });
+}
+function closeAfterTurn(ctx, sessionID) {
+  closing.add(sessionID);
+  closeIfEnded(ctx, sessionID);
+}
+var keepOpen = (sessionID) => {
+  closing.delete(sessionID);
+};
 function closeSessionTool(ctx, computers) {
   const session = sessionOf(ctx);
   return {
-    name: "close_session",
-    description: "Close (archive) or reopen a session, here or on a linked computer. Closing stops what it is doing. Only when the user asked for it.",
-    input: object({ session: text("The session's id"), closed: { type: "boolean", description: "false reopens it (default true)" }, computer: text("The linked computer it is on, if not this one") }, ["session"]),
+    name: "session_close",
+    group: "session",
+    description: "Close (archive) or reopen a session, here or on a linked computer. Without `session` it is the one you are in, which closes when your turn ends. Closing another stops what it is doing. Only when the user asked for it.",
+    input: object({ session: text("Another session's id, which begins with ses_ (default: the one you are in)"), closed: { type: "boolean", description: "false reopens it (default true)" }, computer: text("The linked computer it is on, if not this one") }, []),
     async execute(input, call) {
       const closed = input.closed !== false;
       const did = closed ? "Closed" : "Reopened";
+      const given = input.session?.trim();
       if (input.computer) {
         const computer = await computers.named(input.computer);
-        await assert(ctx, call, "opopencode_computer", [computer.name], { message: `${closed ? "Close" : "Reopen"} session ${input.session}` });
-        return { content: `${did} \u201C${await closeThere(computer, input.session, closed)}\u201D on ${computer.name}.` };
+        if (!given) throw new Error(`Give the id of the session on ${computer.name}`);
+        await assert(ctx, call, closed ? "opopencode_close_session" : "opopencode_reopen_session", [`${computer.name}/${given}`], { message: `${closed ? "Close" : "Reopen"} session ${given} on ${computer.name}` });
+        return { content: `${did} \u201C${await closeThere(computer, given, closed)}\u201D on ${computer.name}.` };
       }
-      const { title } = await session(input.session);
-      if (closed) await assert(ctx, call, "opopencode_close_session", [input.session], { title });
-      else await assert(ctx, call, "opopencode_reopen_session", [input.session], { title });
+      const target = given || call.sessionID;
+      const { title } = await session(target);
+      if (closed) await assert(ctx, call, "opopencode_close_session", [target], { title });
+      else await assert(ctx, call, "opopencode_reopen_session", [target], { title });
       if (closed) {
-        for (let id = call.sessionID; id; id = (await session(id)).parentID) if (id === input.session) {
-          closing.add(id);
-          void ctx.session.wait({ sessionID: id }).then(async () => {
-            if (!closing.delete(id)) return;
-            try {
-              await ctx.session.update({ sessionID: id, archived: true });
-            } catch (error) {
-              await ctx.session.synthetic({ sessionID: id, text: `[This session could not be closed: ${error instanceof Error ? error.message : String(error)}]`, description: "Could not close" }).catch(() => {
-              });
-            }
-          }).catch(() => {
-            closing.delete(id);
-          });
+        for (let id = call.sessionID; id; id = (await session(id)).parentID) if (id === target) {
+          closeAfterTurn(ctx, id);
           return { content: `\u201C${title}\u201D closes when its turn ends. End yours now: reply in one line and use no more tools.` };
         }
         const interrupt2 = (await ctx.tool.list()).find((each) => each.id === "opencode_session_interrupt");
         if (interrupt2 === void 0) throw new Error("OpenCode's tool for interrupting sessions is off, so this one can't be closed safely");
-        await interrupt2.execute({ sessionID: input.session }, call);
-      } else closing.delete(input.session);
-      await ctx.session.update({ sessionID: input.session, archived: closed });
+        await interrupt2.execute({ sessionID: target }, call);
+      } else keepOpen(target);
+      await ctx.session.update({ sessionID: target, archived: closed });
       return { content: `${did} \u201C${title}\u201D.` };
     }
   };
+}
+function moreTools(ctx, computers) {
+  const session = sessionOf(ctx);
+  return [
+    {
+      name: "session_set_model",
+      group: "session",
+      description: "Switch this session, or another one on this computer, to another model or effort. Only when the user asked for it.",
+      input: object({ model: text("provider/model, such as openai/gpt-5.5"), effort: text("Only when the user named one, such as low, medium or high"), session: text("Another session's id (default: this one)") }, []),
+      async execute(input, call) {
+        const [wanted2, effort, given] = [input.model, input.effort, input.session].map((each) => each?.trim() || void 0);
+        const sessionID = given ?? call.sessionID;
+        const own = sessionID === call.sessionID;
+        const now = await session(sessionID);
+        const models = await ctx.model.list({ location: { directory: now.location.directory } });
+        const model = pickModel(models?.data ?? models, now.model, wanted2, effort);
+        const name = `${model.providerID}/${model.id}${model.variant ? ` (${model.variant})` : ""}`;
+        if (!own) await assert(ctx, call, "opopencode_set_model", [sessionID], { title: now.title, model: name });
+        if (call.signal?.aborted) throw new Error("Stopped");
+        if (!own && wanted2 === void 0) {
+          const { model: later } = await session(sessionID);
+          if (later?.providerID !== model.providerID || later.id !== model.id) throw new Error(`\u201C${now.title}\u201D was switched to another model meanwhile, so its effort was left alone`);
+        }
+        await ctx.session.switchModel({ sessionID, model });
+        return { content: own ? `Switched to ${name} from the next step on. Your instructions may still name the old model; ignore that.` : `Switched \u201C${now.title}\u201D to ${name}. A turn that is running goes on with it from its next step.` };
+      }
+    },
+    closeSessionTool(ctx, computers),
+    {
+      name: "computers_search",
+      group: "computers",
+      description: "Search sessions on the user's linked computers by words in their titles and in what the user wrote. The computers' read tool opens a hit.",
+      input: object({ query: text("Words that must all be there"), computer: text("One computer's name (default: all linked ones)") }, ["query"]),
+      async execute(input, call) {
+        if (wordsOf(input.query).length === 0) throw new Error("Give some words to look for");
+        const all2 = input.computer ? [await computers.named(input.computer)] : await computers.list();
+        if (all2.length === 0) return { content: "No computer is linked. The user can link one in Settings, Servers." };
+        const found2 = await Promise.all(all2.map(async (computer) => {
+          const lines = await searchOn(computer, input.query, call.signal).catch((error) => [`Not searched: ${error.message}`]);
+          return `${computer.name}:
+${lines.join("\n") || "Nothing found."}`;
+        }));
+        return { content: found2.join("\n\n") };
+      }
+    }
+  ];
 }
 
 // src/move.ts
@@ -3630,12 +4261,12 @@ var Moves = class {
     if (sent?.stage !== "done" || sent.mark === void 0) return;
     const here = await this.family(sessionID);
     const there = await far(await this.deps.computers.named(moved.computer), "move.holds", { sessionID: moved.sessionID }, 6e4);
-    const all = (held2) => held2.reduce((sum, each) => sum + each.messages.length, 0);
+    const all2 = (held2) => held2.reduce((sum, each) => sum + each.messages.length, 0);
     const mine = here.map(({ info, messages }) => ({ id: info.id, messages: messages.map((each) => each.id) }));
     const arrived = moved.sessionID === sessionID ? mine.every(({ id, messages }) => {
       const has = new Set(there.find((each) => each.id === id)?.messages);
       return there.some((each) => each.id === id) && messages.every((each) => has.has(each));
-    }) : there.length >= mine.length && all(there) >= all(mine);
+    }) : there.length >= mine.length && all2(there) >= all2(mine);
     if (!arrived) return;
     for (const { info } of here) if ((await this.deps.own("GET", `/api/experimental/session/${info.id}/side`)).data.length > 0) return;
     if (await this.markNow(sessionID) !== sent.mark || (await this.find(sessionID))?.time?.archived === void 0) return;
@@ -3674,11 +4305,11 @@ var Moves = class {
         const moved = await this.open(sessionID, before, last);
         if (moved !== null) return moved;
       }
-      const left = await far(before, "move.discard", { id: last.id }, 6e4).catch((error) => {
+      const left2 = await far(before, "move.discard", { id: last.id }, 6e4).catch((error) => {
         if (last.stage === "finishing") throw error;
         return { open: false };
       });
-      if (left.open) {
+      if (left2.open) {
         await this.sent(sessionID, { ...last, stage: "done" });
         throw new Error(`That session was already moved to ${before.name}`);
       }
@@ -3737,9 +4368,9 @@ var Moves = class {
     return ids;
   }
   async family(sessionID) {
-    const all = [];
-    for (const id of await this.ids(sessionID)) all.push((await this.deps.own("GET", `/api/experimental/session/${id}/export`)).data);
-    return all;
+    const all2 = [];
+    for (const id of await this.ids(sessionID)) all2.push((await this.deps.own("GET", `/api/experimental/session/${id}/export`)).data);
+    return all2;
   }
   async find(sessionID) {
     if (!/^ses_\w+$/.test(sessionID)) throw new Error("That isn't a session id");
@@ -3798,8 +4429,8 @@ var Moves = class {
       if (!/^[\w-]{36}$/.test(id) || !Array.isArray(sessions2) || sessions2.length === 0 || !sessions2.every((each) => /^ses_\w+$/.test(each?.info?.id) && Array.isArray(each.messages))) throw new Error("That isn't a moved session");
       if (prefix !== "" && !isSafe(prefix.replace(/\/$/, ""))) throw new Error(`Refused the folder ${prefix}`);
       if (!await isFolder(directory)) throw new Error(`There is no folder ${directory} on ${await ownName()}`);
-      const all = await this.received();
-      if (all[id] !== void 0) throw new Error("That move is over");
+      const all2 = await this.received();
+      if (all2[id] !== void 0) throw new Error("That move is over");
       const entry = {};
       const notes = [...parcel.notes ?? []];
       const keep = () => this.keep(id, entry);
@@ -3815,12 +4446,12 @@ var Moves = class {
         const incoming = await this.admit(sessions2, folder, entry, keep, notes);
         entry.news = incoming.flatMap(({ info, news }) => (Array.isArray(news) ? news : []).flatMap(({ text: text2, description, metadata }) => typeof text2 === "string" ? [{ sessionID: info.id, text: text2, description, metadata }] : []));
         await keep();
-        const { auto, lock: lock3 } = parcel.choice ?? {};
-        await this.deps.choose?.(entry.sessionID, { auto: typeof auto === "boolean" ? auto : null, lock: lock3 === true }).catch((error) => {
+        const { auto, lock: lock5 } = parcel.choice ?? {};
+        await this.deps.choose?.(entry.sessionID, { auto: typeof auto === "boolean" ? auto : null, lock: lock5 === true }).catch((error) => {
           throw new Error(`\u201COnly write in this project\u201D is on, and ${said3(error)}. Turn it off to move the session`);
         });
         notes.push(...await this.missing(sessions2[0].info, folder));
-        return { directory: folder, sessionID: entry.sessionID, note: notes.join(" "), locked: lock3 === true && this.deps.choose !== void 0 };
+        return { directory: folder, sessionID: entry.sessionID, note: notes.join(" "), locked: lock5 === true && this.deps.choose !== void 0 };
       } catch (error) {
         await this.undo(id, entry, true).catch(() => {
         });
@@ -4023,9 +4654,10 @@ var moveMethods = (moves) => ({
 });
 function moveTools(ctx, moves) {
   return [{
-    name: "move_session",
+    name: "computers_move",
+    group: "computers",
     description: "Move this session, or another one on this computer, to a linked computer with its conversation and uncommitted changes. Only when the user asks for it. This session moves when your turn ends, so end your turn right after.",
-    input: object({ computer: text("The linked computer's name, from `computers`"), directory: text("The project's folder there, when it can't be found by itself"), session: text("The session's id. Default: this one"), prompt: text("What to go on with there") }, ["computer"]),
+    input: object({ computer: text("The linked computer's name, from the list of computers"), directory: text("The project's folder there, when it can't be found by itself"), session: text("The session's id. Default: this one"), prompt: text("What to go on with there") }, ["computer"]),
     async execute(input, call) {
       const session = input.session ?? call.sessionID;
       const to = await moves.check(session, input.computer, input.directory);
@@ -4078,7 +4710,7 @@ async function findServer() {
   const host = option("--hostname") ?? "127.0.0.1";
   if (password && option("--port")) maybe.push({ name: "OpenCode", url: reach(`http://${host.includes(":") ? `[${host}]` : host}:${option("--port")}`), token: password });
   for (const each of maybe) if ((await ask(each, "GET", "/api/info", void 0, 5e3).catch(() => null))?.pid === process.pid) return each;
-  throw new Error("OPopencode can't reach OpenCode's server on this computer, which moving a session needs. Run it as `opencode service` or with a port and a password");
+  throw new Error("OPopencode can't reach OpenCode's server on this computer. Run it as `opencode service` or with a port and a password");
 }
 var moving = globalThis.__opopencode_moving ??= { sessions: /* @__PURE__ */ new Set(), notes: Promise.resolve(), receiving: Promise.resolve() };
 var leaving = globalThis.__opopencode_leaving ??= /* @__PURE__ */ new Set();
@@ -4112,7 +4744,7 @@ function remoteName(url) {
   return host === "" || name === "" ? null : `${host}/${name}`.toLowerCase();
 }
 function choose(places2, source, computer) {
-  const named = (all) => all.filter((each) => each.name.toLowerCase() === source.name.toLowerCase());
+  const named = (all2) => all2.filter((each) => each.name.toLowerCase() === source.name.toLowerCase());
   const exact = source.remote === null ? [] : places2.filter((each) => each.remote === source.remote);
   const found2 = exact.length === 0 ? named(places2).filter((each) => source.remote === null || each.remote === null) : exact.length === 1 ? exact : named(exact).length === 1 ? named(exact) : exact;
   if (found2.length === 1) return found2[0];
@@ -4270,6 +4902,7 @@ var KEY3 = "permissions";
 var OFF = { auto: null, lock: false };
 var ASKED = /* @__PURE__ */ new Set(["question", "artifact_publish", "handoff"]);
 var KNOWN = /* @__PURE__ */ new Set(["read", "glob", "grep", "list", "edit", "shell", "external_directory", "webfetch", "websearch", "subagent", "skill", "todowrite", "question", "execute", "lsp"]);
+var ESCAPES = /* @__PURE__ */ new Set(["opencode_session_create", "opencode_session_prompt", "opencode_session_move", "opopencode_computer"]);
 var WRITERS = /* @__PURE__ */ new Set(["edit", "write", "patch", "apply_patch"]);
 var onChange = (listener) => {
   shared2.listeners.add(listener);
@@ -4280,16 +4913,16 @@ function permissions(ctx) {
   const stored = async () => {
     const found2 = await ctx.storage.get(KEY3);
     const last = Object.values(found2?.folders ?? {}).sort((a, b) => b.time - a.time)[0];
-    const all = { sessions: { ...found2?.sessions }, next: { ...found2?.next ?? { ...last ? { auto: last.auto, lock: last.lock } : OFF, time: Date.now() } } };
-    if (found2?.next === void 0 && last) await ctx.storage.set(KEY3, all);
-    return all;
+    const all2 = { sessions: { ...found2?.sessions }, next: { ...found2?.next ?? { ...last ? { auto: last.auto, lock: last.lock } : OFF, time: Date.now() } } };
+    if (found2?.next === void 0 && last) await ctx.storage.set(KEY3, all2);
+    return all2;
   };
   const change = (work) => {
     const next = shared2.changes.catch(() => {
     }).then(async () => {
-      const all = await stored();
-      const result = work(all);
-      await ctx.storage.set(KEY3, all);
+      const all2 = await stored();
+      const result = work(all2);
+      await ctx.storage.set(KEY3, all2);
       return result;
     });
     shared2.changes = next;
@@ -4300,25 +4933,25 @@ function permissions(ctx) {
     return found2?.data ?? found2;
   };
   async function of(sessionID) {
-    const all = await stored();
+    const all2 = await stored();
     let info = await session(sessionID);
     const at = info?.location?.directory ?? cwd;
     let root = sessionID;
     for (let depth = 0; info?.parentID && depth < 10; depth++) info = await session(root = info.parentID);
     shared2.roots.set(sessionID, root);
-    let held2 = all.sessions[root];
+    let held2 = all2.sessions[root];
     if (held2 === void 0 && info) {
-      const { auto, lock: lock3, time: time2 } = all.next;
-      if ((auto !== null || lock3) && Number(new Date(info.time?.created)) >= time2) {
+      const { auto, lock: lock5, time: time2 } = all2.next;
+      if ((auto !== null || lock5) && Number(new Date(info.time?.created)) >= time2) {
         const dir = real(info.location?.directory ?? cwd);
-        held2 = await change((now) => now.sessions[root] ??= { auto, lock: lock3, dir });
+        held2 = await change((now) => now.sessions[root] ??= { auto, lock: lock5, dir });
       }
     }
     return { ...held2 ?? { ...OFF, dir: "" }, root, at };
   }
   const anyLocked = async () => {
-    const all = await stored();
-    return [...Object.values(all.sessions), all.next].some((each) => each.lock);
+    const all2 = await stored();
+    return [...Object.values(all2.sessions), all2.next].some((each) => each.lock);
   };
   async function file(sessionID, agent) {
     const id = agent ? `agent-${sessionID}` : sessionID;
@@ -4348,8 +4981,25 @@ function permissions(ctx) {
       if (/^[\w.-]{2,}:/.test(resource)) return no("That file is on another machine");
       const why = outsideRules(rules2, resolve8(at, resource), [join9(homedir10(), ".opencode", "plan")]);
       if (why !== null) return no(why);
+      if (real(resolve8(at, resource)) === rules2.project && !plainWorktrees(dir)) return no("The project's .git leads out of it, so a worktree would be made in another repository");
     }
+    if (event.effect !== "deny" && event.agent !== "plan") for (const resource of event.resources) letGo(rules2, resolve8(at, resource));
     return null;
+  }
+  async function inWorktree(event, held2) {
+    const moves = event.action === "opencode_session_move";
+    if (!moves && event.action !== "external_directory" || event.metadata?.cd || event.metadata?.automation || event.resources.length === 0) return false;
+    try {
+      const rules2 = rulesFor(held2.dir, event.sessionID);
+      const paths = event.resources.map((each) => each.replace(/[\\/]\*+$/, ""));
+      if (paths.some((each) => each === "" || /[*?]|^[a-z]:(?![\\/])|^[\w.-]{2,}:/i.test(each))) return false;
+      const full = paths.map((each) => real(resolve8(held2.at, each)));
+      if (!moves) return full.every((at) => [rules2.project, ...rules2.worktrees].some((root) => within(at, root)));
+      const moved = event.metadata?.input?.sessionID;
+      return full.every((each) => movable(rules2, each)) && typeof moved === "string" && (await of(moved)).root === held2.root;
+    } catch {
+      return false;
+    }
   }
   const asked2 = /* @__PURE__ */ new Map();
   async function mustAsk(event) {
@@ -4388,24 +5038,26 @@ function permissions(ctx) {
   async function evaluate(event, risk) {
     if (event.metadata?.askFirst && event.effect === "allow") event.effect = "ask";
     const held2 = await of(event.sessionID);
-    let outside = false;
+    let escapes = false;
     let must2 = held2.auto === false;
-    if (held2.lock) {
+    if (held2.lock && await inWorktree(event, held2)) {
+      if (event.effect === "ask" && !must2 && event.agent !== "plan" && !event.metadata?.askFirst) event.effect = "allow";
+    } else if (held2.lock) {
       const why = refusal(event, held2.dir, held2.at);
       if (why !== null) {
         event.effect = "deny";
         event.message = why;
         return;
       }
-      outside = !KNOWN.has(event.action);
-      if (outside && event.effect !== "deny") {
+      escapes = ESCAPES.has(event.action);
+      if (!KNOWN.has(event.action) && event.effect !== "deny") {
         event.effect = "ask";
         event.message = "Runs outside this project's write lock.";
-        must2 = true;
+        must2 ||= escapes;
       }
     }
     if (event.effect !== "ask") return;
-    if (held2.auto && event.agent !== "plan" && !outside && !ASKED.has(event.action)) {
+    if (held2.auto && event.agent !== "plan" && !escapes && !ASKED.has(event.action)) {
       event.effect = "allow";
       return;
     }
@@ -4416,14 +5068,14 @@ function permissions(ctx) {
   async function forget(sessionID) {
     shared2.roots.delete(sessionID);
     if ((await stored()).sessions[sessionID] === void 0) return;
-    await change((all) => {
-      delete all.sessions[sessionID];
+    await change((all2) => {
+      delete all2.sessions[sessionID];
     });
     if (!await anyLocked()) release2();
   }
   let looked = 0;
   const folderOf = (input) => real(typeof input.directory === "string" ? input.directory : cwd);
-  async function get(input) {
+  async function get2(input) {
     const held2 = input.sessionID ? await of(input.sessionID) : (await stored()).next;
     const directory = input.sessionID ? (await session(input.sessionID)).location?.directory ?? cwd : folderOf(input);
     if (unavailable3() !== null && Date.now() - looked > 3e4) {
@@ -4432,10 +5084,10 @@ function permissions(ctx) {
     }
     return { auto: held2.auto, lock: held2.lock, problem: useless(directory) };
   }
-  async function set({ sessionID, directory, auto, lock: lock3 }) {
+  async function set({ sessionID, directory, auto, lock: lock5 }) {
     const held2 = sessionID ? await of(sessionID) : null;
     const dir = held2 ? real((await session(held2.root)).location?.directory ?? cwd) : folderOf({ directory });
-    if (lock3 === true) {
+    if (lock5 === true) {
       recheck();
       const why = useless(dir);
       if (why !== null) throw new Error(why);
@@ -4445,17 +5097,18 @@ function permissions(ctx) {
         if ((found2?.data ?? found2).some((each) => each.action === "shell" || each.action === "external_directory")) throw new Error("This session is waiting for your answer. Answer it first, then switch this on");
       }
     }
-    await change((all) => {
-      const was = held2 ? all.sessions[held2.root] ?? held2 : all.next;
-      const next = { auto: auto === void 0 ? was.auto : auto, lock: lock3 ?? was.lock };
-      if (held2) all.sessions[held2.root] = { ...next, dir };
-      else all.next = { ...next, time: Date.now() };
+    await change((all2) => {
+      const own = held2 ? all2.sessions[held2.root] ?? held2 : null;
+      const was = own ?? all2.next;
+      const next = { auto: auto === void 0 ? was.auto : auto, lock: lock5 ?? was.lock };
+      if (held2 && own) all2.sessions[held2.root] = { ...next, dir: own.lock ? own.dir : dir };
+      else all2.next = { ...next, time: Date.now() };
     });
-    if (await anyLocked()) await Promise.all([...shared2.roots].filter(([, root]) => lock3 === true || root === held2?.root).map(([id]) => file(id).catch(() => {
+    if (await anyLocked()) await Promise.all([...shared2.roots].filter(([, root]) => lock5 === true || root === held2?.root).map(([id]) => file(id).catch(() => {
     })));
     else release2();
     for (const listener of shared2.listeners) listener();
-    return get({ ...sessionID ? { sessionID } : { directory: dir } });
+    return get2({ ...sessionID ? { sessionID } : { directory: dir } });
   }
   async function refuseSchedule(event) {
     if (!/^automation\W?_?(create|update)$/.test(event.tool)) return;
@@ -4493,7 +5146,7 @@ function permissions(ctx) {
   return {
     register,
     evaluate,
-    get,
+    get: get2,
     set,
     forget,
     /** Whether a session has auto-accept on by its own choice (Antigravity's own mode follows it). */
@@ -4510,10 +5163,270 @@ function permissions(ctx) {
   };
 }
 
+// src/projects.ts
+import { existsSync as existsSync5 } from "node:fs";
+import { stat as stat3 } from "node:fs/promises";
+import { homedir as homedir11 } from "node:os";
+import { basename as basename6, join as join10, resolve as resolve9 } from "node:path";
+var PLAIN_DB = /* @__PURE__ */ new Set(["latest", "dev", "beta", "next", "prod"]);
+var AUTO = "projects.autoHidden";
+var BUSY = /database is locked|database table is locked|SQLITE_BUSY/i;
+function databasePath(env = process.env, channel = "prod") {
+  const data = join10(env.XDG_DATA_HOME || join10(homedir11(), ".local", "share"), "opencode");
+  if (env.OPENCODE_DB) {
+    if (env.OPENCODE_DB === ":memory:") throw new Error("OpenCode is using an in-memory database, so OPopencode can't manage its projects");
+    return resolve9(data, env.OPENCODE_DB);
+  }
+  const plain4 = PLAIN_DB.has(channel) || env.OPENCODE_DISABLE_CHANNEL_DB === "1" || env.OPENCODE_DISABLE_CHANNEL_DB === "true";
+  return join10(data, plain4 ? "opencode.db" : `opencode-${channel.replace(/[^a-zA-Z0-9._-]/g, "-")}.db`);
+}
+async function withDatabase(path, work) {
+  if (!existsSync5(path)) throw new Error(`OpenCode's database wasn't found at ${path}`);
+  const bun = "bun" in process.versions;
+  const module = await (bun ? import("bun:sqlite") : import("node:sqlite"));
+  let last;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (attempt > 0) await new Promise((done) => setTimeout(done, Math.min(250, 30 + attempt * 20)));
+    const database = bun ? new module.Database(path) : new module.DatabaseSync(path);
+    try {
+      database.exec("PRAGMA busy_timeout = 100");
+      return await work(database);
+    } catch (error) {
+      last = error;
+      const message2 = error instanceof Error ? error.message : String(error);
+      if (!BUSY.test(message2) || attempt === 19) throw error;
+    } finally {
+      database.close();
+    }
+  }
+  throw last;
+}
+var all = (database, sql, ...params) => ("query" in database ? database.query(sql) : database.prepare(sql)).all(...params);
+var get = (database, sql, ...params) => ("query" in database ? database.query(sql) : database.prepare(sql)).get(...params);
+var run2 = (database, sql, ...params) => {
+  ("query" in database ? database.query(sql) : database.prepare(sql)).run(...params);
+};
+var label = (row) => row.name || basename6(row.worktree) || row.worktree;
+var isInternal = (id) => id === "global" || id.startsWith("scratch-");
+var isDir = async (path) => {
+  try {
+    return (await stat3(path)).isDirectory();
+  } catch {
+    return false;
+  }
+};
+var lock3 = globalThis.__opopencode_projects ??= { last: Promise.resolve() };
+function alone2(work) {
+  const next = lock3.last.catch(() => {
+  }).then(work);
+  lock3.last = next;
+  return next;
+}
+var Projects = class {
+  own;
+  dbPath;
+  store;
+  autoHide;
+  constructor({ own, dbPath = () => databasePath(), store, autoHide = async () => true }) {
+    this.own = own;
+    this.dbPath = dbPath;
+    this.store = store;
+    this.autoHide = autoHide;
+  }
+  async apiProjects() {
+    const found2 = await this.own("GET", "/api/project?archived=true");
+    const list3 = Array.isArray(found2) ? found2 : Array.isArray(found2?.data) ? found2.data : [];
+    return list3.filter((project) => project && typeof project.id === "string" && !isInternal(project.id));
+  }
+  async rows() {
+    return withDatabase(this.dbPath(), (database) => all(database, `
+      select p.id, p.worktree, p.name, p.time_archived, p.time_active,
+        (select count(*) from session_v2 s where s.project_id = p.id) as sessions,
+        (select count(*) from session_v2 s where s.project_id = p.id and s.time_busy is not null) as active,
+        (select count(*) from automation a where a.project_id = p.id) as automations
+      from project p
+      order by (p.time_archived is not null), p.time_active desc, p.worktree collate nocase
+    `));
+  }
+  /** The database's rows and OpenCode's list, refusing to go on when they disagree. */
+  async verified() {
+    const [api, rows] = await Promise.all([this.apiProjects(), this.rows()]);
+    const known = new Set(rows.map((row) => String(row.id)));
+    const missing3 = api.filter((project) => !known.has(String(project.id)));
+    if (missing3.length > 0) throw new Error(`OpenCode's project list doesn't match its database at ${this.dbPath()}. Not changing anything`);
+    const listed = new Set(api.map((project) => String(project.id)));
+    return { api, rows: rows.filter((row) => listed.has(String(row.id))) };
+  }
+  async list() {
+    const { rows } = await this.verified();
+    return Promise.all(rows.map(async (row) => ({
+      id: String(row.id),
+      path: String(row.worktree),
+      name: row.name ? String(row.name) : "",
+      archived: row.time_archived !== null && row.time_archived !== void 0,
+      sessions: Number(row.sessions ?? 0),
+      active: Number(row.active ?? 0),
+      automations: Number(row.automations ?? 0),
+      missing: !await isDir(String(row.worktree)),
+      lastUsed: Number(row.time_active ?? 0)
+    })));
+  }
+  notify(id) {
+    return this.own("PATCH", `/api/project/${encodeURIComponent(id)}`, {}).then(() => {
+    }, () => {
+    });
+  }
+  archive(id, archived) {
+    return alone2(async () => {
+      if (typeof id !== "string" || id === "") throw new Error("Give the project's id, as projects.list returns it");
+      const { rows } = await this.verified();
+      if (!rows.some((project) => String(project.id) === id)) throw new Error("That project no longer exists");
+      const now = archived ? Date.now() : null;
+      await withDatabase(this.dbPath(), (database) => {
+        const found2 = get(database, "select id from project where id = ?", id);
+        if (!found2) throw new Error("That project isn't in OpenCode's database");
+        run2(database, "update project set time_archived = ? where id = ?", now, id);
+      });
+      await this.notify(id);
+      return { id, archived };
+    });
+  }
+  remove(id, options = {}) {
+    return alone2(async () => {
+      if (typeof id !== "string" || id === "") throw new Error("Give the project's id, as projects.list returns it");
+      const { rows } = await this.verified();
+      const project = rows.find((row) => String(row.id) === id);
+      if (!project) throw new Error("That project no longer exists");
+      const name = label(project);
+      const sessions2 = await this.sessionIDs(id);
+      const automations = await this.automationCount(id);
+      if (options.onlyEmpty === true && (sessions2.all.length > 0 || automations > 0)) {
+        throw new Error(`\u201C${name}\u201D now has ${sessions2.all.length} session${sessions2.all.length === 1 ? "" : "s"}${automations > 0 ? ` and ${automations} automation${automations === 1 ? "" : "s"}` : ""}. It wasn't deleted`);
+      }
+      if (automations > 0) throw new Error(`\u201C${name}\u201D still has ${automations} automation${automations === 1 ? "" : "s"}. Remove them first`);
+      if (sessions2.all.length > 0) {
+        const busyBefore = (await this.own("GET", "/api/session/active")).data ?? {};
+        if (sessions2.all.some((sessionID) => sessionID in busyBefore)) throw new Error(`A session in \u201C${name}\u201D is still working. Stop it first`);
+        let done = 0;
+        for (const sessionID of sessions2.roots) {
+          const busy = (await this.own("GET", "/api/session/active")).data ?? {};
+          if (sessions2.all.some((each) => each in busy)) throw new Error(`A session in \u201C${name}\u201D started working. Deleted ${done} of ${sessions2.roots.length} sessions; run Delete again when it stops`);
+          try {
+            await this.own("DELETE", `/api/session/${encodeURIComponent(sessionID)}`);
+            done++;
+          } catch (error) {
+            const message2 = error instanceof Error ? error.message : String(error);
+            if (/answered 404\b/.test(message2)) {
+              done++;
+              continue;
+            }
+            throw new Error(`Deleted ${done} of ${sessions2.roots.length} sessions before failing: ${message2}. Run Delete again to finish`);
+          }
+        }
+      }
+      await withDatabase(this.dbPath(), (database) => {
+        database.exec("PRAGMA foreign_keys = ON");
+        database.exec("BEGIN IMMEDIATE");
+        try {
+          const current = get(database, "select id, name, worktree from project where id = ?", id);
+          if (!current) throw new Error("That project no longer exists");
+          const left2 = all(database, "select id from session_v2 where project_id = ? limit 1", id);
+          if (left2.length > 0) throw new Error(`A new session appeared in \u201C${label(current)}\u201D while it was being deleted. Try again`);
+          const dependent = all(database, "select id from automation where project_id = ? limit 1", id);
+          if (dependent.length > 0) throw new Error(`A new automation appeared in \u201C${label(current)}\u201D while it was being deleted. Try again`);
+          run2(database, "delete from project where id = ?", id);
+          database.exec("COMMIT");
+        } catch (error) {
+          database.exec("ROLLBACK");
+          throw error;
+        }
+      });
+      return { id, name, sessions: sessions2.all.length };
+    });
+  }
+  /** Hides projects whose folder is gone, and brings them back if the folder returns. Never touches sessions or files. */
+  syncMissing() {
+    if (!this.store) return Promise.resolve({ hidden: [], shown: [] });
+    return alone2(async () => {
+      const enabled = await this.autoHide();
+      const { api, rows } = await this.verified();
+      const rowById = new Map(rows.map((row) => [String(row.id), row]));
+      const stored = await this.store.get(AUTO) ?? {};
+      const saved = {};
+      if (stored && typeof stored === "object") {
+        for (const [id, at] of Object.entries(stored)) if (Number.isFinite(Number(at))) saved[id] = Number(at);
+      }
+      const next = {};
+      const updates = [];
+      const hidden = [];
+      const shown = [];
+      for (const [id, at] of Object.entries(saved)) {
+        const row = rowById.get(id);
+        if (!row) continue;
+        const gone = !await isDir(String(row.worktree));
+        if (enabled && gone) {
+          if (row.time_archived === null || row.time_archived === void 0) {
+            const now = Date.now();
+            updates.push({ id, value: now });
+            next[id] = now;
+            hidden.push(id);
+          } else if (Number(row.time_archived) === at) {
+            next[id] = at;
+          }
+        } else if (row.time_archived !== null && row.time_archived !== void 0 && Number(row.time_archived) === at) {
+          updates.push({ id, value: null });
+          shown.push(id);
+        }
+      }
+      if (enabled) {
+        for (const project of api) {
+          const id = String(project.id);
+          if (next[id]) continue;
+          const row = rowById.get(id);
+          if (!row || row.time_archived !== null && row.time_archived !== void 0) continue;
+          if (await isDir(String(row.worktree))) continue;
+          const now = Date.now();
+          updates.push({ id, value: now });
+          next[id] = now;
+          hidden.push(id);
+        }
+      }
+      if (updates.length > 0) {
+        await withDatabase(this.dbPath(), (database) => {
+          database.exec("BEGIN IMMEDIATE");
+          try {
+            for (const update of updates) run2(database, "update project set time_archived = ? where id = ?", update.value, update.id);
+            database.exec("COMMIT");
+          } catch (error) {
+            database.exec("ROLLBACK");
+            throw error;
+          }
+        });
+        for (const update of updates) await this.notify(update.id);
+      }
+      const normalized = Object.fromEntries(Object.entries(next).sort(([a], [b]) => a.localeCompare(b)));
+      const was = Object.fromEntries(Object.entries(saved).sort(([a], [b]) => a.localeCompare(b)));
+      if (JSON.stringify(normalized) !== JSON.stringify(was)) await this.store.set(AUTO, normalized);
+      return { hidden, shown };
+    });
+  }
+  async automationCount(id) {
+    return withDatabase(this.dbPath(), (database) => Number(get(database, "select count(*) as n from automation where project_id = ?", id)?.n ?? 0));
+  }
+  async sessionIDs(id) {
+    return withDatabase(this.dbPath(), (database) => {
+      const rows = all(database, "select id, parent_id from session_v2 where project_id = ? order by id", id);
+      const ids = rows.map((row) => String(row.id));
+      const inProject = new Set(ids);
+      return { all: ids, roots: rows.filter((row) => !row.parent_id || !inProject.has(String(row.parent_id))).map((row) => String(row.id)) };
+    });
+  }
+};
+
 // src/snoozed.ts
-import { mkdtemp as mkdtemp2, readFile as readFile5, rm as rm2, stat as stat3, writeFile as writeFile3 } from "node:fs/promises";
+import { mkdtemp as mkdtemp2, readFile as readFile5, rm as rm2, stat as stat4, writeFile as writeFile3 } from "node:fs/promises";
 import { tmpdir as tmpdir5 } from "node:os";
-import { basename as basename6, dirname as dirname7, join as join10 } from "node:path";
+import { basename as basename7, dirname as dirname7, join as join11 } from "node:path";
 var MOST3 = 256 * 1024 * 1024;
 async function savedAccept(dir) {
   try {
@@ -4534,13 +5447,13 @@ async function savedTabs(dir) {
   }
 }
 async function stateOf(dir, keys) {
-  if (basename6(dirname7(dir)) !== "plugin-data") return null;
-  const database = join10(dir, "..", "..", "opencode.sqlite");
+  if (basename7(dirname7(dir)) !== "plugin-data") return null;
+  const database = join11(dir, "..", "..", "opencode.sqlite");
   let folder = "";
   try {
-    if ((await stat3(database)).size > MOST3) return null;
-    folder = await mkdtemp2(join10(tmpdir5(), "opopencode-"));
-    const copy = join10(folder, "app.sqlite");
+    if ((await stat4(database)).size > MOST3) return null;
+    folder = await mkdtemp2(join11(tmpdir5(), "opopencode-"));
+    const copy = join11(folder, "app.sqlite");
     await writeFile3(copy, await readFile5(database), { mode: 384 });
     const log = await readFile5(`${database}-wal`).catch((error) => {
       if (error.code === "ENOENT") return null;
@@ -4584,24 +5497,86 @@ async function query(path, sql) {
   }
 }
 
+// src/settings.ts
+var ON_LIMIT = ["wait", "switch", "stop"];
+var KEY4 = "settings";
+var compactable = (value) => value === null || Number.isInteger(value) && value >= COMPACT_K.least && value <= COMPACT_K.most;
+var lock4 = globalThis.__opopencode_settings ??= { last: Promise.resolve() };
+var alone3 = (work) => {
+  const next = lock4.last.catch(() => {
+  }).then(work);
+  lock4.last = next;
+  return next;
+};
+var Settings = class {
+  store;
+  options;
+  constructor(store, options = {}) {
+    this.store = store;
+    this.options = options ?? {};
+  }
+  async read() {
+    const saved = await this.store.get(KEY4) ?? {};
+    const fallback = this.options.onLimit === "stop" ? "stop" : "wait";
+    return {
+      autoHideMissing: saved.autoHideMissing !== false,
+      onLimit: ON_LIMIT.includes(saved.onLimit) ? saved.onLimit : fallback,
+      backup: typeof saved.backup === "string" ? saved.backup : null,
+      showLeft: saved.showLeft === true,
+      limitNudge: saved.limitNudge !== false,
+      cacheNotice: saved.cacheNotice !== false,
+      compactAt: saved.compactAt !== void 0 && compactable(saved.compactAt) ? saved.compactAt : COMPACT_K.usual,
+      noCredits: saved.noCredits === true,
+      checkDone: saved.checkDone === true
+    };
+  }
+  set(patch) {
+    if (patch === null || typeof patch !== "object" || Array.isArray(patch)) throw new Error("Settings have to be an object");
+    if ("autoHideMissing" in patch && typeof patch.autoHideMissing !== "boolean") throw new Error("autoHideMissing has to be true or false");
+    if ("onLimit" in patch && !ON_LIMIT.includes(patch.onLimit)) throw new Error("onLimit has to be wait, switch or stop");
+    if ("backup" in patch && patch.backup !== null && !(typeof patch.backup === "string" && /^[^/\s]+\/\S+$/.test(patch.backup))) throw new Error("backup has to be provider/model, or null");
+    if ("showLeft" in patch && typeof patch.showLeft !== "boolean") throw new Error("showLeft has to be true or false");
+    if ("limitNudge" in patch && typeof patch.limitNudge !== "boolean") throw new Error("limitNudge has to be true or false");
+    if ("cacheNotice" in patch && typeof patch.cacheNotice !== "boolean") throw new Error("cacheNotice has to be true or false");
+    if ("noCredits" in patch && typeof patch.noCredits !== "boolean") throw new Error("noCredits has to be true or false");
+    if ("checkDone" in patch && typeof patch.checkDone !== "boolean") throw new Error("checkDone has to be true or false");
+    if ("compactAt" in patch && !compactable(patch.compactAt)) throw new Error(`The Auto-compact limit has to be a whole number from ${COMPACT_K.least} to ${COMPACT_K.most}, in thousands of tokens`);
+    return alone3(async () => {
+      const saved = await this.store.get(KEY4) ?? {};
+      const next = { ...saved };
+      if ("autoHideMissing" in patch) next.autoHideMissing = patch.autoHideMissing;
+      if ("onLimit" in patch) next.onLimit = patch.onLimit;
+      if ("backup" in patch) next.backup = patch.backup;
+      if ("showLeft" in patch) next.showLeft = patch.showLeft;
+      if ("limitNudge" in patch) next.limitNudge = patch.limitNudge;
+      if ("cacheNotice" in patch) next.cacheNotice = patch.cacheNotice;
+      if ("noCredits" in patch) next.noCredits = patch.noCredits;
+      if ("checkDone" in patch) next.checkDone = patch.checkDone;
+      if ("compactAt" in patch) next.compactAt = patch.compactAt;
+      await this.store.set(KEY4, next);
+      return this.read();
+    });
+  }
+};
+
 // src/window.ts
-import { lstat as lstat2, mkdir as mkdir3, readdir as readdir2, readFile as readFile6, rm as rm3, stat as stat4, writeFile as writeFile4 } from "node:fs/promises";
-import { basename as basename7, dirname as dirname8, join as join11 } from "node:path";
+import { lstat as lstat2, mkdir as mkdir3, readdir as readdir2, readFile as readFile6, rm as rm3, stat as stat5, writeFile as writeFile4 } from "node:fs/promises";
+import { basename as basename8, dirname as dirname8, join as join12 } from "node:path";
 import { fileURLToPath as fileURLToPath4 } from "node:url";
 var ID = "opopencode";
-var exists = (path) => stat4(path).then(() => true, () => false);
+var exists = (path) => stat5(path).then(() => true, () => false);
 async function filesOf(folder) {
   const entries = await readdir2(folder, { recursive: true, withFileTypes: true }).catch(() => []);
   return new Map(await Promise.all(entries.filter((each) => each.isFile()).map(async (each) => {
-    const path = join11(each.parentPath, each.name);
+    const path = join12(each.parentPath, each.name);
     return [path.slice(folder.length + 1).replaceAll("\\", "/"), await readFile6(path)];
   })));
 }
 async function installWindow(dir, from = fileURLToPath4(new URL("../gui", import.meta.url))) {
-  if (basename7(dir) !== ID || basename7(dirname8(dir)) !== "plugin-data") return null;
+  if (basename8(dir) !== ID || basename8(dirname8(dir)) !== "plugin-data") return null;
   const data = dirname8(dirname8(dir));
-  if (!await exists(join11(data, "opencode.sqlite"))) return null;
-  const to = join11(data, "plugins", ID);
+  if (!await exists(join12(data, "opencode.sqlite"))) return null;
+  const to = join12(data, "plugins", ID);
   const before = await lstat2(to).catch(() => null);
   if (before?.isSymbolicLink()) return "same";
   const [wanted2, there] = [await filesOf(from), await filesOf(to)];
@@ -4610,25 +5585,26 @@ async function installWindow(dir, from = fileURLToPath4(new URL("../gui", import
   const extra = [...there.keys()].filter((name) => !wanted2.has(name));
   if (changed.length + extra.length === 0) return "same";
   for (const [name, bytes] of changed.sort(([a], [b]) => Number(a === "plugin.toml") - Number(b === "plugin.toml"))) {
-    await mkdir3(dirname8(join11(to, name)), { recursive: true });
-    await writeFile4(join11(to, name), bytes);
+    await mkdir3(dirname8(join12(to, name)), { recursive: true });
+    await writeFile4(join12(to, name), bytes);
   }
-  for (const name of extra) await rm3(join11(to, name), { force: true });
+  for (const name of extra) await rm3(join12(to, name), { force: true });
   return before === null ? "new" : "changed";
 }
 
 // src/skills.ts
 import { createHash as createHash6, randomUUID as randomUUID6 } from "node:crypto";
-import { lstat as lstat4, mkdir as mkdir5, readFile as readFile8, readdir as readdir4, rename as rename3, rm as rm5, stat as stat6, writeFile as writeFile6 } from "node:fs/promises";
-import { homedir as homedir12 } from "node:os";
-import { basename as basename9, dirname as dirname10, isAbsolute as isAbsolute3, join as join13, relative as relative6, resolve as resolve9, sep as sep3 } from "node:path";
+import { lstat as lstat4, mkdir as mkdir5, readFile as readFile8, readdir as readdir4, rename as rename3, rm as rm5, stat as stat7, writeFile as writeFile6 } from "node:fs/promises";
+import { homedir as homedir13 } from "node:os";
+import { basename as basename10, dirname as dirname10, isAbsolute as isAbsolute3, join as join14, relative as relative6, resolve as resolve10, sep as sep3 } from "node:path";
 
 // src/sync.ts
 import { createHash as createHash5, randomUUID as randomUUID5 } from "node:crypto";
-import { chmod as chmod2, copyFile as copyFile2, lstat as lstat3, mkdir as mkdir4, readdir as readdir3, readFile as readFile7, rename as rename2, rm as rm4, rmdir as rmdir2, stat as stat5, writeFile as writeFile5 } from "node:fs/promises";
-import { homedir as homedir11 } from "node:os";
-import { basename as basename8, dirname as dirname9, join as join12 } from "node:path";
+import { chmod as chmod2, copyFile as copyFile2, lstat as lstat3, mkdir as mkdir4, readdir as readdir3, readFile as readFile7, rename as rename2, rm as rm4, rmdir as rmdir2, stat as stat6, writeFile as writeFile5 } from "node:fs/promises";
+import { homedir as homedir12 } from "node:os";
+import { basename as basename9, dirname as dirname9, join as join13 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+var META = ".opopencode-skill.json";
 var MAX_FILE2 = 1024 * 1024;
 var MAX_ITEM = 4 * MAX_FILE2;
 var MAX_ENTRIES = 300;
@@ -4645,7 +5621,7 @@ var SECRET_WORD = "(key|token|secret|password|passwd|passphrase|authorization|cr
 var SECRET_NAME = new RegExp(`(^|[_\\-. ])(${SECRET_WORD}|auth|secrets|apikey)$`, "i");
 var SECRET_FLAG = new RegExp(`^--?[\\w-]*(${SECRET_WORD}|auth|header|env)$|^-[He]$`, "i");
 var KNOWN_KEY = /\b(sk-(?=[\w-]*\d)[\w-]{20,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xox[a-z]-[\w-]{10,}|AKIA[A-Z0-9]{16}|AIza[\w-]{30,}|ya29\.[\w-]{20,}|hf_\w{20,}|npm_[A-Za-z\d]{30,}|eyJ[\w-]{10,}\.eyJ[\w-]{10,})|-----BEGIN [A-Z ]*PRIVATE KEY/;
-var looksSecret = (text2) => KNOWN_KEY.test(text2) || /^(bearer|basic)\s|\b(bearer\s+[\w.-]{16}|authorization:)/i.test(text2) || /https?:\/\/[^/\s@]+@|:\/\/[^/\s:@]*:[^/\s@]+@/.test(text2) || new RegExp(`${SECRET_WORD}\\w*=\\S`, "i").test(text2) || /^--?[\w-]*(auth|header|env)=\S/i.test(text2) || (text2.match(/[\w+=-]{32,}/g) ?? []).some((run2) => /\d/.test(run2) && (/^[\da-f-]+$/i.test(run2) || /[a-z]/.test(run2) && /[A-Z]/.test(run2)));
+var looksSecret = (text2) => KNOWN_KEY.test(text2) || /^(bearer|basic)\s|\b(bearer\s+[\w.-]{16}|authorization:)/i.test(text2) || /https?:\/\/[^/\s@]+@|:\/\/[^/\s:@]*:[^/\s@]+@/.test(text2) || new RegExp(`${SECRET_WORD}\\w*=\\S`, "i").test(text2) || /^--?[\w-]*(auth|header|env)=\S/i.test(text2) || (text2.match(/[\w+=-]{32,}/g) ?? []).some((run3) => /\d/.test(run3) && (/^[\da-f-]+$/i.test(run3) || /[a-z]/.test(run3) && /[A-Z]/.test(run3)));
 var LITERALS = [
   /(?:api|access|private|secret)[_-]?key["']?\s*[=:]\s*["']?([^\s"'`,;)]{8,})/gi,
   /(?:token|secret|password|passwd|passphrase)["']?\s*[=:]\s*["']?([^\s"'`,;)]{8,})/gi,
@@ -4726,13 +5702,13 @@ function parseJsonc(text2) {
 }
 function spans(text2) {
   const clean = blank(text2);
-  const all = [];
+  const all2 = [];
   let depth = 0;
   let open = null;
   let close = -1;
   const finish = (at, comma) => {
     if (open === null) return;
-    all.push({ ...open, end: open.value + clean.slice(open.value, at).trimEnd().length, comma });
+    all2.push({ ...open, end: open.value + clean.slice(open.value, at).trimEnd().length, comma });
     open = null;
   };
   for (const { 0: part, index } of clean.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\],:]/g)) {
@@ -4747,19 +5723,19 @@ function spans(text2) {
     else if (part === ":" && open !== null) open.value = index + 1 + clean.slice(index + 1).search(/\S/);
     else if (open === null) open = { name: JSON.parse(part), start: index, value: 0, end: 0, comma: -1 };
   }
-  return { all, close };
+  return { all: all2, close };
 }
 function editJsonc(text2, key, value) {
   const expected = parseJsonc(text2);
   const line = text2.includes("\r\n") ? "\r\n" : "\n";
   const indent = /\n([ \t]+)"/.exec(text2)?.[1] ?? "  ";
   const body = JSON.stringify(value, null, indent)?.replaceAll("\n", `${line}${indent}`);
-  const { all, close } = spans(text2);
-  const at = all.findLastIndex((span) => span.name === key);
-  const found2 = all[at];
+  const { all: all2, close } = spans(text2);
+  const at = all2.findLastIndex((span) => span.name === key);
+  const found2 = all2[at];
   let result;
   if (value !== void 0) {
-    const last = all.at(-1);
+    const last = all2.at(-1);
     if (found2 !== void 0) result = text2.slice(0, found2.value) + body + text2.slice(found2.end);
     else {
       const comma = last !== void 0 && last.comma < 0;
@@ -4770,13 +5746,13 @@ function editJsonc(text2, key, value) {
     Object.defineProperty(expected, key, { value, enumerable: true, configurable: true, writable: true });
   } else {
     if (found2 === void 0) return text2;
-    const previous = all[at - 1];
+    const previous = all2[at - 1];
     const end = found2.comma < 0 ? found2.end : found2.comma + 1;
     const head = found2.comma < 0 && previous !== void 0 ? text2.slice(0, previous.comma) + text2.slice(previous.comma + 1, found2.start) : text2.slice(0, found2.start);
-    const alone2 = /\n[ \t]*$/.test(head) && /^[ \t]*\r?\n/.test(text2.slice(end));
-    result = alone2 ? head.replace(/[ \t]*$/, "") + text2.slice(end).replace(/^[ \t]*\r?\n/, "") : head + text2.slice(end);
+    const alone4 = /\n[ \t]*$/.test(head) && /^[ \t]*\r?\n/.test(text2.slice(end));
+    result = alone4 ? head.replace(/[ \t]*$/, "") + text2.slice(end).replace(/^[ \t]*\r?\n/, "") : head + text2.slice(end);
     delete expected[key];
-    if (all.filter((span) => span.name === key).length > 1) return editJsonc(result, key, void 0);
+    if (all2.filter((span) => span.name === key).length > 1) return editJsonc(result, key, void 0);
   }
   if (!isDeepStrictEqual(parseJsonc(result), expected)) throw new Error(`Couldn't change ${key} in the config safely`);
   return result;
@@ -4799,29 +5775,31 @@ var safeName = (name) => name.length <= 200 && !/^\.{1,2}$|[\\/:*?"<>|\u0000-\u0
 var safePath = (path) => path.length <= 400 && path.split("/").every(safeName);
 var PRIVATE_FILE = /^(\.env.*|.*\.(pem|key|p12|pfx)|credentials?(\..*)?|auth\.json|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa).*|\.ds_store|thumbs\.db|\.opopencode-.*)$/i;
 var PRIVATE_FOLDER = /^(\.git|node_modules|__pycache__|\.venv)$/i;
+var RECORD = /^skills\/[^/]+\/\.opopencode-skill\.json$/;
 var isPrivate2 = (path) => {
+  if (RECORD.test(path)) return false;
   const names = path.split("/");
   return PRIVATE_FILE.test(names.pop()) || names.some((name) => PRIVATE_FOLDER.test(name));
 };
-var FILE_KEY = /^(AGENTS\.md|(agents?|commands?)\/.+\.md|skills\/[^/]+\.md)$/;
+var FILE_KEY = /^(AGENTS\.md|(agents?|commands?)\/.+\.md|skills\/[^/]+\.md|skills\/[^/]+\/\.opopencode-skill\.json)$/;
 function validKey(key) {
   const [, kind, name] = /^(skill|file|config)\/([\s\S]+)$/.exec(key) ?? [];
   if (kind === "skill") return safeName(name) && !name.startsWith(".") && !PRIVATE_FOLDER.test(name);
-  if (kind === "file") return FILE_KEY.test(name) && safePath(name) && !isPrivate2(name);
+  if (kind === "file") return (!RECORD.test(name) || validKey(`skill/${name.split("/")[1]}`)) && FILE_KEY.test(name) && safePath(name) && !isPrivate2(name);
   return kind === "config" && name.length <= 100 && name !== "__proto__";
 }
 async function guard(root, path) {
   let at = root;
   for (const name of path.split("/")) {
-    at = join12(at, name);
+    at = join13(at, name);
     if ((await lstat3(at).catch(ifMissing(null)))?.isSymbolicLink()) throw new Error(`${path} goes through a link`);
   }
 }
 async function writeAtomic(path, content, mode) {
   await mkdir4(dirname9(path), { recursive: true });
-  const temporary2 = join12(dirname9(path), `.opopencode-${randomUUID5()}.tmp`);
+  const temporary2 = join13(dirname9(path), `.opopencode-${randomUUID5()}.tmp`);
   try {
-    const old = (await stat5(path).catch(ifMissing(null)))?.mode;
+    const old = (await stat6(path).catch(ifMissing(null)))?.mode;
     await writeFile5(temporary2, content, { mode: mode ?? 420 });
     if (old !== void 0) await chmod2(temporary2, old);
     for (let tries = 0; ; tries++) {
@@ -4830,7 +5808,7 @@ async function writeAtomic(path, content, mode) {
         return;
       } catch (error) {
         if (tries === 10 || !["EPERM", "EBUSY", "EACCES"].includes(error.code ?? "")) throw error;
-        await new Promise((resolve10) => setTimeout(resolve10, 50));
+        await new Promise((resolve11) => setTimeout(resolve11, 50));
       }
     }
   } finally {
@@ -4838,12 +5816,20 @@ async function writeAtomic(path, content, mode) {
   }
 }
 var running = globalThis.__opopencode_sync ??= { locks: /* @__PURE__ */ new Map(), owners: /* @__PURE__ */ new Set(), syncs: /* @__PURE__ */ new Map(), last: /* @__PURE__ */ new Map() };
+async function describes(folder, record) {
+  try {
+    const { files } = JSON.parse(String(record));
+    return plain2(files) && matchesInstalled(folder, files);
+  } catch {
+    return false;
+  }
+}
 var Sync = class {
   config;
   data;
   ask;
   /** `config` is OpenCode's config folder and `data` is the plugin's own, for its records and backups. */
-  constructor(config = configFolder(), data = join12(process.env.XDG_DATA_HOME || join12(homedir11(), ".local", "share"), "opencode", "opopencode"), ask2 = plugin) {
+  constructor(config = configFolder(), data = join13(process.env.XDG_DATA_HOME || join13(homedir12(), ".local", "share"), "opencode", "opopencode"), ask2 = plugin) {
     this.config = config;
     this.data = data;
     this.ask = ask2;
@@ -4874,10 +5860,10 @@ var Sync = class {
       await this.record(saved, scan2);
       const first2 = !saved.met.includes(theirs.id);
       const report = { changed: [], deleted: [], kept: [], skipped: [], missing: [] };
-      const backup = join12(this.data, "backups", `${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}-${randomUUID5().slice(0, 4)}`);
+      const backup = join13(this.data, "backups", `${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}-${randomUUID5().slice(0, 4)}`);
       let partial = more || scan2.config === null || theirs.skipped.some((each) => each.key === "config");
       const edits = /* @__PURE__ */ new Map();
-      for (const [key, { left = [], ...item2 }] of Object.entries(theirs.items)) {
+      for (const [key, { left: left2 = [], ...item2 }] of Object.entries(theirs.items).sort(([a], [b]) => Number(RECORD.test(a.slice(5))) - Number(RECORD.test(b.slice(5))))) {
         const mine = saved.items[key];
         const here = scan2.found.get(key);
         const name = key.slice(key.indexOf("/") + 1);
@@ -4933,7 +5919,7 @@ var Sync = class {
             }
             const local = here?.content();
             const value = !joins ? content : newer2(item2, mine) ? union(local, content, isPlugins([name])) : union(content, local, isPlugins([name]));
-            const seen = this.editConfig(scan2.config, name, value, left);
+            const seen = this.editConfig(scan2.config, name, value, left2);
             if (joins && seen !== item2.hash && (hashValue(value) !== item2.hash || !newer2(item2, mine))) edits.set(key, { ...item2, hash: seen, time: after2(Math.max(item2.time, mine.time)), origin: saved.id });
             else edits.set(key, { ...newer2(item2, mine) ? item2 : mine, ...seen === item2.hash ? {} : { seen } });
             continue;
@@ -4943,6 +5929,7 @@ var Sync = class {
             skip("it changed on the way");
             continue;
           }
+          if (RECORD.test(name) && !await describes(join13(this.config, dirname9(name)), files[""])) continue;
           if (await this.replace(saved, key, here?.hash, backup, files)) {
             this.end(saved, key, item2);
             report.changed.push(key);
@@ -4969,7 +5956,7 @@ var Sync = class {
   run(computer) {
     const busy = running.syncs.get(computer.url);
     if (busy !== void 0) return busy;
-    const run2 = this.both(computer).then(
+    const run3 = this.both(computer).then(
       (report) => {
         running.last.set(computer.name, { at: Date.now(), ...report });
         return report;
@@ -4979,8 +5966,8 @@ var Sync = class {
         throw error;
       }
     ).finally(() => running.syncs.delete(computer.url));
-    running.syncs.set(computer.url, run2);
-    return run2;
+    running.syncs.set(computer.url, run3);
+    return run3;
   }
   /** How the last round with each computer went, by its name. */
   status() {
@@ -5016,15 +6003,15 @@ var Sync = class {
     const light = news.filter((key) => !heavy.includes(key) && !refused(key));
     const calls = [...light.length > 0 || !theirs.met.includes(now.id) ? [{ keys: light, full: false }] : [], ...batches(heavy, now.items).map((keys) => ({ keys, full: true }))];
     const unread = now.skipped.filter((each) => each.key === "config");
-    const answers3 = [];
+    const answers2 = [];
     for (const [at, { keys, full }] of calls.entries()) {
       const state = { ...now, skipped: unread, items: Object.fromEntries(keys.map((key) => [key, now.items[key]])) };
-      answers3.push(await this.ask(computer, "sync.receive", { state, contents: full ? await this.content(keys) : {}, more: at < calls.length - 1 }, 6e4));
+      answers2.push(await this.ask(computer, "sync.receive", { state, contents: full ? await this.content(keys) : {}, more: at < calls.length - 1 }, 6e4));
     }
-    const sent = answers3.reduce((all, each) => ({ changed: [...all.changed, ...each.changed], deleted: [...all.deleted, ...each.deleted], kept: [...all.kept, ...each.kept], skipped: [...all.skipped, ...each.skipped], missing: [.../* @__PURE__ */ new Set([...all.missing, ...each.missing])] }), NONE);
+    const sent = answers2.reduce((all2, each) => ({ changed: [...all2.changed, ...each.changed], deleted: [...all2.deleted, ...each.deleted], kept: [...all2.kept, ...each.kept], skipped: [...all2.skipped, ...each.skipped], missing: [.../* @__PURE__ */ new Set([...all2.missing, ...each.missing])] }), NONE);
     const stayed = /* @__PURE__ */ new Map();
     const note = (list3, where) => {
-      for (const { key, why } of list3) if (!stayed.has(key)) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` });
+      for (const { key, why } of list3) if (!stayed.has(key) && !(RECORD.test(key.slice(5)) && stayed.has(`skill/${key.split("/")[2]}`))) stayed.set(key, { key, why: where === "" ? why : `${why} (${where})` });
     };
     note(now.skipped, "");
     note(theirs.skipped, `on ${computer.name}`);
@@ -5040,7 +6027,7 @@ var Sync = class {
     return next;
   }
   async load() {
-    const text2 = await readFile7(join12(this.data, "sync.json"), "utf8").catch(ifMissing(null));
+    const text2 = await readFile7(join13(this.data, "sync.json"), "utf8").catch(ifMissing(null));
     try {
       if (text2 !== null) return JSON.parse(text2);
     } catch {
@@ -5048,7 +6035,7 @@ var Sync = class {
     return { id: randomUUID5(), met: [], items: {}, pending: [] };
   }
   save(saved) {
-    return writeAtomic(join12(this.data, "sync.json"), JSON.stringify(saved), 384);
+    return writeAtomic(join13(this.data, "sync.json"), JSON.stringify(saved), 384);
   }
   /** Backs an item up and rewrites it, unless the user changed it since the round looked. */
   async replace(saved, key, seen, backup, files) {
@@ -5095,17 +6082,17 @@ var Sync = class {
     await this.addFile(scan2, "AGENTS.md");
     for (const folder of ["agent", "agents", "command", "commands"]) {
       const walk = async (path) => {
-        const info = await lstat3(join12(this.config, path)).catch(ifMissing(null));
+        const info = await lstat3(join13(this.config, path)).catch(ifMissing(null));
         if (info?.isSymbolicLink()) {
           for (const key of [`file/${path}`, ...Object.keys(saved.items).filter((each) => each.startsWith(`file/${path}/`))]) scan2.skipped.set(key, "its folder is a link");
           return;
         }
         if (!info?.isDirectory()) return this.addFile(scan2, path);
-        for (const entry of await readdir3(join12(this.config, path))) await walk(`${path}/${entry}`);
+        for (const entry of await readdir3(join13(this.config, path))) await walk(`${path}/${entry}`);
       };
       await walk(folder);
     }
-    const skills = join12(this.config, "skills");
+    const skills = join13(this.config, "skills");
     if ((await lstat3(skills).catch(ifMissing(null)))?.isSymbolicLink()) for (const key of ["skill/*", ...Object.keys(saved.items).filter((each) => /^(skill|file\/skills)\//.test(each))]) scan2.skipped.set(key, "the skills folder is a link");
     else for (const entry of await readdir3(skills, { withFileTypes: true }).catch(ifMissing([]))) {
       const key = `skill/${entry.name}`;
@@ -5114,46 +6101,51 @@ var Sync = class {
         continue;
       }
       if (!validKey(key)) continue;
+      const record = `skills/${entry.name}/${META}`;
       if (entry.isSymbolicLink()) {
-        scan2.skipped.set(key, "it is a link");
+        for (const each of [key, `file/${record}`]) scan2.skipped.set(each, "it is a link");
         continue;
       }
       await this.addSkill(scan2, entry.name);
+      const why = scan2.skipped.get(key);
+      if (scan2.found.has(key)) await this.addFile(scan2, record);
+      else if (why !== void 0) scan2.skipped.set(`file/${record}`, why);
+      else scan2.hollow.add(`file/${record}`);
     }
     await this.scanConfig(scan2, saved);
     return scan2;
   }
   async blank() {
-    return { found: /* @__PURE__ */ new Map(), skipped: /* @__PURE__ */ new Map(), hollow: /* @__PURE__ */ new Set(), config: null, gone: await stat5(this.config).catch(ifMissing(null)) === null };
+    return { found: /* @__PURE__ */ new Map(), skipped: /* @__PURE__ */ new Map(), hollow: /* @__PURE__ */ new Set(), config: null, gone: await stat6(this.config).catch(ifMissing(null)) === null };
   }
   /** One file or skill, looked at again. */
   async look(saved, key) {
     const scan2 = await this.blank();
     if (key.startsWith("file/")) await this.addFile(scan2, key.slice(5));
-    else if ((await lstat3(join12(this.config, "skills", key.slice(6))).catch(ifMissing(null)))?.isDirectory()) await this.addSkill(scan2, key.slice(6));
+    else if ((await lstat3(join13(this.config, "skills", key.slice(6))).catch(ifMissing(null)))?.isDirectory()) await this.addSkill(scan2, key.slice(6));
     return scan2;
   }
   async addFile(scan2, path) {
     const key = `file/${path}`;
     if (!validKey(key)) return;
-    const info = await lstat3(join12(this.config, path)).catch(ifMissing(null));
+    const info = await lstat3(join13(this.config, path)).catch(ifMissing(null));
     if (info === null) return;
     if (info.isSymbolicLink()) return void scan2.skipped.set(key, "it is a link");
     if (!info.isFile()) return;
     if (info.size > MAX_FILE2) return void scan2.skipped.set(key, "it is too large");
-    const bytes = await readFile7(join12(this.config, path));
+    const bytes = await readFile7(join13(this.config, path));
     if (leaks(bytes.toString("utf8"))) return void scan2.skipped.set(key, "it holds what looks like a key");
     scan2.found.set(key, { hash: hashFiles({ "": bytes }), mtime: info.mtimeMs, size: bytes.length, content: () => bytes.toString("base64") });
   }
   async addSkill(scan2, folder) {
     const key = `skill/${folder}`;
-    const skills = join12(this.config, "skills");
+    const skills = join13(this.config, "skills");
     const files = {};
     let size = 0;
     let mtime = 0;
     const walk = async (path) => {
-      mtime = Math.max(mtime, (await lstat3(join12(skills, folder, path))).mtimeMs);
-      for (const inside of await readdir3(join12(skills, folder, path), { withFileTypes: true })) {
+      mtime = Math.max(mtime, (await lstat3(join13(skills, folder, path))).mtimeMs);
+      for (const inside of await readdir3(join13(skills, folder, path), { withFileTypes: true })) {
         const name = path === "" ? inside.name : `${path}/${inside.name}`;
         if (inside.isDirectory() ? PRIVATE_FOLDER.test(inside.name) : isPrivate2(name)) continue;
         if (!safePath(name)) return `${name} has a name other systems refuse`;
@@ -5164,11 +6156,11 @@ var Sync = class {
           continue;
         }
         if (!inside.isFile()) continue;
-        const info = await lstat3(join12(skills, folder, name));
+        const info = await lstat3(join13(skills, folder, name));
         size += info.size;
         mtime = Math.max(mtime, info.mtimeMs);
         if (info.size > MAX_FILE2 || size > MAX_ITEM || Object.keys(files).length >= MAX_ENTRIES) return "it is too large";
-        files[name] = await readFile7(join12(skills, folder, name));
+        files[name] = await readFile7(join13(skills, folder, name));
         if (leaks(files[name].toString("utf8"))) return `${name} holds what looks like a key`;
       }
     };
@@ -5180,7 +6172,7 @@ var Sync = class {
     const files = [];
     try {
       for (const name of ["opencode.json", "opencode.jsonc"]) {
-        const path = join12(this.config, name);
+        const path = join13(this.config, name);
         const info = await lstat3(path).catch(ifMissing(null));
         if (info === null) continue;
         if (info.isSymbolicLink()) throw new Error("it is a link");
@@ -5210,11 +6202,11 @@ var Sync = class {
     scan2.config = files;
   }
   /** Changes one key in the texts to be written, and says what this computer then shares of it. */
-  editConfig(files, key, shared4, left) {
-    if (files.length === 0) files.push({ path: join12(this.config, "opencode.jsonc"), text: "{}\n", original: "", values: {} });
+  editConfig(files, key, shared4, left2) {
+    if (files.length === 0) files.push({ path: join13(this.config, "opencode.jsonc"), text: "{}\n", original: "", values: {} });
     const file = files.findLast((each) => Object.hasOwn(each.values, key)) ?? files.at(-1);
     const held2 = Object.hasOwn(file.values, key) ? share(key, file.values[key]).held : [];
-    const theirs = left.map((each) => ({ ...each, value: find(file.values, each.path) })).filter(({ path, value: value2 }) => value2 !== void 0 && !held2.some((each) => isDeepStrictEqual(each.path, path)));
+    const theirs = left2.map((each) => ({ ...each, value: find(file.values, each.path) })).filter(({ path, value: value2 }) => value2 !== void 0 && !held2.some((each) => isDeepStrictEqual(each.path, path)));
     const whole = held2.filter((each) => each.whole);
     const only = (own) => own.length > 0 ? restore(isPlugins([key]) ? [] : {}, own) : void 0;
     const value = shared4 !== void 0 ? restore(shared4, [...held2, ...theirs]) : only(whole);
@@ -5230,7 +6222,7 @@ var Sync = class {
     for (const file of files) {
       if (file.original !== "") {
         await mkdir4(backup, { recursive: true });
-        await copyFile2(file.path, join12(backup, basename8(file.path)));
+        await copyFile2(file.path, join13(backup, basename9(file.path)));
       }
       await writeAtomic(file.path, file.text);
     }
@@ -5242,16 +6234,16 @@ var Sync = class {
   async keep(backup, key) {
     const place = this.place(key);
     for (const path of await this.files(place)) {
-      await mkdir4(dirname9(join12(backup, path)), { recursive: true });
-      await copyFile2(join12(this.config, path), join12(backup, path));
+      await mkdir4(dirname9(join13(backup, path)), { recursive: true });
+      await copyFile2(join13(this.config, path), join13(backup, path));
     }
   }
   /** Every file at a place, private ones too. */
   async files(place) {
-    const info = await lstat3(join12(this.config, place)).catch(ifMissing(null));
+    const info = await lstat3(join13(this.config, place)).catch(ifMissing(null));
     if (info?.isFile()) return [place];
     if (!info?.isDirectory()) return [];
-    return (await Promise.all((await readdir3(join12(this.config, place))).filter((name) => !PRIVATE_FOLDER.test(name)).map((name) => this.files(`${place}/${name}`)))).flat();
+    return (await Promise.all((await readdir3(join13(this.config, place))).filter((name) => !PRIVATE_FOLDER.test(name)).map((name) => this.files(`${place}/${name}`)))).flat();
   }
   /** Makes an item hold exactly these files, apart from the private ones, which are this computer's own. */
   async writeFiles(key, files) {
@@ -5262,10 +6254,12 @@ var Sync = class {
     await guard(this.config, place);
     for (const path of await this.files(place)) {
       if (wanted2.has(path) || isPrivate2(path.slice(place.length + 1) || path)) continue;
-      await rm4(join12(this.config, path));
-      for (let folder = dirname9(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname9(folder)) if (!await rmdir2(join12(this.config, folder)).then(() => true, () => false)) break;
+      await rm4(join13(this.config, path));
+      if (RECORD.test(path)) await rmdir2(join13(this.config, dirname9(path))).catch(() => {
+      });
+      for (let folder = dirname9(path); key.startsWith("skill/") && folder.length >= place.length; folder = dirname9(folder)) if (!await rmdir2(join13(this.config, folder)).then(() => true, () => false)) break;
     }
-    for (const [name, bytes] of Object.entries(files)) await writeAtomic(join12(this.config, at(name)), bytes);
+    for (const [name, bytes] of Object.entries(files)) await writeAtomic(join13(this.config, at(name)), bytes);
   }
 };
 function checked(input) {
@@ -5286,17 +6280,17 @@ function wanted(there, here, first2) {
   }).map(([key]) => key);
 }
 function batches(keys, items) {
-  const all = [];
+  const all2 = [];
   let size = Infinity;
   for (const key of keys) {
     if (size + items[key].size > MAX_ITEM) {
-      all.push([]);
+      all2.push([]);
       size = 0;
     }
-    all.at(-1).push(key);
+    all2.at(-1).push(key);
     size += items[key].size;
   }
-  return all;
+  return all2;
 }
 function decode(key, content) {
   const entries = key.startsWith("skill/") ? plain2(content) ? Object.entries(content) : [] : [["", content]];
@@ -5313,7 +6307,6 @@ function decode(key, content) {
 }
 
 // src/skills.ts
-var META = ".opopencode-skill.json";
 var MAX_FILES_PER_SKILL = 100;
 var MAX_BYTES_PER_FILE = 1024 * 1024;
 var MAX_BYTES_PER_SKILL = 4 * 1024 * 1024;
@@ -5580,7 +6573,7 @@ function decodeTree(raw) {
   if (tree.length > MAX_TREE_ENTRIES) throw new Error("That repository has too many files to list.");
   return tree.map((item2) => {
     if (!plain3(item2) || typeof item2["path"] !== "string" || typeof item2["type"] !== "string") throw new Error("GitHub sent something unexpected.");
-    return { path: item2["path"], type: item2["type"], mode: typeof item2["mode"] === "string" ? item2["mode"] : "100644" };
+    return { path: item2["path"], type: item2["type"], mode: typeof item2["mode"] === "string" ? item2["mode"] : "100644", ...typeof item2["sha"] === "string" ? { sha: item2["sha"] } : {} };
   });
 }
 function packageDir(path) {
@@ -5615,13 +6608,13 @@ function findRepoSkills(source, entries) {
     return true;
   });
 }
-function matchesRepoPath(dir, path, all) {
+function matchesRepoPath(dir, path, all2) {
   if (path === "") return true;
   const skillDir = packageDir(path);
   if (skillDir !== null) return dir === skillDir;
   if (dir === path) return true;
   if (dir !== "" && (dir.startsWith(`${path}/`) || path.startsWith(`${dir}/`))) return true;
-  if (dir === "") return !all.some((other) => other.dir !== "" && (other.dir === path || other.dir.startsWith(`${path}/`) || path.startsWith(`${other.dir}/`)));
+  if (dir === "") return !all2.some((other) => other.dir !== "" && (other.dir === path || other.dir.startsWith(`${path}/`) || path.startsWith(`${other.dir}/`)));
   return false;
 }
 function locateSkillFiles(source, entries, skillId, folder) {
@@ -5686,18 +6679,18 @@ function within2(root, path) {
   const rel = relative6(root, path);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute3(rel);
 }
-function unreachable(label, error) {
+function unreachable(label2, error) {
   const name = error?.name;
-  if (name === "TimeoutError" || name === "AbortError") return new Trouble(`${label} took too long to answer`, "Try again in a moment.", true);
-  return new Trouble(`Couldn't reach ${label}`, "Check your network connection and try again.", true);
+  if (name === "TimeoutError" || name === "AbortError") return new Trouble(`${label2} took too long to answer`, "Try again in a moment.", true);
+  return new Trouble(`Couldn't reach ${label2}`, "Check your network connection and try again.", true);
 }
 var PROJECT_CONFIGS = ["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"];
 var GLOBAL_CONFIGS = ["config.json", "opencode.json", "opencode.jsonc"];
-var ruled = (global, project) => [...[...project].reverse(), ...[...global].reverse()].flatMap((doc) => doc.policies);
+var ruled2 = (global, project) => [...[...project].reverse(), ...[...global].reverse()].flatMap((doc) => doc.policies);
 async function configDocs(folder, names, strict) {
   const docs = [];
   for (const rel of names) {
-    const path = join13(folder, ...rel.split("/"));
+    const path = join14(folder, ...rel.split("/"));
     const info = await lstat4(path).catch(() => null);
     if (info === null) continue;
     try {
@@ -5726,14 +6719,14 @@ async function scan(root) {
     const children = [];
     for (const name of (await readdir4(item2.dir).catch(() => [])).sort(compareLex)) {
       if (name.startsWith(".") || FOLDERS.test(name)) continue;
-      const path = join13(item2.dir, name);
+      const path = join14(item2.dir, name);
       const own = await lstat4(path).catch(() => null);
-      const info = own?.isSymbolicLink() ? await stat6(path).catch(() => null) : own;
+      const info = own?.isSymbolicLink() ? await stat7(path).catch(() => null) : own;
       if (info) children.push({ name, path, folder: info.isDirectory(), link: item2.link || own.isSymbolicLink() });
     }
     const skill = children.find((child2) => !child2.folder && child2.name === "SKILL.md");
     if (skill) {
-      found2.push({ id: basename9(item2.dir), file: skill.path, link: skill.link });
+      found2.push({ id: basename10(item2.dir), file: skill.path, link: skill.link });
       continue;
     }
     for (const child2 of children) {
@@ -5748,7 +6741,7 @@ async function upward(folder, home2) {
   const out = [];
   for (let at = folder; at !== home2 && dirname10(at) !== at; at = dirname10(at)) {
     out.push(at);
-    if (await lstat4(join13(at, ".git")).catch(() => null) !== null) break;
+    if (await lstat4(join14(at, ".git")).catch(() => null) !== null) break;
   }
   return out.reverse();
 }
@@ -5767,7 +6760,7 @@ async function readTextFile(path, limit) {
   return readFile8(path, "utf8").catch(() => null);
 }
 async function readMeta(dir) {
-  const text2 = await readTextFile(join13(dir, META), 64 * 1024);
+  const text2 = await readTextFile(join14(dir, META), 64 * 1024);
   if (text2 === null) return null;
   let value;
   try {
@@ -5776,7 +6769,7 @@ async function readMeta(dir) {
     return null;
   }
   if (!plain3(value)) return null;
-  const { source, skillId, name, commit, ref, files, installedAt } = value;
+  const { source, skillId, name, commit, ref, folder, files, installedAt } = value;
   if (typeof source !== "string" || !validSource(source) || typeof skillId !== "string" || !validSkillName(skillId) || typeof name !== "string" || !validSkillName(name) || typeof commit !== "string" || !OID.test(commit) || !plain3(files)) return null;
   if (ref !== void 0 && (typeof ref !== "string" || !validRef(ref))) return null;
   const hashes = {};
@@ -5784,12 +6777,20 @@ async function readMeta(dir) {
     if (!isSafeRelPath(path) || typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) return null;
     hashes[path] = hash;
   }
-  return { source, skillId, name, commit, ...ref === void 0 ? {} : { ref }, files: hashes, installedAt: typeof installedAt === "number" ? installedAt : 0 };
+  return { source, skillId, name, commit, ...ref === void 0 ? {} : { ref }, ...typeof folder === "string" ? { folder } : {}, files: hashes, installedAt: typeof installedAt === "number" ? installedAt : 0 };
 }
+async function stampOf(path) {
+  const info = await lstat4(path).catch(() => null);
+  if (!info?.isDirectory()) return info === null ? "" : `${info.ino} ${info.size} ${info.mtimeMs}`;
+  const names = (await readdir4(path)).filter((name) => !FOLDERS.test(name)).sort(compareLex);
+  return JSON.stringify(await Promise.all(names.map(async (name) => [name, await stampOf(join14(path, name))])));
+}
+var CHANGED = "It was changed meanwhile, so it was left alone. Try again.";
+var locate = (meta, entries) => (meta.folder === void 0 ? null : locateSkillFiles(meta.source, entries, meta.skillId, meta.folder)) ?? locateSkillFiles(meta.source, entries, meta.skillId);
 async function matchesInstalled(dir, expected) {
   const actual = {};
   const walk = async (rel) => {
-    const full = rel === "" ? dir : join13(dir, ...rel.split("/"));
+    const full = rel === "" ? dir : join14(dir, ...rel.split("/"));
     const info = await lstat4(full).catch(() => null);
     if (info === null || info.isSymbolicLink()) return false;
     if (info.isDirectory()) {
@@ -5815,7 +6816,7 @@ async function matchesInstalled(dir, expected) {
 }
 async function writeAtomic2(path, text2) {
   await mkdir5(dirname10(path), { recursive: true });
-  const temporary2 = join13(dirname10(path), `.opopencode-${randomUUID6()}.tmp`);
+  const temporary2 = join14(dirname10(path), `.opopencode-${randomUUID6()}.tmp`);
   try {
     await writeFile6(temporary2, text2);
     for (let tries = 0; ; tries++) {
@@ -5832,6 +6833,7 @@ async function writeAtomic2(path, text2) {
     });
   }
 }
+var placing = globalThis.__opopencode_placing ??= { last: Promise.resolve() };
 var Skills = class {
   config;
   project;
@@ -5844,7 +6846,7 @@ var Skills = class {
   /** One switch is written at a time, so two can't overwrite each other. */
   switching = Promise.resolve();
   constructor(options) {
-    this.home = options.home ?? process.env.OPENCODE_TEST_HOME ?? homedir12();
+    this.home = options.home ?? process.env.OPENCODE_TEST_HOME ?? homedir13();
     this.discover = options.discover;
     this.gh = options.gh ?? (async (path) => JSON.parse(await must("gh", ["api", path], { timeout: TIMEOUT_MS })));
     this.config = options.config;
@@ -5911,7 +6913,7 @@ var Skills = class {
     const files = ["SKILL.md", ...located.files.filter((file) => file !== "SKILL.md").sort(compareLex)];
     return { name, skillId: entry.skillId, source: entry.source, commit, description: parseFrontmatter(skillMd)[1] ?? "", skillMd, files };
   }
-  /** Downloads into a hidden staging folder and moves it into place; an existing skill is never overwritten. */
+  /** Downloads into a hidden staging folder and moves it into place. An existing skill is only overwritten when told to. */
   async install(input = {}) {
     const entry = parseEntry(input.entry);
     if (!validSource(entry.source)) throw new Error(`Invalid skill source \u201C${entry.source}\u201D.`);
@@ -5921,16 +6923,19 @@ var Skills = class {
     const scope = input.scope === "global" || input.scope === "project" ? input.scope : null;
     if (scope === null) throw new Error("Choose whether to install the skill for everyone or for this project.");
     const project = scope === "project" ? await this.findProject(input.project, true) : null;
-    const root = await this.installRoot(scope, project);
+    const old = input.replace === true ? (await this.installed({ scope, project })).findLast((each) => each.name === name) : void 0;
+    if (old?.meta) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
+    const before = old === void 0 ? void 0 : { path: old.path, stamp: await stampOf(old.path) };
+    const root = old === void 0 ? await this.installRoot(scope, project) : dirname10(old.path);
     await mkdir5(root, { recursive: true }).catch((error) => {
       throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`);
     });
-    if (await lstat4(join13(root, name)).catch(() => null) !== null) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
+    if (old?.path !== join14(root, name) && await lstat4(join14(root, name)).catch(() => null) !== null) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
     const commit = await this.resolveRevision(entry.source, entry.ref);
     const entries = await this.tree(entry.source, commit);
     const located = locateSkillFiles(entry.source, entries, entry.skillId);
     if (located === null) throw new Error(`Couldn't find SKILL.md for \u201C${entry.skillId}\u201D in ${entry.source}.`);
-    return this.writeSkill(entry, name, scope, project, root, commit, located);
+    return this.writeSkill(entry, name, scope, project, root, commit, located, before);
   }
   /** Installs every skill in a GitHub repository URL or `owner/repo`. Existing skills are left alone. */
   async installRepo(input = {}) {
@@ -5959,7 +6964,7 @@ var Skills = class {
       const key = asciiLower(name);
       if (names.has(key)) throw new Error(`Several packages in ${parsed.source} would install to ${name}.`);
       names.add(key);
-      const final = join13(root, name);
+      const final = join14(root, name);
       const existing = await lstat4(final).catch(() => null);
       if (existing !== null) {
         const meta = existing.isDirectory() && !existing.isSymbolicLink() ? await readMeta(final) : null;
@@ -5996,16 +7001,16 @@ var Skills = class {
           files: item2.files,
           installedAt: Date.now()
         };
-        await writeFile6(join13(item2.staging, META), JSON.stringify(meta, null, 2));
+        await writeFile6(join14(item2.staging, META), JSON.stringify(meta, null, 2));
       }
       const done = [];
       try {
         for (const item2 of prepared) {
-          await this.place(root, item2.target.name, item2.staging, false);
+          await this.place(root, item2.target.name, item2.staging);
           done.push(item2.target.name);
         }
       } catch (error) {
-        for (const name of done) await rm5(join13(root, name), { recursive: true, force: true }).catch(() => {
+        for (const name of done) await rm5(join14(root, name), { recursive: true, force: true }).catch(() => {
         });
         throw error;
       }
@@ -6038,7 +7043,7 @@ var Skills = class {
     for (const [name, at] of skills) {
       const off = isSkillOff(rules2, name);
       if (!at.listed && !off) continue;
-      const meta = at.own && basename9(at.file) === "SKILL.md" ? await readMeta(dirname10(at.file)) : null;
+      const meta = at.own && basename10(at.file) === "SKILL.md" ? await readMeta(dirname10(at.file)) : null;
       out.set(name, {
         name,
         description: at.description ?? parseFrontmatter(await readTextFile(at.file, MAX_BYTES_PER_FILE) ?? "")[1] ?? "",
@@ -6074,7 +7079,7 @@ var Skills = class {
       ...this.ownRoots("global", null).map((root) => ({ root, scope: "global" })),
       ...project === null ? [] : this.ownRoots("project", project).map((root) => ({ root, scope: "project" }))
     ];
-    const compat = [".claude", ".agents"].flatMap((folder) => [this.home, ...above].map((base2, index) => ({ root: join13(base2, folder, "skills"), scope: index === 0 ? "global" : "project" })));
+    const compat = [".claude", ".agents"].flatMap((folder) => [this.home, ...above].map((base2, index) => ({ root: join14(base2, folder, "skills"), scope: index === 0 ? "global" : "project" })));
     const parents = above.filter((folder) => folder !== project).flatMap((folder) => this.ownRoots("project", folder).map((root) => ({ root, scope: "project" })));
     const out = /* @__PURE__ */ new Map();
     for (const [list3, mine] of [[compat, false], [parents, false], [own, true]]) {
@@ -6088,9 +7093,9 @@ var Skills = class {
     }
     for (const skill of await this.discover?.(project) ?? []) {
       const virtual = skill.path.startsWith("skill://");
-      if (!virtual && await stat6(skill.path).catch(() => null) === null) continue;
+      if (!virtual && await stat7(skill.path).catch(() => null) === null) continue;
       const known = out.get(skill.id);
-      const same2 = known !== void 0 && resolve9(known.file) === resolve9(skill.path);
+      const same2 = known !== void 0 && resolve10(known.file) === resolve10(skill.path);
       out.set(skill.id, {
         file: skill.path,
         listed: true,
@@ -6108,8 +7113,11 @@ var Skills = class {
     const updates = [];
     const errors = [];
     const heads = /* @__PURE__ */ new Map();
-    for (const { name, scope, meta } of await this.installed(input)) {
-      if (meta === null) continue;
+    const trees = /* @__PURE__ */ new Map();
+    const named = await this.named();
+    for (const { name, scope, path, single, meta: recorded } of await this.installed(input)) {
+      const meta = recorded ?? (scope === "global" && !single ? named.get(name) : void 0);
+      if (meta === void 0) continue;
       let head;
       try {
         const key = `${meta.source}\0${meta.ref ?? ""}`;
@@ -6123,9 +7131,56 @@ var Skills = class {
         errors.push({ name, error: messageOf(error) });
         continue;
       }
+      if (recorded === null) {
+        try {
+          if (await this.adopt(path, meta, head, trees)) continue;
+        } catch (error) {
+          errors.push({ name, error: messageOf(error) });
+          continue;
+        }
+      }
       if (head !== meta.commit) updates.push({ name, scope, source: meta.source, from: meta.commit, to: head });
     }
     return { updates, errors };
+  }
+  /** Sources that `npx skills` wrote down, for skills that were copied here without a record. Their `commit` is empty: what is installed isn't known. */
+  async named() {
+    const out = /* @__PURE__ */ new Map();
+    let lock5;
+    try {
+      lock5 = JSON.parse(await readTextFile(join14(this.home, ".agents", ".skill-lock.json"), MAX_BYTES_PER_FILE) ?? "null");
+    } catch {
+      return out;
+    }
+    for (const [name, each] of Object.entries(plain3(lock5) && plain3(lock5["skills"]) ? lock5["skills"] : {})) {
+      if (!plain3(each) || each["sourceType"] !== "github" || typeof each["source"] !== "string" || !validSource(each["source"]) || !validSkillName(name) || typeof each["skillPath"] !== "string") continue;
+      const folder = packageDir(each["skillPath"]);
+      const skillId = folder ? folder.slice(folder.lastIndexOf("/") + 1) : name;
+      const ref = each["ref"];
+      if (validSkillName(skillId)) out.set(name, { source: each["source"], skillId, name, commit: "", ...typeof ref === "string" && validRef(ref) ? { ref } : {}, ...folder === null ? {} : { folder }, files: {}, installedAt: 0 });
+    }
+    return out;
+  }
+  /** Records the source of a skill that is the same, file for file, as the one there at `commit`. False when it isn't. */
+  async adopt(dir, meta, commit, trees) {
+    const key = `${meta.source}\0${commit}`;
+    if (!trees.has(key)) trees.set(key, this.tree(meta.source, commit));
+    const entries = await trees.get(key);
+    const located = locate(meta, entries);
+    if (located === null) throw new Error(`Couldn't find SKILL.md for \u201C${meta.skillId}\u201D in ${meta.source}.`);
+    const shas = new Map(entries.map((entry) => [entry.path, entry.sha]));
+    const files = {};
+    for (const rel of located.files) {
+      const path = join14(dir, ...rel.split("/"));
+      const info = await lstat4(path).catch(() => null);
+      if (!info?.isFile() || info.size > MAX_BYTES_PER_FILE) return false;
+      const bytes = await readFile8(path);
+      if (createHash6("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex") !== shas.get(located.prefix === "" ? rel : `${located.prefix}/${rel}`)) return false;
+      files[rel] = sha256(bytes);
+    }
+    if (!await matchesInstalled(dir, files)) return false;
+    await writeAtomic2(join14(dir, META), JSON.stringify({ ...meta, commit, files, installedAt: Date.now() }, null, 2));
+    return true;
   }
   /** The skills in OpenCode's own folders, with what was recorded when this plugin installed them. */
   async installed(input) {
@@ -6135,8 +7190,8 @@ var Skills = class {
       for (const root of this.ownRoots(scope, project)) {
         if ((await lstat4(root).catch(() => null))?.isSymbolicLink()) continue;
         for (const { id, file, link } of await scan(root)) {
-          const dir = dirname10(file);
-          if (!link) out.push({ name: id, scope, dir, meta: basename9(file) === "SKILL.md" ? await readMeta(dir) : null });
+          const single = basename10(file) !== "SKILL.md" || dirname10(file) === root;
+          if (!link) out.push({ name: id, scope, path: single ? file : dirname10(file), single, meta: single ? null : await readMeta(dirname10(file)) });
         }
       }
     }
@@ -6151,23 +7206,25 @@ var Skills = class {
     const force = input.force === true;
     const names = Array.isArray(input.names) ? input.names.filter((name) => typeof name === "string") : null;
     if (names !== null && names.length === 0) return result;
-    const candidates = (await this.installed(input)).filter((each) => names === null || names.includes(each.name));
+    const named = await this.named();
+    const candidates = (await this.installed(input)).filter((each) => names === null || names.includes(each.name)).map((each) => ({ ...each, meta: each.meta ?? (each.scope === "global" && !each.single ? named.get(each.name) ?? null : null) }));
     const targets = [];
     if (names === null) {
       for (const candidate of candidates) if (candidate.meta !== null) targets.push({ ...candidate, meta: candidate.meta });
     } else {
       for (const name of names) {
-        const found2 = candidates.find((candidate) => candidate.name === name && candidate.meta !== null);
+        const found2 = candidates.findLast((candidate) => candidate.name === name && candidate.meta !== null);
         if (found2?.meta) targets.push({ ...found2, meta: found2.meta });
-        else if (candidates.some((candidate) => candidate.name === name)) result.failures.push({ name, error: `${name} has no recorded source, so it can't be updated.` });
+        else if (candidates.some((candidate) => candidate.name === name)) result.failures.push({ name, error: `${name} has no recorded source, so it can't be updated. Find it under Skills and choose Replace.` });
         else result.failures.push({ name, error: `No installed skill is named \u201C${name}\u201D.` });
       }
     }
     const heads = /* @__PURE__ */ new Map();
     for (const target of targets) {
-      const { name, dir, meta } = target;
-      const root = dirname10(dir);
+      const { name, path, meta } = target;
+      const root = dirname10(path);
       try {
+        const before = { path, stamp: await stampOf(path) };
         const key = `${meta.source}\0${meta.ref ?? ""}`;
         let pending = heads.get(key);
         if (pending === void 0) {
@@ -6180,17 +7237,17 @@ var Skills = class {
           continue;
         }
         const entries = await this.tree(meta.source, commit);
-        const located = locateSkillFiles(meta.source, entries, meta.skillId);
+        const located = locate(meta, entries);
         if (located === null) throw new Error(`Couldn't find SKILL.md for \u201C${meta.skillId}\u201D in ${meta.source}.`);
         const staged = await this.stage(meta.source, commit, name, meta.skillId, located, root);
         let keep = false;
         try {
-          if (!force && !await matchesInstalled(dir, meta.files)) {
+          if (!force && !await matchesInstalled(path, meta.files) && !await matchesInstalled(path, staged.files)) {
             result.conflicts.push(name);
             continue;
           }
-          await writeFile6(join13(staged.staging, META), JSON.stringify({ source: meta.source, skillId: meta.skillId, name, commit, ...meta.ref === void 0 ? {} : { ref: meta.ref }, files: staged.files, installedAt: Date.now() }, null, 2));
-          await this.place(root, name, staged.staging, true);
+          await writeFile6(join14(staged.staging, META), JSON.stringify({ source: meta.source, skillId: meta.skillId, name, commit, ...meta.ref === void 0 ? {} : { ref: meta.ref }, ...meta.folder === void 0 ? {} : { folder: located.prefix }, files: staged.files, installedAt: Date.now() }, null, 2));
+          await this.place(root, name, staged.staging, before);
           keep = true;
           result.updated.push(name);
         } finally {
@@ -6215,7 +7272,7 @@ var Skills = class {
       for (const { id, file, link } of await scan(root)) {
         if (id !== name) continue;
         if (link || linked) throw new Error(`\u201C${name}\u201D is a link; remove it yourself.`);
-        const target = basename9(file) === "SKILL.md" ? dirname10(file) : file;
+        const target = basename10(file) === "SKILL.md" ? dirname10(file) : file;
         if (!within2(root, target)) continue;
         await rm5(target, { recursive: true, force: true });
         removed = true;
@@ -6242,7 +7299,7 @@ var Skills = class {
     const project = await this.findProject(input.project, input.scope === "project");
     const global = await configDocs(this.config, GLOBAL_CONFIGS, true);
     const local = project === null ? [] : await configDocs(project, PROJECT_CONFIGS, true);
-    const fresh = (folder) => ({ path: join13(folder, "opencode.json"), text: "{}\n", policies: [] });
+    const fresh = (folder) => ({ path: join14(folder, "opencode.json"), text: "{}\n", policies: [] });
     if (global.length === 0) global.push(fresh(this.config));
     if (project !== null && local.length === 0) local.push(fresh(project));
     const docs = [...global, ...local];
@@ -6250,20 +7307,20 @@ var Skills = class {
     for (const doc of docs) doc.policies = doc.policies.filter((rule3) => !(isRule(rule3) && rule3.action === "skill.use" && eqIgnoreAsciiCase(rule3.resource, name)));
     const rule2 = { action: "skill.use", resource: name, effect: on ? "allow" : "deny" };
     const target = (input.scope === "project" ? local : global).at(-1);
-    if (!on || isSkillOff(ruled(global, local), name)) target.policies.push(rule2);
-    if (isSkillOff(ruled(global, local), name) === on && target !== global.at(-1)) global.at(-1).policies.push(rule2);
+    if (!on || isSkillOff(ruled2(global, local), name)) target.policies.push(rule2);
+    if (isSkillOff(ruled2(global, local), name) === on && target !== global.at(-1)) global.at(-1).policies.push(rule2);
     for (const [at, doc] of docs.entries()) {
       if (JSON.stringify(doc.policies) !== before[at]) await writeAtomic2(doc.path, editJsonc(doc.text, "policies", doc.policies.length === 0 ? void 0 : doc.policies));
     }
     return { name, off: !on };
   }
   async rules(project) {
-    return ruled(await configDocs(this.config, GLOBAL_CONFIGS, false), project === null ? [] : await configDocs(project, PROJECT_CONFIGS, false));
+    return ruled2(await configDocs(this.config, GLOBAL_CONFIGS, false), project === null ? [] : await configDocs(project, PROJECT_CONFIGS, false));
   }
   /** The two folder names OpenCode reads. */
   ownRoots(scope, project) {
-    const base2 = scope === "global" ? this.config : join13(project, ".opencode");
-    return [join13(base2, "skills"), join13(base2, "skill")];
+    const base2 = scope === "global" ? this.config : join14(project, ".opencode");
+    return [join14(base2, "skills"), join14(base2, "skill")];
   }
   /** Never into a linked folder: the files would land in whatever it points at, such as `~/.agents`. */
   async installRoot(scope, project) {
@@ -6278,8 +7335,8 @@ var Skills = class {
       return null;
     }
     if (typeof given !== "string" || !isAbsolute3(given)) throw new Error("Project folder must be an absolute path.");
-    const folder = resolve9(given);
-    const info = await stat6(folder).catch(() => null);
+    const folder = resolve10(given);
+    const info = await stat7(folder).catch(() => null);
     if (info?.isDirectory() !== true) {
       if (required) throw new Error("That project folder doesn't exist.");
       return null;
@@ -6305,11 +7362,11 @@ var Skills = class {
   async repoSkills(source, ref, path) {
     const commit = await this.resolveRevision(source, ref);
     const entries = await this.tree(source, commit);
-    const all = findRepoSkills(source, entries);
-    const skills = path === "" ? all : all.filter(({ dir }) => matchesRepoPath(dir, path, all));
-    return { commit, entries, all, skills };
+    const all2 = findRepoSkills(source, entries);
+    const skills = path === "" ? all2 : all2.filter(({ dir }) => matchesRepoPath(dir, path, all2));
+    return { commit, entries, all: all2, skills };
   }
-  async writeSkill(entry, name, scope, project, root, commit, located) {
+  async writeSkill(entry, name, scope, project, root, commit, located, old) {
     const staged = await this.stage(entry.source, commit, name, entry.skillId, located, root);
     try {
       const description = parseFrontmatter(staged.skillMd)[1] ?? "";
@@ -6322,8 +7379,8 @@ var Skills = class {
         files: staged.files,
         installedAt: Date.now()
       };
-      await writeFile6(join13(staged.staging, META), JSON.stringify(meta, null, 2));
-      await this.place(root, name, staged.staging, false);
+      await writeFile6(join14(staged.staging, META), JSON.stringify(meta, null, 2));
+      await this.place(root, name, staged.staging, old);
       const off = isSkillOff(await this.rules(project), name);
       return { name, description, scope, source: entry.source, commit, managed: true, off, own: true, from: "" };
     } finally {
@@ -6375,7 +7432,7 @@ var Skills = class {
     await mkdir5(root, { recursive: true }).catch((error) => {
       throw new Error(`Couldn't create the skills folder: ${messageOf(error)}`);
     });
-    const staging = join13(root, `.opopencode-staging-${randomUUID6()}`);
+    const staging = join14(root, `.opopencode-staging-${randomUUID6()}`);
     await mkdir5(staging, { recursive: true });
     try {
       const files = {};
@@ -6386,13 +7443,13 @@ var Skills = class {
         if (status !== 200) throw new Error(`Downloading ${rel} from GitHub answered HTTP ${status}.`);
         total += body.byteLength;
         if (total > MAX_BYTES_PER_SKILL) throw new Error(`Skill \u201C${name}\u201D is larger than ${MAX_BYTES_PER_SKILL / (1024 * 1024)} MiB.`);
-        const dst = resolve9(staging, ...rel.split("/"));
+        const dst = resolve10(staging, ...rel.split("/"));
         if (!within2(staging, dst) || !isSafeRelPath(rel)) throw new Error(`Refusing unsafe file path \u201C${rel}\u201D.`);
         await mkdir5(dirname10(dst), { recursive: true });
         await writeFile6(dst, body);
         files[rel] = sha256(body);
       }
-      const markdown = await readFile8(join13(staging, "SKILL.md")).catch(() => null);
+      const markdown = await readFile8(join14(staging, "SKILL.md")).catch(() => null);
       if (markdown === null) throw new Error(`The download for \u201C${skillId}\u201D has no SKILL.md.`);
       return { staging, files, skillMd: markdown.toString("utf8") };
     } catch (error) {
@@ -6401,13 +7458,21 @@ var Skills = class {
       throw error;
     }
   }
-  async place(root, name, staging, replace) {
-    const final = join13(root, name);
+  /** `old` is what it takes the place of, as it was when that was decided. */
+  place(root, name, staging, old) {
+    const done = placing.last.then(() => this.swap(root, name, staging, old));
+    placing.last = done.catch(() => {
+    });
+    return done;
+  }
+  async swap(root, name, staging, old) {
+    const final = join14(root, name);
+    if (old !== void 0 && await stampOf(old.path) !== old.stamp) throw new Error(CHANGED);
     const existing = await lstat4(final).catch(() => null);
-    if (existing !== null && !replace) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
+    if (existing !== null && old?.path !== final) throw new Error(`A skill named \u201C${name}\u201D is already installed. Update it or remove it first.`);
     if (existing?.isSymbolicLink()) throw new Error(`\u201C${name}\u201D is a link; remove it yourself.`);
     if (existing !== null && !existing.isDirectory()) throw new Error(`A file named \u201C${name}\u201D is in the way.`);
-    const backup = join13(root, `.opopencode-old-${randomUUID6()}`);
+    const backup = join14(root, `.opopencode-old-${randomUUID6()}`);
     let moved = false;
     try {
       if (existing !== null) {
@@ -6423,16 +7488,17 @@ var Skills = class {
       }
       if (moved) await rm5(backup, { recursive: true, force: true }).catch(() => {
       });
+      else if (old !== void 0) await rm5(old.path, { force: true });
     } catch (error) {
       throw new Error(`Couldn't place \u201C${name}\u201D: ${messageOf(error)}`);
     }
   }
-  async get(url, label, limit) {
+  async get(url, label2, limit) {
     let response;
     try {
       response = await fetch(url, { headers: { "user-agent": USER_AGENT, accept: "application/json, text/plain, */*" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
     } catch (error) {
-      throw unreachable(label, error);
+      throw unreachable(label2, error);
     }
     if (response.status !== 200) {
       await response.body?.cancel().catch(() => {
@@ -6444,7 +7510,7 @@ var Skills = class {
     if (Number.isFinite(length) && length > limit) {
       await response.body?.cancel().catch(() => {
       });
-      throw new Error(`${label} sent more than ${limit} bytes.`);
+      throw new Error(`${label2} sent more than ${limit} bytes.`);
     }
     if (!response.body) return { status: response.status, body: new Uint8Array() };
     const reader2 = response.body.getReader();
@@ -6458,13 +7524,13 @@ var Skills = class {
         if (total > limit) {
           await reader2.cancel().catch(() => {
           });
-          throw new Error(`${label} sent more than ${limit} bytes.`);
+          throw new Error(`${label2} sent more than ${limit} bytes.`);
         }
         chunks.push(value);
       }
     } catch (error) {
       if (error instanceof Error && / sent more than /.test(error.message)) throw error;
-      throw unreachable(label, error);
+      throw unreachable(label2, error);
     } finally {
       reader2.releaseLock();
     }
@@ -6472,9 +7538,9 @@ var Skills = class {
   }
 };
 var LINE = 200;
-var denied = (rules2, id) => (Array.isArray(rules2) ? rules2 : []).findLast((rule2) => wildcard(rule2.action, "skill") && wildcard(rule2.resource, id))?.effect === "deny";
+var effectOf = (rules2, action, resource) => (Array.isArray(rules2) ? rules2 : []).findLast((rule2) => wildcard(rule2.action, action) && wildcard(rule2.resource, resource))?.effect;
 function skillTool(ctx) {
-  const all = async () => {
+  const all2 = async () => {
     const found2 = await ctx.skill.list();
     return found2?.data ?? found2;
   };
@@ -6489,7 +7555,7 @@ function skillTool(ctx) {
     description: load,
     async describe(agent) {
       const rules2 = await rulesOf(agent);
-      const lines = (await all()).filter((skill) => skill.description !== void 0 && skill.autoinvoke !== false && !denied(rules2, skill.id)).sort((a, b) => compareLex(a.id, b.id)).map((skill) => {
+      const lines = (await all2()).filter((skill) => skill.description !== void 0 && skill.autoinvoke !== false && effectOf(rules2, "skill", skill.id) !== "deny").sort((a, b) => compareLex(a.id, b.id)).map((skill) => {
         const text2 = skill.description.replace(/\s+/g, " ").trim();
         return `- ${skill.id}: ${text2.length > LINE ? `${text2.slice(0, LINE).trimEnd()}\u2026` : text2}`;
       });
@@ -6500,7 +7566,7 @@ ${lines.join("\n")}`;
     },
     input: { type: "object", properties: { id: { type: "string", description: "The skill's id" } }, required: ["id"], additionalProperties: false },
     async execute(input, call) {
-      const skill = (await all()).find((each) => each.id === input.id);
+      const skill = (await all2()).find((each) => each.id === input.id);
       if (skill === void 0) throw new Error(`No skill is called ${input.id}, or it is turned off.`);
       await ctx.permission.assert({ sessionID: call.sessionID, agent: call.agent, action: "skill", resources: [skill.id], save: [skill.id], metadata: { opopencode: true }, source: { type: "tool", messageID: call.messageID, id: call.id } });
       return { content: await modelOutput(skill) };
@@ -6512,10 +7578,10 @@ async function modelOutput(skill) {
   if (skill.path.startsWith("skill://")) return [...head, "</skill_content>"].join("\n");
   const folder = dirname10(skill.path);
   const files = [];
-  if (basename9(skill.path) === "SKILL.md") {
+  if (basename10(skill.path) === "SKILL.md") {
     const entries = await readdir4(folder, { recursive: true, withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
-      const path = join13(entry.parentPath, entry.name);
+      const path = join14(entry.parentPath, entry.name);
       if (entry.isFile() && entry.name !== "SKILL.md" && entry.name !== META && !relative6(folder, path).split(sep3).some((part) => FOLDERS.test(part))) files.push(path);
     }
   }
@@ -6533,10 +7599,76 @@ async function modelOutput(skill) {
   ].join("\n");
 }
 
+// src/subagent.ts
+var SHOWN3 = 12;
+var ABOUT = [
+  "Start another agent in a child session, on any model the user has in OpenCode, also of another provider.",
+  'It always runs in the background: the call returns its sessionID at once, and a `<background-result kind="subagent">` message reaches you when it is done. Don\'t wait, poll or do its work meanwhile: go on with something else, or end your turn.',
+  "A new one knows nothing of this chat, so put all it needs in the prompt."
+].join("\n");
+function modelFor(models, wanted2) {
+  const [name, effort, ...more] = wanted2.split("#").map((each) => each.trim());
+  if (more.length > 0) throw new Error(`${wanted2} names more than one effort. Write provider/model#effort`);
+  const names = models.map((model) => `${model.providerID}/${model.id}`);
+  if (!names.includes(name)) {
+    const words = name.toLowerCase().split(/[^a-z0-9.]+/).filter(Boolean);
+    const near = words.length === 0 ? [] : names.filter((each) => words.every((word) => each.toLowerCase().includes(word)));
+    if (near.length > 0) throw new Error(`No model is called ${name}. Those with that in their name: ${near.slice(0, SHOWN3).join(", ")}${near.length > SHOWN3 ? `, and ${near.length - SHOWN3} more` : ""}`);
+  }
+  const { providerID, id, variant } = pickModel(models, null, name, effort || void 0);
+  return `${providerID}/${id}${variant ? `#${variant}` : ""}`;
+}
+var because = (error) => {
+  throw new Error(error?.error?.feedback || error?.feedback || error?.message || "The user did not allow this subagent");
+};
+function subagentTool(ctx) {
+  const all2 = async (domain) => {
+    const found2 = await domain.list();
+    return found2?.data ?? found2;
+  };
+  const startable = async (agent) => {
+    const agents = await all2(ctx.agent);
+    const rules2 = agents.find((each) => each.id === (agent ?? "build"))?.permissions;
+    return agents.filter((each) => each.mode !== "primary" && !each.hidden).map((each) => ({ ...each, effect: effectOf(rules2, "subagent", each.id) }));
+  };
+  return {
+    name: "subagent",
+    description: ABOUT,
+    async describe(agent) {
+      const lines = (await startable(agent)).filter((each) => each.effect !== "deny").map((each) => `- ${each.id}: ${(each.description ?? "Only when the user asks for it.").replace(/\s+/g, " ").trim()}`).sort();
+      return lines.length === 0 ? ABOUT : `${ABOUT}
+Agents:
+${lines.join("\n")}`;
+    },
+    input: object({
+      agent: text("Which of the agents listed above. A name that is not there is most likely a model: pick a fitting agent, and name the model in `model`"),
+      description: text("The task in 3 to 5 words, shown to the user"),
+      prompt: text("The task"),
+      model: text("Only when the user asked for a certain model: provider/model, or provider/model#effort. With a part of the name, the answer lists the models that have it. Default: the agent's own model, or else yours"),
+      sessionID: text("Only to send more to a subagent you started: the sessionID it was given")
+    }, ["agent", "description", "prompt"]),
+    async execute(input, call) {
+      const own = (await ctx.tool.list()).find((each) => each.id === "subagent");
+      if (own === void 0) throw new Error("OpenCode's subagent tool is off");
+      const { model, sessionID, ...task } = { ...input, model: input.model?.trim(), sessionID: input.sessionID?.trim() };
+      const order = { ...task, ...model ? { model: modelFor(await all2(ctx.model), model) } : {}, ...sessionID ? { sessionID } : {} };
+      const asks = call.metadata?.askFirst && (await startable(call.agent)).find((each) => each.id === input.agent)?.effect === "allow";
+      const going = () => {
+        if (call.signal?.aborted) throw new Error("Stopped");
+      };
+      going();
+      if (asks) await assert(ctx, call, "subagent", [input.agent], order).catch(because);
+      going();
+      return { content: (await own.execute(order, { ...call, progress: async () => {
+      } }).catch(because)).content };
+    }
+  };
+}
+
 // src/updates.ts
 import { spawn as spawn4 } from "node:child_process";
 import { readFile as readFile9 } from "node:fs/promises";
-import { basename as basename10, join as join14 } from "node:path";
+import { basename as basename11, join as join15 } from "node:path";
 import { fileURLToPath as fileURLToPath5 } from "node:url";
 var UPDATE_METHODS = ["updates.list", "updates.start", "updates.startAll", "updates.status", "updates.state", "updates.opencode", "updates.plugin"];
 var shared3 = globalThis.__opopencode_updates ??= { jobs: /* @__PURE__ */ new Map(), remotes: /* @__PURE__ */ new Map(), pulling: /* @__PURE__ */ new Map() };
@@ -6571,7 +7703,7 @@ async function defaultLatest(version, channel) {
   return typeof data?.version === "string" ? data.version : null;
 }
 function opencodeCommand() {
-  const name = basename10(process.execPath).toLowerCase();
+  const name = basename11(process.execPath).toLowerCase();
   return /^opencode(?:-server)?(?:\.exe)?$/.test(name) ? process.execPath : "opencode";
 }
 function updateHandlers(ctx, computers, options = {}) {
@@ -6581,7 +7713,7 @@ function updateHandlers(ctx, computers, options = {}) {
   const askFn = options.ask ?? ask;
   const pluginFn = options.plugin ?? plugin;
   const now = options.now ?? Date.now;
-  const sleep = options.sleep ?? ((ms) => new Promise((resolve10) => setTimeout(resolve10, ms)));
+  const sleep = options.sleep ?? ((ms) => new Promise((resolve11) => setTimeout(resolve11, ms)));
   const pollMs = options.pollMs ?? 1e3;
   const restartTimeoutMs = options.restartTimeoutMs ?? 12e4;
   const upgradeTimeoutMs = options.upgradeTimeoutMs ?? 10 * 6e4;
@@ -6633,7 +7765,7 @@ function updateHandlers(ctx, computers, options = {}) {
   }
   async function readPluginVersion() {
     try {
-      const parsed = JSON.parse(await readFile9(join14(pluginDir, "package.json"), "utf8"));
+      const parsed = JSON.parse(await readFile9(join15(pluginDir, "package.json"), "utf8"));
       return typeof parsed?.version === "string" ? parsed.version : "unknown";
     } catch {
       return "unknown";
@@ -6793,9 +7925,9 @@ function updateHandlers(ctx, computers, options = {}) {
       return /can't be reached/.test(message(error)) ? "unreachable" : "unknown";
     }
   }
-  async function needsConfirm(all) {
-    const checks = await Promise.all(all.map(async (computer) => ({ name: computer.name, active: await activeOn(computer) })));
-    return checks.filter((each) => each.active === "unknown" || typeof each.active === "number" && each.active > 0).map((each) => ({ name: each.name, sessions: typeof each.active === "number" ? each.active : null }));
+  async function needsConfirm(all2) {
+    const checks2 = await Promise.all(all2.map(async (computer) => ({ name: computer.name, active: await activeOn(computer) })));
+    return checks2.filter((each) => each.active === "unknown" || typeof each.active === "number" && each.active > 0).map((each) => ({ name: each.name, sessions: typeof each.active === "number" ? each.active : null }));
   }
   function explain2(error, name) {
     const text2 = message(error);
@@ -6947,8 +8079,8 @@ ${line}`;
   }
   async function list3(input) {
     const refresh = input?.refresh === true;
-    const all = await computers.list();
-    return Promise.all(all.map(async (computer) => {
+    const all2 = await computers.list();
+    return Promise.all(all2.map(async (computer) => {
       const [infoR, activeR, stateR] = await Promise.allSettled([
         askFn(computer, "GET", "/api/info", void 0, 8e3),
         activeOn(computer),
@@ -7000,11 +8132,11 @@ ${line}`;
   }
   async function startAll(input) {
     const choice2 = choiceOf(input?.choice);
-    const all = await computers.list();
-    const confirm = await needsConfirm(all);
+    const all2 = await computers.list();
+    const confirm = await needsConfirm(all2);
     if (confirm.length > 0 && input?.confirmed !== true) return { started: [], needsConfirm: confirm };
-    for (const computer of all) startJob(computer, choice2);
-    return { started: all.map((computer) => computer.name), needsConfirm: [] };
+    for (const computer of all2) startJob(computer, choice2);
+    return { started: all2.map((computer) => computer.name), needsConfirm: [] };
   }
   function status() {
     const jobs = {};
@@ -7020,6 +8152,20 @@ ${line}`;
     "updates.opencode": async () => startOpenCode(),
     "updates.plugin": async () => pullPlugin()
   };
+}
+
+// src/title.ts
+var UNNAMED = /^New session - \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
+var titleOf = (text2) => text2.replace(/\s+/g, " ").trim().slice(0, 60);
+async function nameSession(ctx, sessionID) {
+  const unnamed = async () => {
+    const found2 = await ctx.session.get({ sessionID });
+    return UNNAMED.test((found2?.data ?? found2)?.title ?? "");
+  };
+  if (!await unnamed()) return;
+  const messages = await ctx.session.context({ sessionID });
+  const title = titleOf((messages?.data ?? messages).find((message2) => message2.type === "user")?.text ?? "");
+  if (title !== "" && await unnamed()) await ctx.session.update({ sessionID, title });
 }
 
 // src/todo.ts
@@ -7041,17 +8187,23 @@ var addTodo = (ctx) => ctx.tool.transform((editor) => editor.add({
 
 // src/index.ts
 var GUIDANCE = `Never add co-author trailers, "generated with" footers or other agent credits to commits or pull requests.`;
+var KEEP_ALIVE = "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK";
+var GIT = String.raw`\bgit\s+(?:-[Cc]\s+\S+\s+|-(?![Cc]\s)\S+\s+)*`;
+var WITH = String.raw`\b[^|;&\n]*\s`;
 var RISKY = [
-  [/\brm\s+(-\w*[rf]\w*\s+)+|Remove-Item\b.*-Recurse|\brd\s+\/s|\brmdir\s+\/s/i, "Deletes files or folders for good."],
-  [/\bgit\s+push\b.*(--force|-f\b)/i, "Overwrites history on the remote."],
-  [/\bgit\s+(reset\s+--hard|clean\s+-\w*f|checkout\s+--\s|restore\s)/i, "Throws away uncommitted changes."],
+  [/(?<![\w-])rm\s(?:[^|;&\n]*\s)?-(?:\w*[rf]\w*|-recursive|-force)(?![\w-])|\bfind\b[^|;&\n]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|Remove-Item\b.*-Recurse|\brd\s+\/s|\brmdir\s+\/s/i, "Deletes files or folders for good."],
+  [new RegExp(String.raw`${GIT}push${WITH}(?:--force|--mirror\b|-\w*f\w*(?![\w-])|\+\S)`, "i"), "Overwrites history on the remote."],
+  [new RegExp(String.raw`${GIT}push${WITH}(?:--delete\b|-d\b|:\S)`, "i"), "Deletes a branch or tag on the remote."],
+  [new RegExp(String.raw`${GIT}(?:reset${WITH}--hard|clean${WITH}-(?:\w*f|-force)|checkout${WITH}(?:--\s|\.(?!\S))|(?:checkout|switch)${WITH}(?:-f\b|--force\b|--discard-changes\b)|restore\s|stash\s+(?:drop|clear)\b)`, "i"), "Throws away uncommitted changes."],
+  // Not `-d`, which git refuses for work that is nowhere else.
+  [new RegExp(String.raw`${GIT}branch${WITH}-(?:\w*D|-delete\s+--force|-force\s+--delete)\b`), "Deletes a branch, also one that isn't merged."],
   [/\b(curl|wget|iwr|irm)\b.*\|\s*(ba|z)?sh\b|\biex\b/i, "Runs a script straight from the internet."],
   [/\b(npm|pnpm|yarn|cargo)\s+publish\b/i, "Publishes a package for everyone."],
   [/\bdrop\s+(table|database)\b/i, "Deletes a database or table."]
 ];
 var riskOf = (command) => RISKY.find(([pattern]) => pattern.test(command))?.[1];
-function limitWarning(providerID, all = knownLimits(), model) {
-  const windows2 = windowsOf(limitsOf(providerID, all), model).filter((window2) => window2.used >= 90 || window2.used >= 20 && (window2.ahead ?? 0) >= 10);
+function limitWarning(providerID, all2 = knownLimits(), model) {
+  const windows2 = windowsOf(limitsOf(providerID, all2), model).filter((window2) => window2.used >= 90 || window2.used >= 20 && (window2.ahead ?? 0) >= 10);
   if (windows2.length === 0) return null;
   return `Usage limit notice: ${windows2.map((window2) => inWords(window2)).join("; ")}. Keep doing the task fully, but prefer focused reads over large dumps and avoid repeated retries.`;
 }
@@ -7091,6 +8243,11 @@ var methods = [
   "sessions.close",
   "sessions.snoozed",
   "window.install",
+  "projects.list",
+  "projects.archive",
+  "projects.remove",
+  "settings.get",
+  "settings.set",
   "move.send",
   "move.places",
   "move.look",
@@ -7138,31 +8295,62 @@ var index_default = {
       const { program, env } = wrap(spec2, process.platform === "win32" ? process.env.COMSPEC || "C:\\Windows\\System32\\cmd.exe" : "/bin/sh");
       return { shell: program, env };
     };
-    const moves = new Moves({ computers, store: ctx.storage, own: ownServer(), choice: async (sessionID) => {
-      const { auto, lock: lock3 } = await switches.get({ sessionID });
-      return { auto, lock: lock3 };
+    const api = ownServer();
+    const config = () => api("GET", `/api/config?location[directory]=${encodeURIComponent(cwd)}`);
+    const settings = new Settings(ctx.storage, ctx.options ?? {});
+    const stopLimit = await limitModels(ctx, async () => (await settings.read()).compactAt, config);
+    const moves = new Moves({ computers, store: ctx.storage, own: api, choice: async (sessionID) => {
+      const { auto, lock: lock5 } = await switches.get({ sessionID });
+      return { auto, lock: lock5 };
     }, choose: (sessionID, choice2) => switches.set({ sessionID, ...choice2 }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {
     }) });
-    const tools = [...baseTools(ctx, computers, limits2, held2), closeSessionTool(ctx, computers), ...moveTools(ctx, moves), ...lspTools(ctx)];
+    const projects = new Projects({
+      own: api,
+      store: ctx.storage,
+      dbPath: () => databasePath(process.env, ctx.app?.channel ?? "prod"),
+      autoHide: async () => (await settings.read()).autoHideMissing
+    });
+    const syncProjects = () => {
+      if (ctx.app) void projects.syncMissing().catch(() => {
+      });
+    };
+    const syncTimer = ctx.app ? setInterval(syncProjects, 6e4) : null;
+    syncTimer?.unref?.();
+    syncProjects();
+    const lsp = languageTools(ctx);
+    await ctx.tool.hook("execute.before", lsp.before);
+    await ctx.tool.hook("execute.after", lsp.after);
+    const tools = [...baseTools(ctx, computers, limits2, held2), ...moreTools(ctx, computers), ...moveTools(ctx, moves), ...lsp.tools];
     await addTools(ctx, tools);
     await addTodo(ctx);
-    await ctx.session.hook("context", (event) => {
-      event.system.push({ type: "text", text: GUIDANCE });
+    const guidance = async () => (await settings.read()).noCredits ? GUIDANCE : "";
+    await ctx.session.hook("context", async (event) => {
+      if (event.model.providerID in KINDS) {
+        offerCode(event);
+        void nameSession(ctx, event.sessionID).catch(() => {
+        });
+      }
+      const text2 = await guidance();
+      if (text2) event.system.push({ type: "text", text: text2 });
     });
-    const told = /* @__PURE__ */ new Map();
+    const told2 = /* @__PURE__ */ new Map();
     await ctx.session.hook("experimental.step", async (event) => {
       if (!event.first) return;
       void limits2().catch(() => {
       });
+      if (!(await settings.read()).limitNudge) return;
       const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => null);
       const provider = session?.model?.providerID ?? session?.data?.model?.providerID;
       const model = session?.model?.id ?? session?.data?.model?.id;
       const warning = provider === void 0 ? null : limitWarning(provider, void 0, model);
       const level = warning === null ? "" : windowsOf(limitsOf(provider), model).map((window2) => `${window2.label}${window2.used >= 90}`).join();
-      if (warning === null || told.get(event.sessionID) === level) return;
-      told.set(event.sessionID, level);
+      if (warning === null || told2.get(event.sessionID) === level) return;
+      told2.set(event.sessionID, level);
       event.messages.push({ text: warning, description: "Told the agent about your usage limit" });
     });
+    const askCheck = checkBeforeDone(ctx, api, async () => (await settings.read()).checkDone);
+    await ctx.session.hook("experimental.idle", (event) => askCheck(event).catch(() => {
+    }));
     await ctx.session.hook("retry", async (event) => {
       const body = event.error?.response?.body;
       if (typeof body === "string") {
@@ -7171,25 +8359,41 @@ var index_default = {
         } catch {
         }
       }
-      if ((ctx.options?.onLimit ?? "wait") !== "wait" || !isLimitError(event.error.message)) return;
+      const { onLimit, backup } = await settings.read();
+      if (onLimit === "stop" || !isLimitError(event.error.message)) return;
       const now = Date.now();
-      let reset = resetOf(limitsOf(event.model.providerID, await limits2(true)), now, event.model.id);
+      await limits2(true).catch(() => {
+      });
+      const known = knownLimits();
+      let reset = resetOf(limitsOf(event.model.providerID, known), now, event.model.id);
       if (reset === null && event.model.providerID === "claude-agent" && typeof event.error.retryAfterMs === "number") reset = now + event.error.retryAfterMs;
+      if (onLimit === "switch" && backup !== null) {
+        const switched = await (async () => {
+          const [session, models] = (await Promise.all([ctx.session.get({ sessionID: event.sessionID }), ctx.model.list()])).map((found2) => found2?.data ?? found2);
+          const next = backupFor(backup, [event.model, session.model], models, (id) => limitsOf(id, known));
+          if (next !== null) await ctx.session.switchModel({ sessionID: event.sessionID, model: next });
+          return next !== null;
+        })().catch(() => false);
+        if (switched) {
+          event.decision = { retry: true, delay: 0 };
+          return;
+        }
+      }
       if (reset !== null) event.decision = { retry: true, delay: reset - Date.now() + 6e4 };
     });
     const askUser = async (sessionID, title, fields) => {
       const form = await ctx.session.form.create({ sessionID, title, fields, metadata: { kind: "question", opopencode: true } });
-      return new Promise((resolve10) => answers2.set(form.id ?? form.data?.id, resolve10));
+      return new Promise((resolve11) => answers.set(form.id ?? form.data?.id, resolve11));
     };
-    const own = commands({ ask: askUser, limits: limits2, switches, computers, moves });
+    const own = commands({ ask: askUser, limits: limits2, showLeft: async () => (await settings.read()).showLeft, switches, computers, moves });
     await ctx.command.transform((editor) => {
       for (const each of own) editor.add(each);
     });
     await ctx.permission.hook("evaluate", (event) => switches.evaluate(event, riskOf));
-    const lent = [...tools, skillTool(ctx)];
+    const lent = [...tools, skillTool(ctx), subagentTool(ctx)];
     const host = {
       cwd,
-      instructions: GUIDANCE,
+      instructions: guidance,
       tools: () => lent,
       auto: switches.auto,
       locked: switches.locked,
@@ -7197,6 +8401,10 @@ var index_default = {
       messageOf: async (sessionID) => {
         const result = await ctx.session.context({ sessionID });
         return (result?.data ?? result).findLast((message2) => message2.type === "assistant")?.id;
+      },
+      keepAlive: async () => {
+        const prompt = lastOf(await config().catch(() => null), (info) => info.warming?.prompt);
+        return typeof prompt === "string" && prompt !== "" ? prompt : KEEP_ALIVE;
       },
       load: (key) => ctx.storage.get(key),
       save: (key, value) => ctx.storage.set(key, value),
@@ -7249,12 +8457,12 @@ ${transcript(messages?.data ?? messages)}
       await ctx.session.hook("title", (event) => {
         const first2 = event.messages.find((message2) => message2.role === "user")?.content;
         const text2 = (typeof first2 === "string" ? first2 : (first2 ?? []).map((part) => part.text ?? "").join(" ")).trim();
-        const said4 = (/<message>\s*([\s\S]*?)\s*<\/message>/.exec(text2)?.[1] ?? text2).trim();
-        if (said4) event.result = said4.replace(/\s+/g, " ").slice(0, 60);
+        const said4 = titleOf(/<message>\s*([\s\S]*?)\s*<\/message>/.exec(text2)?.[1] ?? text2);
+        if (said4) event.result = said4;
       }, { providerID: kind.id });
     }
     for (const name of ["context", "compaction", "generate", "title"]) await ctx.session.hook(name, (event) => {
-      if (!(event.model.providerID in KINDS)) plainHistory(event.messages);
+      if (name === "compaction" || !(event.model.providerID in KINDS)) plainHistory(event.messages);
     });
     const open = new OpenSessions(ctx.storage, (sessionID) => ctx.session.get({ sessionID }), (state) => void registration.events.emit("open", state).catch(() => {
     }));
@@ -7280,16 +8488,39 @@ ${transcript(messages?.data ?? messages)}
         await computers.back(input);
         return {};
       },
-      "computers.forget": async ({ name, told: told2 }) => {
-        await (told2 === true ? computers.forget(name) : computers.part(name));
+      "computers.forget": async ({ name, told: told3 }) => {
+        await (told3 === true ? computers.forget(name) : computers.part(name));
         return {};
       },
       // With the access tokens, for the window to open their sessions. Whoever may call this already has full access here.
       "computers.servers": () => computers.known(),
       "computers.sessions": async ({ name }) => sessionsOn(await computers.named(name)),
-      "sessions.open": ({ ids, opened }) => open.add(Array.isArray(ids) ? ids : [], Array.isArray(opened) ? opened : []),
-      "sessions.close": ({ id }) => open.remove(id),
+      "sessions.open": ({ ids, opened }) => {
+        const again = Array.isArray(opened) ? opened : [];
+        for (const id of again) keepOpen(id);
+        return open.add(Array.isArray(ids) ? ids : [], again);
+      },
+      // Asked for a session at work, which goes on and is archived when it is done.
+      "sessions.close": ({ id }) => {
+        closeAfterTurn(ctx, id);
+        return open.remove(id);
+      },
       "sessions.snoozed": ({ dir }) => savedTabs(String(dir)),
+      "projects.list": async () => {
+        await projects.syncMissing().catch(() => {
+        });
+        return projects.list();
+      },
+      "projects.archive": ({ id, archived }) => projects.archive(id, archived !== false),
+      "projects.remove": ({ id, onlyEmpty }) => projects.remove(id, { onlyEmpty: onlyEmpty === true }),
+      "settings.get": () => settings.read(),
+      "settings.set": async (input) => {
+        const next = await settings.set(input ?? {});
+        if (input && typeof input === "object" && "autoHideMissing" in input) await projects.syncMissing().catch(() => {
+        });
+        if (input && typeof input === "object" && "compactAt" in input) await relimit();
+        return next;
+      },
       // scripts/dev.mjs hands the window its half itself.
       "window.install": async ({ dir }) => process.env.OPOPENCODE_DEV ? null : installWindow(String(dir)),
       ...moveMethods(moves),
@@ -7326,8 +8557,12 @@ ${transcript(messages?.data ?? messages)}
     announcers.add(announce);
     let live = true;
     void (async () => {
-      for await (const event of ctx.event.subscribe({ types: ["form.replied", "form.cancelled", "session.deleted", "session.archived", "session.inbox.enqueued", "session.execution.interrupted", "session.step.ended", "session.step.failed"] })) {
+      for await (const event of ctx.event.subscribe({ types: ["form.replied", "form.cancelled", "session.deleted", "session.archived", "session.inbox.enqueued", "session.execution.interrupted", "session.execution.succeeded", "session.execution.failed", "session.step.ended", "session.step.failed", "project.updated"] })) {
         if (!live) return;
+        if (event.type === "project.updated") {
+          syncProjects();
+          continue;
+        }
         if (event.type === "session.step.ended") {
           const info = claudeRateLimitOf(event.data?.native);
           if (info !== void 0) await rememberClaude(info).catch(() => {
@@ -7345,9 +8580,16 @@ ${transcript(messages?.data ?? messages)}
           }
           continue;
         }
+        if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") {
+          closeIfEnded(ctx, event.data.sessionID);
+          left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
+          continue;
+        }
         if (event.type === "session.execution.interrupted") {
           void host.settle(event.data.sessionID).catch(() => {
           });
+          closeIfEnded(ctx, event.data.sessionID);
+          left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
           if (event.data.reason === "user" || event.data.reason === "inactivity") interrupt(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
           continue;
         }
@@ -7356,6 +8598,7 @@ ${transcript(messages?.data ?? messages)}
             steered.add(event.data.inboxID);
             steer(event.data.sessionID, event.data.item.payload?.text ?? "");
           }
+          if (event.data.item?.type === "user") keepOpen(event.data.sessionID);
           if (servesWindows() && event.data.item?.type === "user") void open.add([], [event.data.sessionID]).catch(() => {
           });
           continue;
@@ -7366,8 +8609,8 @@ ${transcript(messages?.data ?? messages)}
         const id = event.data?.id;
         const answer = event.type === "form.replied" ? event.data.answer?.answer : null;
         if (event.type.startsWith("form.")) {
-          answers2.get(id)?.(event.type === "form.replied" ? event.data.answer : null);
-          answers2.delete(id);
+          answers.get(id)?.(event.type === "form.replied" ? event.data.answer : null);
+          answers.delete(id);
           const question = asked.get(id);
           asked.delete(id);
           if (question !== void 0 && answer !== null) await question.ctx.session.prompt({ sessionID: event.data.sessionID, text: `> ${question.question}
@@ -7383,16 +8626,18 @@ ${answer}`, delivery: "steer" }).catch(() => {
     })().catch(() => {
     });
     return () => {
+      if (syncTimer) clearInterval(syncTimer);
       stopSync();
       void stopLsp(cwd);
       live = false;
       stopRelock();
+      stopLimit();
       announcers.delete(announce);
       agents.stop();
     };
   }
 };
-var answers2 = globalThis.__opopencode_answers2 ??= /* @__PURE__ */ new Map();
+var answers = globalThis.__opopencode_answers2 ??= /* @__PURE__ */ new Map();
 var steered = globalThis.__opopencode_steered ??= /* @__PURE__ */ new Set();
 export {
   Rpc,

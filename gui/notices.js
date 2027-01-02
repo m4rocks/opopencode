@@ -5,7 +5,7 @@
  * @param {any} shared What init.js shares with its parts.
  */
 function setup(ctx, shared) {
-	const { ui, attempt, changed, task, Sessions } = shared;
+	const { ui, attempt, changed, task, callHome, state, Sessions } = shared;
 	const HOUR = 3600000;
 	const CACHE = { anthropic: 5 * 60000, "claude-agent": HOUR };
 	/**
@@ -43,7 +43,10 @@ function setup(ctx, shared) {
 		},
 	});
 
+	task.spawn(() => callHome("settings.get").then((value) => { state.settings = value; changed.Fire(); }, () => {}));
+
 	addNotice("cold", (props) => {
+		if (state.settings && state.settings.cacheNotice === false) return null;
 		const session = props.sessionId && Sessions.Get(props.sessionId);
 		const life = session && CACHE[session.providerId];
 		const usage = session && session.usage;

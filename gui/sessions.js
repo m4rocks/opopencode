@@ -119,7 +119,7 @@ function setup(ctx, parts) {
 		const asked = Object.entries(closing.Get()).filter(([id, at]) => mine.has(id) && kept.Get()[id] !== at);
 		if (asked.length > 0) kept.Set(Object.assign({}, kept.Get(), Object.fromEntries(asked)));
 	}
-	/** Closes a session for every computer: off the open list, and archived unless it is at work. Throws when it couldn't. */
+	/** Closes a session for every computer: off the open list, and archived, one at work once it is done. Throws when it couldn't. */
 	async function finish(id, server) {
 		const session = Sessions.Get(id, server);
 		let busy = session && session.busy;
@@ -129,10 +129,13 @@ function setup(ctx, parts) {
 			if (!active.ok) throw new Error(active.error || "Could not tell whether it is at work");
 			busy = id in (active.json.data || active.json);
 		}
-		if (busy) { await call("sessions.close", { id }, { server }); return; }
-		const done = await archive(id, server, true);
-		if (done.ok) closed.Set(Object.assign({}, closed.Get(), { [id]: true }));
-		else if (done.status !== 404) throw new Error(done.error || "Could not archive it");
+		if (busy) await call("sessions.close", { id }, { server });
+		else {
+			const done = await archive(id, server, true);
+			if (done.status === 404) return;
+			if (!done.ok) throw new Error(done.error || "Could not archive it");
+		}
+		closed.Set(Object.assign({}, closed.Get(), { [id]: true }));
 	}
 	async function onClosed(id, server) {
 		const at = Date.now();
@@ -197,13 +200,18 @@ function setup(ctx, parts) {
 	const computerOf = (server) => computers().get(server) || (server && server.startsWith(`${ID}:`) ? server.slice(ID.length + 1) : null);
 	ctx.AddSlot({
 		id: "computer", at: "session.header",
-		render: (view, { sessionId }) => {
+		render: (view, { sessionId, compact }) => {
 			// The header isn't told which server its session is on.
 			const tab = Tabs.List().find((each) => each.sessionId === sessionId);
 			const name = computerOf(tab && tab.server);
-			return name ? ui.row({ enter: "fade", exit: "fade", gap: 6, align: "center", px: 8, h: 24, radius: 6, fill: "surface-2" }, [
-				ui.icon("server", { size: 14, color: "text-weak" }), ui.text(`Runs on ${name}`, { size: 12, color: "text-weak", truncate: true }),
-			]) : null;
+			if (!name) return null;
+			const health = Servers.Health(tab.server);
+			const off = health && !health.healthy && !health.checking;
+			// Without a box around it: in a filled one it looked like a button that is off.
+			return ui.row({ enter: "fade", exit: "fade", gap: 6, align: "center", px: 6, h: 24, shrink: true, minW: 0, maxW: 200, label: `Runs on ${name}`, help: off ? `This session runs on ${name}, which doesn't answer now` : `This session runs on ${name}` }, [
+				ui.serverIndicator(health ? { health } : {}),
+				compact ? null : ui.text(name, { size: 12, weight: "medium", color: "text-chrome", truncate: true }),
+			]);
 		},
 	});
 	events(`rpc.${ID}.open`).Connect((event) => {

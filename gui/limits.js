@@ -9,16 +9,21 @@ function setup(ctx, shared) {
 	const SHORT = { antigravity: "Antigravity", vibe: "Mistral", go: "OpenCode" };
 	const toneOf = (used) => (used >= 90 ? "status-danger" : used >= 70 ? "status-warning" : "text-weak");
 
+	/** What the setting asks to see of a limit. Colours go by what is used either way. */
+	const showsLeft = () => !!state.settings && state.settings.showLeft === true;
+	const shareOf = (used) => (showsLeft() ? 100 - used : used);
+	const words = (used) => `${shareOf(used)}% ${showsLeft() ? "left" : "used"}`;
+
 	/** Antigravity counts its model groups apart: "Gemini Models, week" is the week of "Gemini Models". */
 	const groupOf = (one) => (one.label.includes(", ") ? one.label.slice(0, one.label.lastIndexOf(", ")) : "");
 
-	/** How full a limit is, with a tick where even spending would be by now: a fill past it runs out before the reset. */
+	/** How full a limit is, with a tick where even spending would be by now: more used than that runs out before the reset. */
 	function meter(one) {
 		const even = one.ahead === null ? null : Math.min(99, Math.max(1, one.used - one.ahead));
 		const bar = (x, y, w, h, fill) => ({ kind: /** @type {"rect"} */ ("rect"), rect: [x, y, w, h], fill });
 		return ui.canvas({
-			w: "full", h: 8, viewBox: [100, 8], label: `${one.used}% used`,
-			shapes: [bar(0, 2, 100, 4, "surface-3"), bar(0, 2, one.used, 4, toneOf(one.used))].concat(even === null ? [] : [bar(even - 0.6, 0, 1.2, 8, "text-strong")]),
+			w: "full", h: 8, viewBox: [100, 8], label: words(one.used),
+			shapes: [bar(0, 2, 100, 4, "surface-3"), bar(0, 2, shareOf(one.used), 4, toneOf(one.used))].concat(even === null ? [] : [bar(shareOf(even) - 0.6, 0, 1.2, 8, "text-strong")]),
 		});
 	}
 	function limitDetails(each) {
@@ -26,7 +31,7 @@ function setup(ctx, shared) {
 			ui.row({ gap: 8, align: "center" }, [ui.icon(each.id, { size: 14 }), title(each.name), each.where ? weak(`on ${each.where}`) : null].filter(Boolean)),
 		].concat(each.windows.map((one) =>
 			ui.col({ key: one.label, w: "full", gap: 4 }, [
-				ui.row({ w: "full", gap: 8 }, [ui.text(one.label, { size: 12 }), ui.spacer(), ui.text(`${one.used}% used`, { size: 12, tabular: true })]),
+				ui.row({ w: "full", gap: 8 }, [ui.text(one.label, { size: 12 }), ui.spacer(), ui.text(words(one.used), { size: 12, tabular: true })]),
 				meter(one),
 				ui.row({ w: "full", gap: 8 }, [
 					one.ahead === null ? null : ui.text(one.ahead > 5 ? `Ahead (+${one.ahead}%)` : one.ahead < -5 ? `Under (${one.ahead}%)` : "On pace", { size: 12, color: one.ahead > 5 ? "status-warning" : one.ahead < -5 ? "status-success" : "text-weak" }),
@@ -57,12 +62,12 @@ function setup(ctx, shared) {
 				return ui.row({ key: each.id, w: "full" }, [ui.tooltip({ side: "right", align: "end", gap: 10, grow: 1, shrink: true }, [
 					ui.row({
 						w: "full", grow: 1, h: 26, gap: 8, px: 8, radius: 6, align: "center", hover: "surface-hover", role: "button",
-						label: `${each.name}: ${worst.used}% used`, onPress: view.Handler(attempt(() => loadLimits(true))),
+						label: `${each.name}: ${words(worst.used)}`, onPress: view.Handler(attempt(() => loadLimits(true))),
 					}, [
 						ui.icon(each.id, { size: 14, color: "icon-base" }),
 						ui.text(SHORT[each.id] || each.name, { size: 12, color: "text-weak", w: 72, truncate: true }),
 						ui.box({ grow: 1, shrink: true }, [meter(worst)]),
-						ui.row({ minW: 30, justify: "end" }, [ui.text(worst.used >= 100 && worst.resetsAt ? `back in ${left(worst.resetsAt)}` : `${worst.used}%`, { size: 12, color: worst.used >= 70 ? "text-strong" : "text-weak", tabular: true })]),
+						ui.row({ minW: 30, justify: "end" }, [ui.text(worst.used >= 100 && worst.resetsAt ? `back in ${left(worst.resetsAt)}` : `${shareOf(worst.used)}%`, { size: 12, color: worst.used >= 70 ? "text-strong" : "text-weak", tabular: true })]),
 					]),
 					limitDetails(each),
 				])]);
