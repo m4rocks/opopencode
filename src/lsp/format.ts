@@ -48,15 +48,6 @@ export function references(found: Place[], total: number): string {
   return [`${total} references${total > found.length ? `, the first ${found.length}` : ""}:`, ...found.map((place) => `- ${place.path}:${place.line + 1}  ${lines(place)[place.line]?.trim() ?? ""}`.trimEnd())].join("\n");
 }
 
-const SEVERITY = ["", "error", "warning", "info"];
-/** Errors first. Hints are left out: they are for an editor to fade code with. */
-export function diagnostics(path: string, all: Json[]): string {
-  const found = all.filter((each) => each.severity !== 4).sort((a, b) => (a.severity ?? 1) - (b.severity ?? 1));
-  if (found.length === 0) return `${path}: no problems.`;
-  const lines = found.slice(0, 60).map((each) => `- ${path}:${each.range.start.line + 1}:${each.range.start.character + 1} [${SEVERITY[each.severity ?? 1]}] ${String(each.message?.value ?? each.message).replace(/\s*\n\s*/g, " ")}`);
-  return [`${path}: ${found.length} problem${found.length === 1 ? "" : "s"}`, ...lines, ...(found.length > 60 ? [`… and ${found.length - 60} more`] : [])].join("\n");
-}
-
 const KIND = ["symbol", "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface", "fn", "var", "const", "string", "number", "boolean", "array", "object", "key", "null", "enum_member", "struct", "event", "operator", "type"];
 const kindOf = (each: Json) => KIND[each.kind] ?? "symbol";
 const lineOf = (each: Json): number => (each.selectionRange ?? each.range ?? each.location?.range)?.start.line ?? 0;

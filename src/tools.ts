@@ -20,7 +20,13 @@ export const assert = (ctx: Json, call: Json, action: string, resources: string[
   ctx.permission.assert({ sessionID: call.sessionID, agent: call.agent, action, resources, metadata: { opopencode: true, ...metadata, ...call.metadata }, source: { type: "tool", messageID: call.messageID, id: call.id } });
 
 /** A tool for agents, as OpenCode's `ctx.tool` takes it. `call` names the session, agent, message and call it came from. */
-export interface Tool { name: string; description: string; input: Json; execute(input: Json, call: Json): Promise<{ content: string }> }
+export interface Tool { name: string; /** Called seldom, so it is in Code Mode, under this name: an agent finds it there when it needs it. `name` begins with it. */ group?: string; description: string; input: Json; execute(input: Json, call: Json): Promise<{ content: string }> }
+
+const GROUPS: Record<string, string> = {
+  computers: "The user's other linked computers: their sessions, and moving this one there.",
+  limits: "How much of the user's plans is used, and when each limit resets.",
+  lsp: "The project's language servers: where a name is defined and used, its type, and a file's outline. More exact than a text search.",
+};
 
 export function baseTools(ctx: Json, computers: Computers, limits: () => Promise<Limits[]>, held: Held = async () => null): Tool[] {
   const cwd: string = ctx.location.directory;
@@ -30,18 +36,6 @@ export function baseTools(ctx: Json, computers: Computers, limits: () => Promise
     return runShell(command, { ...options, cwd, ...(lock ? { shell: lock.shell, env: { ...(options.env ?? process.env), ...lock.env } } : {}) });
   };
   return [
-    {
-      name: "run_check",
-      description: "Run a test, lint or build command. Passing checks return one line; failing ones return only the lines about what failed. Prefer it over the shell tool for checks.",
-      input: object({ command: text("The shell command to run in the project folder"), timeout_seconds: { type: "number", description: "Default 300" } }, ["command"]),
-      async execute(input: Json, call: Json) {
-        await assert(ctx, call, "shell", [input.command], { command: input.command });
-        const ran = await shell(input.command, call.sessionID, { timeout: Math.min(input.timeout_seconds ?? 300, 1800) * 1000, signal: call.signal });
-        const output = [ran.stdout, ran.stderr].filter(Boolean).join("\n");
-        if (ran.timedOut) return { content: `Timed out.\n${distill(output)}` };
-        return { content: ran.code === 0 ? `Passed (${output.split("\n").length} lines of output left out)` : `Failed with exit code ${ran.code}\n\n${distill(output)}` };
-      },
-    },
     {
       name: "run_with_secret",
       description: "Run a command that needs a password or key. The user types it in a private box and you never see it. Refer to it in the command as the environment variable SECRET_INPUT ($SECRET_INPUT in bash, %SECRET_INPUT% in cmd).",
@@ -74,7 +68,7 @@ export function baseTools(ctx: Json, computers: Computers, limits: () => Promise
       },
     },
     {
-      name: "usage_limits",
+      name: "limits_used", group: "limits",
       description: "How much of the user's OpenAI, Antigravity and Vibe plans is used, whether spending is ahead of pace, and when each limit resets.",
       input: object({}),
       async execute() {
@@ -82,7 +76,7 @@ export function baseTools(ctx: Json, computers: Computers, limits: () => Promise
       },
     },
     {
-      name: "computers",
+      name: "computers_list", group: "computers",
       description: "The user's other linked computers, and their recent sessions. Without `computer`, lists the computers.",
       input: object({ computer: text("A linked computer's name") }, []),
       async execute(input: Json) {
@@ -91,13 +85,13 @@ export function baseTools(ctx: Json, computers: Computers, limits: () => Promise
       },
     },
     {
-      name: "computer_session_read",
+      name: "computers_read", group: "computers",
       description: "Read a session on another linked computer.",
-      input: object({ computer: text("The computer's name"), session: text("The session id, from `computers`") }),
+      input: object({ computer: text("The computer's name"), session: text("The session id, from the list of computers") }),
       async execute(input: Json) { return { content: await remote.read(await computers.named(input.computer), input.session) }; },
     },
     {
-      name: "computer_session_send",
+      name: "computers_send", group: "computers",
       description: "Send a message to a session on another linked computer, or start one there. Only when the user asked for it.",
       input: object({ computer: text("The computer's name"), message: text("What to tell the agent there"), session: text("An existing session's id"), directory: text("For a new session: the folder on that computer"), wait: { type: "boolean", description: "Wait for its reply, up to 10 minutes" } }, ["computer", "message"]),
       async execute(input: Json, call: Json) {
@@ -112,7 +106,10 @@ export function baseTools(ctx: Json, computers: Computers, limits: () => Promise
 }
 
 export const addTools = (ctx: Json, tools: Tool[]) =>
-  ctx.tool.transform((editor: Json) => { for (const tool of tools) editor.add({ ...tool, options: { codemode: false } }); });
+  ctx.tool.transform((editor: Json) => {
+    for (const name of new Set(tools.flatMap((tool) => tool.group ?? []))) editor.namespace({ name, description: GROUPS[name] });
+    for (const { group, ...tool } of tools) editor.add(group === undefined ? { ...tool, options: { codemode: false } } : { ...tool, name: tool.name.slice(group.length + 1), options: { namespace: group, codemode: true } });
+  });
 
 /** Questions whose agents went on working, until the answer is sent to them. */
 export const asked: Map<string, { question: string; ctx: Json }> = ((globalThis as Json).__opopencode_asked ??= new Map());

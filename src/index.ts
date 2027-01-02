@@ -1,13 +1,13 @@
-import { endChat, type Host, interrupt, KINDS, languageModel, relock, remode, steer } from "./acp.ts";
+import { endChat, type Host, interrupt, KINDS, languageModel, left, offerCode, relock, remode, steer } from "./acp.ts";
 import { addAgents } from "./agents.ts";
 import { plainHistory } from "./cards.ts";
 import { commands } from "./commands.ts";
-import { limitModels, relimit } from "./compact.ts";
+import { lastOf, limitModels, relimit } from "./compact.ts";
 import { Computers } from "./computers.ts";
 import * as remote from "./computers.ts";
 import * as github from "./github.ts";
 import { claudeEnv, claudeRateLimitOf, clock, inWords, isLimitError, knownLimits, limits as limitsFor, limitsOf, readGo, READERS, rememberClaude, resetOf, restoreClaude, windowsOf } from "./limits.ts";
-import { lspTools, stopLsp } from "./lsp-tools.ts";
+import { languageTools, stopLsp } from "./lsp-tools.ts";
 import { ownScheme, publishScheme, syncScheme } from "./appearance.ts";
 import { OpenSessions, servesWindows } from "./open.ts";
 import { closeSessionTool } from "./more-tools.ts";
@@ -28,6 +28,9 @@ import { addTools, announcers, asked, baseTools, waiting } from "./tools.ts";
 type Json = any;
 
 const GUIDANCE = `Never add co-author trailers, "generated with" footers or other agent credits to commits or pull requests.`;
+
+/** OpenCode's own words, unless its config has others. */
+const KEEP_ALIVE = "This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK";
 
 const RISKY: [RegExp, string][] = [
   [/\brm\s+(-\w*[rf]\w*\s+)+|Remove-Item\b.*-Recurse|\brd\s+\/s|\brmdir\s+\/s/i, "Deletes files or folders for good."],
@@ -91,7 +94,7 @@ export default {
     const switches = permissions(ctx);
     await switches.register();
     const stopRelock = onChange(() => { relock(); remode(); });
-    // A session's own `run_check` and `run_with_secret` go through the write block too.
+    // A session's own `run_with_secret` goes through the write block too.
     const held = async (sessionID: string) => {
       const spec = await switches.holding(sessionID);
       if (spec === null) return null;
@@ -99,8 +102,9 @@ export default {
       return { shell: program, env };
     };
     const api = ownServer();
+    const config = () => api("GET", `/api/config?location[directory]=${encodeURIComponent(cwd)}`);
     const settings = new Settings(ctx.storage, ctx.options ?? {});
-    const stopLimit = await limitModels(ctx, async () => (await settings.read()).compactAt, () => api("GET", `/api/config?location[directory]=${encodeURIComponent(cwd)}`));
+    const stopLimit = await limitModels(ctx, async () => (await settings.read()).compactAt, config);
     const moves = new Moves({ computers, store: ctx.storage, own: api, choice: async (sessionID) => { const { auto, lock } = await switches.get({ sessionID }); return { auto, lock }; }, choose: (sessionID, choice) => switches.set({ sessionID, ...choice }), opened: (sessionID) => void open.add([], [sessionID]).catch(() => {}) });
     const projects = new Projects({
       own: api, store: ctx.storage, dbPath: () => databasePath(process.env, ctx.app?.channel ?? "prod"),
@@ -110,11 +114,15 @@ export default {
     const syncTimer = ctx.app ? setInterval(syncProjects, 60_000) : null;
     syncTimer?.unref?.();
     syncProjects();
-    const tools = [...baseTools(ctx, computers, limits, held), closeSessionTool(ctx, computers), ...moveTools(ctx, moves), ...lspTools(ctx)];
+    const lsp = languageTools(ctx);
+    await ctx.tool.hook("execute.before", lsp.before);
+    await ctx.tool.hook("execute.after", lsp.after);
+    const tools = [...baseTools(ctx, computers, limits, held), closeSessionTool(ctx, computers), ...moveTools(ctx, moves), ...lsp.tools];
     await addTools(ctx, tools);
     await addTodo(ctx);
 
-    await ctx.session.hook("context", (event: Json) => { event.system.push({ type: "text", text: GUIDANCE }); });
+    const guidance = async () => ((await settings.read()).noCredits ? GUIDANCE : "");
+    await ctx.session.hook("context", async (event: Json) => { if (event.model.providerID in KINDS) offerCode(event); const text = await guidance(); if (text) event.system.push({ type: "text", text }); });
 
     // Told once per session and window level, so a long turn isn't reminded at every step.
     const told = new Map<string, string>();
@@ -157,7 +165,7 @@ export default {
     const lent = [...tools, skillTool(ctx), subagentTool(ctx)];
 
     const host: Host = {
-      cwd, instructions: GUIDANCE,
+      cwd, instructions: guidance,
       tools: () => lent,
       auto: switches.auto,
       locked: switches.locked,
@@ -165,6 +173,10 @@ export default {
       messageOf: async (sessionID) => {
         const result = await ctx.session.context({ sessionID });
         return (result?.data ?? result).findLast((message: Json) => message.type === "assistant")?.id;
+      },
+      keepAlive: async () => {
+        const warming = lastOf(await config().catch(() => null), (info) => info.warming) as Json;
+        return typeof warming?.prompt === "string" ? warming.prompt : KEEP_ALIVE;
       },
       load: (key) => ctx.storage.get(key),
       save: (key, value) => ctx.storage.set(key, value),
@@ -284,7 +296,7 @@ export default {
 
     let live = true;
     void (async () => {
-      for await (const event of ctx.event.subscribe({ types: ["form.replied", "form.cancelled", "session.deleted", "session.archived", "session.inbox.enqueued", "session.execution.interrupted", "session.step.ended", "session.step.failed", "project.updated"] })) {
+      for await (const event of ctx.event.subscribe({ types: ["form.replied", "form.cancelled", "session.deleted", "session.archived", "session.inbox.enqueued", "session.execution.interrupted", "session.execution.succeeded", "session.execution.failed", "session.step.ended", "session.step.failed", "project.updated"] })) {
         if (!live) return;
         if (event.type === "project.updated") { syncProjects(); continue; }
         if (event.type === "session.step.ended") {
@@ -299,8 +311,10 @@ export default {
           }
           continue;
         }
+        if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") { left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime()); continue; }
         if (event.type === "session.execution.interrupted") {
           void host.settle(event.data.sessionID).catch(() => {});
+          left(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
           if (event.data.reason === "user" || event.data.reason === "inactivity") interrupt(event.data.sessionID, new Date(event.created ?? Date.now()).getTime());
           continue;
         }

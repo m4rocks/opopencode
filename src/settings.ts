@@ -15,6 +15,8 @@ export interface PluginSettings {
   cacheNotice: boolean;
   /** Thousands of tokens at which a conversation is compacted, or null to leave it to OpenCode. */
   compactAt: number | null;
+  /** Tells agents to leave themselves out of commits and pull requests. */
+  noCredits: boolean;
 }
 
 const KEY = "settings";
@@ -45,6 +47,7 @@ export class Settings {
       limitNudge: saved.limitNudge !== false,
       cacheNotice: saved.cacheNotice !== false,
       compactAt: saved.compactAt !== undefined && compactable(saved.compactAt) ? saved.compactAt : COMPACT_K.usual,
+      noCredits: saved.noCredits === true,
     };
   }
 
@@ -54,6 +57,7 @@ export class Settings {
     if ("onLimit" in patch && patch.onLimit !== "wait" && patch.onLimit !== "stop") throw new Error("onLimit has to be wait or stop");
     if ("limitNudge" in patch && typeof patch.limitNudge !== "boolean") throw new Error("limitNudge has to be true or false");
     if ("cacheNotice" in patch && typeof patch.cacheNotice !== "boolean") throw new Error("cacheNotice has to be true or false");
+    if ("noCredits" in patch && typeof patch.noCredits !== "boolean") throw new Error("noCredits has to be true or false");
     if ("compactAt" in patch && !compactable(patch.compactAt)) throw new Error(`The Auto-compact limit has to be a whole number from ${COMPACT_K.least} to ${COMPACT_K.most}, in thousands of tokens`);
     return alone(async () => {
       const saved: Json = (await this.store.get(KEY)) ?? {};
@@ -62,6 +66,7 @@ export class Settings {
       if ("onLimit" in patch) next.onLimit = patch.onLimit;
       if ("limitNudge" in patch) next.limitNudge = patch.limitNudge;
       if ("cacheNotice" in patch) next.cacheNotice = patch.cacheNotice;
+      if ("noCredits" in patch) next.noCredits = patch.noCredits;
       if ("compactAt" in patch) next.compactAt = patch.compactAt;
       await this.store.set(KEY, next);
       return this.read();

@@ -234,8 +234,22 @@ function setup(ctx, shared) {
 		}));
 	}
 
+	function creditsRow(view) {
+		return ui.settingsRow({
+			id: "opopencode-no-credits",
+			title: "No agent credits in commits",
+			description: "Tell agents not to add co-author lines or “generated with” notes to commits and pull requests.",
+		}, ui.switch({
+			key: "no-credits",
+			label: "No agent credits in commits",
+			checked: page.settings.noCredits,
+			disabled: page.busy !== "",
+			onChange: view.Handler(attempt(async (event) => saveSettings("no-credits", { noCredits: event.checked === true }))),
+		}));
+	}
+
 	function conversationSection(view) {
-		return page.settings === null ? null : ui.settingsList({ key: "conversation", title: "Conversation" }, [compactRow(view)]);
+		return page.settings === null ? null : ui.settingsList({ key: "conversation", title: "Conversation" }, [compactRow(view), creditsRow(view)]);
 	}
 
 	function usageRows(view) {
@@ -452,6 +466,7 @@ function setup(ctx, shared) {
 			{ id: "opopencode-default-auto", title: "Auto-accept permissions (new sessions)", keywords: "permissions auto accept approve default new sessions shield" },
 			{ id: "opopencode-default-lock", title: "Only write in this project (new sessions)", keywords: "permissions lock write project sandbox default new sessions" },
 			{ id: "opopencode-compact-at", title: "Auto-compact at", keywords: "compact compaction context limit tokens summarize threshold" },
+			{ id: "opopencode-no-credits", title: "No agent credits in commits", keywords: "co-author coauthor trailer attribution generated with git commit pull request" },
 			{ id: "opopencode-on-limit", title: "When a usage limit is reached", keywords: "limit wait stop retry reset" },
 			{ id: "opopencode-limit-nudge", title: "Nudge agents when usage is high", keywords: "nudge usage limit warning concise pace" },
 			{ id: "opopencode-cache-notice", title: "Prompt cache expired notice", keywords: "nudge notice prompt cache expired banner composer" },

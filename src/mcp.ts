@@ -26,7 +26,7 @@ export interface Lender {
   patience: number;
 }
 
-const WAIT: Offered = {
+export const WAIT: Offered = {
   name: "wait_for_tool", reads: true,
   description: "Get the result of an opopencode tool that answered it is still running.",
   input: { type: "object", properties: { id: { type: "string", description: "The id it gave" } }, required: ["id"], additionalProperties: false },

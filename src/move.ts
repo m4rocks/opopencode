@@ -527,9 +527,9 @@ export const moveMethods = (moves: Moves): Record<string, (input: Json) => Promi
 
 export function moveTools(ctx: Json, moves: Moves): Tool[] {
   return [{
-    name: "move_session",
+    name: "computers_move", group: "computers",
     description: "Move this session, or another one on this computer, to a linked computer with its conversation and uncommitted changes. Only when the user asks for it. This session moves when your turn ends, so end your turn right after.",
-    input: object({ computer: text("The linked computer's name, from `computers`"), directory: text("The project's folder there, when it can't be found by itself"), session: text("The session's id. Default: this one"), prompt: text("What to go on with there") }, ["computer"]),
+    input: object({ computer: text("The linked computer's name, from the list of computers"), directory: text("The project's folder there, when it can't be found by itself"), session: text("The session's id. Default: this one"), prompt: text("What to go on with there") }, ["computer"]),
     async execute(input: Json, call: Json) {
       const session: string = input.session ?? call.sessionID;
       const to = await moves.check(session, input.computer, input.directory);

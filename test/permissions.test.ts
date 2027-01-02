@@ -344,7 +344,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   process.env.ACP_LOG = log;
   let approved = false;
   const host = {
-    cwd: project, instructions: "", load: async () => undefined, save: async () => {}, permit: async () => {},
+    cwd: project, instructions: async () => "", keepAlive: async () => "", load: async () => undefined, save: async () => {}, permit: async () => {},
     ask: async () => null, settle: async () => {}, refer: async () => [], wake: async () => {}, tools: () => [],
     auto: async () => approved, locked: async () => null, holding: async () => null, messageOf: async () => undefined,
   };
